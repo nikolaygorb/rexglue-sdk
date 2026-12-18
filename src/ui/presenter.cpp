@@ -14,6 +14,7 @@
 #include <cctype>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -332,6 +333,13 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
 #endif
   config.SetDither(REXCVAR_GET(present_dither));
   return config;
+}
+
+// The renderer's frame_stats_interval (graphics defines it, so it is read by
+// name) is on: periodic diagnostics may be logged.
+bool FrameStatsIntervalOn() {
+  const std::string value = rex::cvar::GetFlagByName("frame_stats_interval");
+  return !value.empty() && std::strtol(value.c_str(), nullptr, 10) > 0;
 }
 
 }  // namespace
@@ -798,7 +806,9 @@ void Presenter::AwaitPendingFrameGenerationOutput() {
     if (std::chrono::steady_clock::now() >= deadline) continue;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  if (waited && (frame_generation_mailbox_waits_ <= 4 || frame_generation_mailbox_waits_ % 300 == 0))
+  // The first waits always, then every 300th only with frame_stats_interval.
+  if (waited && (frame_generation_mailbox_waits_ <= 4 ||
+                 (frame_generation_mailbox_waits_ % 300 == 0 && FrameStatsIntervalOn())))
     REXLOG_INFO("Frame generation mailbox: frame {}, {} waits, {} timeouts, last wait {:.2f} ms",
                 pending_frame, frame_generation_mailbox_waits_, frame_generation_mailbox_timeouts_,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());

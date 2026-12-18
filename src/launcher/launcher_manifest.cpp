@@ -276,10 +276,20 @@ bool ParseRow(const toml::table& t, Row& row, std::string& error) {
   row.button_text = GetString(t, "button", row.label);
   row.enable_if = GetCondition(t, "enable_if");
   row.lock_if = GetCondition(t, "lock_if");
+  const toml::node* shows = nullptr;
   if (const toml::table* lock = t["lock_if"].as_table()) {
-    if (const toml::node* shows = lock->get("shows")) {
-      row.lock_value = NodeToValueText(*shows).value_or("");
+    shows = lock->get("shows");
+  } else if (const toml::array* any = t["lock_if"].as_array()) {
+    // One value is shown whichever entry holds: the first entry that gives it.
+    for (const toml::node& node : *any) {
+      const toml::table* lock_entry = node.as_table();
+      if (lock_entry && (shows = lock_entry->get("shows"))) {
+        break;
+      }
     }
+  }
+  if (shows) {
+    row.lock_value = NodeToValueText(*shows).value_or("");
   }
   return true;
 }

@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <queue>
 #include <stack>
@@ -32,7 +33,15 @@ class SDLAudioDriver : public AudioDriver {
   void SubmitFrame(uint32_t frame_ptr) override;
   void Shutdown();
 
+  int32_t queued_frame_count() override;
+  uint32_t device_buffer_frames() const override {
+    return device_buffer_frames_.load(std::memory_order_relaxed);
+  }
+
  protected:
+  // Reads the device buffer size into device_buffer_frames_ and returns it in sample frames.
+  int UpdateDeviceBufferFrames(SDL_AudioDeviceID device);
+
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
 
@@ -41,6 +50,9 @@ class SDLAudioDriver : public AudioDriver {
   SDL_AudioStream* sdl_stream_ = nullptr;
   bool sdl_initialized_ = false;
   uint8_t sdl_device_channels_ = 0;
+  // The opened device's buffer in guest frames, rounded up; 0 if SDL did not say. Set where the
+  // device opens (a reopen runs on the silent output's thread), read by the audio worker.
+  std::atomic<uint32_t> device_buffer_frames_ = {0};
 
   static const uint32_t frame_frequency_ = 48000;
   static const uint32_t frame_channels_ = 6;
@@ -52,6 +64,10 @@ class SDLAudioDriver : public AudioDriver {
   std::mutex frames_mutex_ = {};
   ChannelMeter channel_meter_;
   bool channel_meter_enabled_ = false;
+  // For AudioHealth, touched by the callback only: silence is a gap once the
+  // first frame has played; the frames of silence spliced in back to back.
+  bool health_played_ = false;
+  uint32_t health_silent_run_ = 0;
 };
 
 }  // namespace rex::audio::sdl

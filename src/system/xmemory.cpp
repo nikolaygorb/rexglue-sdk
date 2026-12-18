@@ -2434,26 +2434,40 @@ bool PhysicalHeap::AllocSystemHeap(uint32_t size, uint32_t alignment, uint32_t a
 }
 
 bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
-  auto global_lock = global_critical_region_.Acquire();
-
-  uint32_t parent_address = GetPhysicalAddress(address);
-  if (!parent_heap_->Decommit(parent_address, size)) {
-    REXSYS_ERROR("PhysicalHeap::Decommit failed due to parent heap failure");
+  if (!size || address < heap_base_ ||
+      uint64_t(address) - heap_base_ + size > heap_size_) {
     return false;
   }
+  auto global_lock = global_critical_region_.Acquire();
 
-  // Not caring about the contents anymore.
-  TriggerCallbacks(std::move(global_lock), address, size, true, true, true, true);
+  // Invalidate while the pages still belong to this allocation. Keep the
+  // outer lock across both heap updates, including when a callback returns.
+  TriggerCallbacks(global_critical_region_.Acquire(), address, size, true, true, true, true);
+  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
-  return BaseHeap::Decommit(address, size);
+  uint32_t parent_address = GetPhysicalAddress(address);
+  // Both operations update their allocation metadata before reconciling host
+  // protection. Complete the other view even if host reconciliation fails.
+  const bool parent_decommitted = parent_heap_->Decommit(parent_address, size);
+  const bool view_decommitted = BaseHeap::Decommit(address, size);
+  return parent_decommitted && view_decommitted;
 }
 
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+  if (base_address < heap_base_ || base_address - heap_base_ >= heap_size_) {
+    return false;
+  }
   auto global_lock = global_critical_region_.Acquire();
 
-  uint32_t parent_base_address = GetPhysicalAddress(base_address);
-  if (!parent_heap_->Release(parent_base_address, out_region_size)) {
-    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
+  const uint32_t parent_base_address = GetPhysicalAddress(base_address);
+  const uint32_t parent_page_size = parent_heap_->page_size();
+  HeapAllocationInfo view_info{}, parent_info{};
+  if (!QueryRegionInfo(base_address, &view_info, page_size_) || !view_info.state ||
+      view_info.allocation_base != (base_address & ~(page_size_ - 1)) ||
+      !parent_heap_->QueryRegionInfo(parent_base_address, &parent_info, parent_page_size) ||
+      !parent_info.state ||
+      parent_info.allocation_base != (parent_base_address & ~(parent_page_size - 1))) {
+    REXSYS_ERROR("PhysicalHeap::Release failed because address is not an allocated region start");
     return false;
   }
 
@@ -2465,12 +2479,18 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // state of the allocator as of February 24th, 2020). If memory is invalidated
   // in Alloc instead, Alloc won't be aware of callbacks enabled in other heaps,
   // thus callback handlers will keep considering this range valid forever.
-  uint32_t region_size;
-  if (QuerySize(base_address, &region_size)) {
-    TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true, true, true);
-  }
+  TriggerCallbacks(global_critical_region_.Acquire(), view_info.allocation_base,
+                   view_info.allocation_size, true, true, true, true);
 
-  return BaseHeap::Release(base_address, out_region_size);
+  // Alloc holds the view lock while obtaining physical pages and pinning the
+  // view. Finish the view release before returning the pages to the parent,
+  // so even an allocation through a different physical alias cannot reuse
+  // them while this view is being cleared. Invalidation callbacks run outside
+  // the view lock, while the parent still owns the range.
+  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  const bool view_released = BaseHeap::Release(base_address, out_region_size);
+  const bool parent_released = parent_heap_->Release(parent_base_address, nullptr);
+  return view_released && parent_released;
 }
 
 bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,

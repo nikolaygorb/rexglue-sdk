@@ -252,6 +252,21 @@ class TextureCache {
                                                  base_page != 0, mip_max_level);
     }
 
+    bool IsGuestLayoutValid(const texture_util::TextureGuestLayout& layout) const {
+      constexpr uint32_t kMemorySize = texture_util::kGuestPhysicalMemoryBytes;
+      // An overflowing layout is represented as an entirely zero layout.
+      if (!layout.array_size) {
+        return false;
+      }
+      if (base_page && (!layout.base.level_data_extent_bytes ||
+                        layout.base.level_data_extent_bytes > kMemorySize - (base_page << 12))) {
+        return false;
+      }
+      return !mip_max_level ||
+             (mip_page && layout.mips_total_extent_bytes &&
+              layout.mips_total_extent_bytes <= kMemorySize - (mip_page << 12));
+    }
+
     static const char* GetLogDimensionName(xenos::DataDimension dimension);
     const char* GetLogDimensionName() const { return GetLogDimensionName(dimension); }
     void LogAction(const char* action) const;

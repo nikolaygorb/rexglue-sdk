@@ -1091,17 +1091,20 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
 }
 
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+  bool guest_layout_validated = false;
   // Check if the texture is a scaled resolve texture.
   if (IsDrawResolutionScaled() && key.tiled && IsScaledResolveSupportedForFormat(key)) {
     texture_util::TextureGuestLayout scaled_resolve_guest_layout = key.GetGuestLayout();
-    if ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&
+    guest_layout_validated = key.IsGuestLayoutValid(scaled_resolve_guest_layout);
+    if (guest_layout_validated &&
+        ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&
          IsRangeScaledResolved(key.base_page << 12,
                                scaled_resolve_guest_layout.base.level_data_extent_bytes,
                                uint32_t(REXCVAR_GET(scaled_resolve_min_coverage_percent)))) ||
         (scaled_resolve_guest_layout.mips_total_extent_bytes &&
          IsRangeScaledResolved(key.mip_page << 12,
                                scaled_resolve_guest_layout.mips_total_extent_bytes,
-                               uint32_t(REXCVAR_GET(scaled_resolve_min_coverage_percent))))) {
+                               uint32_t(REXCVAR_GET(scaled_resolve_min_coverage_percent)))))) {
       key.scaled_resolve = 1;
     }
   }
@@ -1116,7 +1119,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     }
     host_depth_or_array_size_out = key.GetDepthOrArraySize();
   };
-  auto try_drop_top_level = [&key]() {
+  auto try_drop_top_level = [&key, &guest_layout_validated]() {
     if (!key.mip_page || !key.mip_max_level) {
       return false;
     }
@@ -1156,6 +1159,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     key.pitch = rebased_pitch;
     key.mip_max_level = 0;
     key.packed_mips = 0;
+    guest_layout_validated = false;
     return true;
   };
   uint32_t host_width, host_height, host_depth_or_array_size;
@@ -1211,6 +1215,13 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   }
 
   // Create the texture and add it to the map.
+  // Layout calculation can be expensive for 3D textures. Validate the actual
+  // address ranges of the final key after the host-size fallback, before
+  // allocating a host image or looking for replacement data. Reuse an earlier
+  // successful scaled-resolve check when it covered the same guest layout.
+  if (!guest_layout_validated && !key.IsGuestLayoutValid(key.GetGuestLayout())) {
+    return nullptr;
+  }
   Texture* texture;
   {
     std::unique_ptr<Texture> new_texture;
@@ -1604,9 +1615,11 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
 
   uint32_t width_minus_1, height_minus_1, depth_or_array_size_minus_1;
   uint32_t base_page, mip_page, mip_max_level;
-  texture_util::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
-                                                 &depth_or_array_size_minus_1, &base_page,
-                                                 &mip_page, nullptr, &mip_max_level);
+  if (!texture_util::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
+                                                      &depth_or_array_size_minus_1, &base_page,
+                                                      &mip_page, nullptr, &mip_max_level)) {
+    return;
+  }
   if (base_page == 0 && mip_page == 0 && (fetch.swizzle & 0b110110110110) != 0b100100100100) {
     // No texture data at all. Any header taking every swizzle component from
     // literal 0s or 1s may still be valid. 4D530919 binds one as the dummy
@@ -1616,7 +1629,6 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
   }
   uint32_t pitch = fetch.pitch;
   if (fetch.dimension == xenos::DataDimension::k1D) {
-    bool is_invalid_1d = false;
     // Handle wide 1D textures (> 8192 wide) by mapping them to a 2D grid.
     // The shaders will convert 1D coordinates to 2D using the original width
     // from the fetch constant.
@@ -1637,28 +1649,12 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
       // (the 9 bit field couldn't even express the line width).
       pitch = xenos::kTexture2DCubeMaxWidthHeight >> 5;
     }
-    assert_false(fetch.tiled);
-    if (fetch.tiled) {
-      REXGPU_ERROR(
-          "1D texture has tiling enabled in the fetch constant, but this "
-          "appears to be completely wrong - ignoring! Report the game to Xenia "
-          "developers");
-      is_invalid_1d = true;
-    }
-    assert_false(fetch.packed_mips);
-    if (fetch.packed_mips) {
-      REXGPU_ERROR(
-          "1D texture has packed mips enabled in the fetch constant, but this "
-          "appears to be completely wrong - ignoring! Report the game to Xenia "
-          "developers");
-      is_invalid_1d = true;
-    }
-    if (is_invalid_1d) {
-      return;
-    }
   }
 
-  xenos::TextureFormat format = GetBaseFormat(fetch.format);
+  const xenos::TextureFormat format = GetBaseFormat(fetch.format);
+  if (!FormatInfo::Get(format)->bytes_per_block()) {
+    return;
+  }
 
   key_out.base_page = base_page;
   key_out.mip_page = mip_page;

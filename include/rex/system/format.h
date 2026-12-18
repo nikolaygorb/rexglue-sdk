@@ -116,16 +116,39 @@ inline std::string format_double(double value, int32_t precision, uint16_t c, ui
   return temp.str();
 }
 
+// Whether element `index` of a guest array at `address` can be read, for a
+// scan that has already checked every earlier element. The page table is
+// queried only when the element reaches a 4 KiB page (the smallest guest
+// page) not covered yet, not once per element.
+template <typename MemoryT>
+bool IsGuestElementReadable(MemoryT& memory, uint32_t address, uint32_t element_size,
+                            uint32_t index) {
+  const uint64_t end = uint64_t(address) + (uint64_t(index) + 1) * element_size;
+  if (end > (uint64_t(1) << 32)) {
+    return false;
+  }
+  const uint32_t start = uint32_t(end - element_size);
+  const uint32_t last = uint32_t(end - 1);
+  if (index && (last >> 12) == ((start - 1) >> 12)) {
+    return true;
+  }
+  return memory.QueryRangeAccess(start, element_size) != rex::memory::PageAccess::kNoAccess;
+}
+
 //=============================================================================
 // StackArgList — reads variadic args from PPC registers/stack
 //=============================================================================
 // For sprintf, _snprintf, DbgPrint, etc. where varargs follow fixed params.
 // Xbox 360 PPC has 64-bit GPRs. Variadic args in r3-r10, then one big-endian
 // doubleword each from r1+0x50; narrower values sit in its low bytes.
+template <bool CheckGuest = false>
 class StackArgList {
  public:
-  StackArgList(PPCContext& ctx, uint8_t* base, int32_t start_index)
-      : ctx_(ctx), base_(base), index_(start_index) {}
+  StackArgList(PPCContext& ctx, uint8_t* base, int32_t start_index,
+               rex::memory::Memory* checked_memory = nullptr)
+      : ctx_(ctx), base_(base), index_(start_index), checked_memory_(checked_memory) {}
+
+  bool valid() const { return valid_; }
 
   uint32_t get32() { return static_cast<uint32_t>(get64()); }
 
@@ -163,8 +186,17 @@ class StackArgList {
       }
     } else {
       // Stack arguments: 8-byte big-endian values at r1 + 0x50 + ((index - 8) * 8)
-      uint32_t stack_addr = ctx_.r1.u32 + 0x50 + ((index_ - 8) * 8);
-      value = static_cast<u64>(*rex::memory::GuestPtr<rex::be<u64>*>(base_, stack_addr));
+      const uint64_t stack_addr = uint64_t(ctx_.r1.u32) + 0x50 + uint64_t(index_ - 8) * 8;
+      if constexpr (CheckGuest) {
+        if (stack_addr > UINT32_MAX - 7 ||
+            checked_memory_->QueryRangeAccess(uint32_t(stack_addr), 8) ==
+                rex::memory::PageAccess::kNoAccess) {
+          valid_ = false;
+          ++index_;
+          return 0;
+        }
+      }
+      value = static_cast<u64>(*rex::memory::GuestPtr<rex::be<u64>*>(base_, uint32_t(stack_addr)));
     }
     ++index_;
     return value;
@@ -174,6 +206,8 @@ class StackArgList {
   PPCContext& ctx_;
   uint8_t* base_;
   int32_t index_;
+  rex::memory::Memory* checked_memory_;
+  bool valid_ = true;
 };
 
 //=============================================================================
@@ -238,6 +272,25 @@ class StringFormatData {
  private:
   const uint8_t* input_;
   std::string output_;
+};
+
+// Diagnostic strings have a fixed-size console output buffer. This adapter
+// keeps that limit independent of the CRT's unbounded sprintf output.
+constexpr int32_t kDebugPrintMaxLength = 259;
+class DebugStringFormatData : public StringFormatData {
+ public:
+  using StringFormatData::StringFormatData;
+  bool put(uint16_t c) {
+    if (str().size() == kDebugPrintMaxLength) {
+      truncated_ = true;
+      return false;
+    }
+    return StringFormatData::put(c);
+  }
+  bool truncated() const { return truncated_; }
+
+ private:
+  bool truncated_ = false;
 };
 
 //=============================================================================
@@ -318,8 +371,11 @@ class WideCountFormatData {
 // format_core — printf format string state machine
 //=============================================================================
 // Reference: https://msdn.microsoft.com/en-us/library/56e442dc.aspx
-template <FormatDataSource Data, ArgListSource Args>
-int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide) {
+template <bool CheckGuest = false, FormatDataSource Data, ArgListSource Args>
+int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide,
+                    rex::memory::Memory* checked_memory = nullptr) {
+  constexpr int32_t max_field_length = CheckGuest ? kDebugPrintMaxLength : INT32_MAX;
+  constexpr int32_t max_width = CheckGuest ? INT32_MAX - 1024 : INT32_MAX;
   int32_t count = 0;
 
   char work8[512];
@@ -437,13 +493,15 @@ int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide) {
           width = (int32_t)args.get32();
           if (width < 0) {
             flags |= FF_LeftJustify;
-            width = -width;
+            width = width == INT32_MIN ? INT32_MAX : -width;
           }
+          width = std::min(width, max_width);
           state = FS_PrecisionStart;
           continue;
         } else if (c >= '0' && c <= '9') {
-          width *= 10;
-          width += c - '0';
+          width = width > (INT32_MAX - (c - '0')) / 10
+                      ? max_width
+                      : std::min(width * 10 + c - '0', max_width);
           continue;
         }
         state = FS_PrecisionStart;
@@ -671,11 +729,19 @@ int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide) {
           // %n: write character count to guest memory
           case 'n': {
             auto pointer = (uint32_t)args.get32();
+            if constexpr (CheckGuest) {
+              const uint32_t count_size = (flags & FF_IsShort) ? 2 : 4;
+              if (!pointer || checked_memory->QueryRangeAccess(pointer, count_size) !=
+                                  rex::memory::PageAccess::kReadWrite) {
+                return -1;
+              }
+            }
             if (flags & FF_IsShort) {
               *rex::memory::GuestPtr<rex::be<u16>*>(base, pointer) = (u16)count;
             } else {
               *rex::memory::GuestPtr<rex::be<u32>*>(base, pointer) = (u32)count;
             }
+            state = FS_Unknown;
             continue;
           }
 
@@ -695,7 +761,7 @@ int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide) {
 
           case 's': {
             uint32_t pointer = args.get32();
-            int32_t cap = precision < 0 ? INT32_MAX : precision;
+            int32_t cap = precision < 0 ? max_field_length : std::min(precision, max_field_length);
 
             if (pointer == 0) {
               auto nullstr = "(null)";
@@ -714,7 +780,20 @@ int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide) {
               }
               int32_t length;
 
-              if (!is_wide) {
+              if constexpr (CheckGuest) {
+                length = 0;
+                const uint32_t element_size = is_wide ? 2 : 1;
+                for (; length < cap; ++length) {
+                  if (!IsGuestElementReadable(*checked_memory, pointer, element_size,
+                                              uint32_t(length))) {
+                    return -1;
+                  }
+                  if (is_wide ? !static_cast<const uint16_t*>(str)[length]
+                              : !static_cast<const uint8_t*>(str)[length]) {
+                    break;
+                  }
+                }
+              } else if (!is_wide) {
                 length = 0;
                 for (auto s = (const uint8_t*)str; cap > 0 && *s; ++s, cap--) {
                   length++;
@@ -735,6 +814,12 @@ int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide) {
 
           case 'Z': {
             const uint32_t pointer = args.get32();
+            if constexpr (CheckGuest) {
+              if (pointer && checked_memory->QueryRangeAccess(pointer, 8) ==
+                                 rex::memory::PageAccess::kNoAccess) {
+                return -1;
+              }
+            }
             const uint32_t buffer =
                 pointer ? static_cast<uint32_t>(
                               *rex::memory::GuestPtr<rex::be<uint32_t>*>(base, pointer + 4))
@@ -747,7 +832,15 @@ int32_t format_core(uint8_t* base, Data& data, Args& args, const bool wide) {
               const int32_t bytes = static_cast<int16_t>(
                   static_cast<uint16_t>(*rex::memory::GuestPtr<rex::be<uint16_t>*>(base, pointer)));
               text.is_wide = (flags & FF_IsWide) != 0;
-              text.length = std::max(text.is_wide ? bytes / 2 : bytes, 0);
+              text.length = std::min(std::max(text.is_wide ? bytes / 2 : bytes, 0),
+                                     max_field_length);
+              if constexpr (CheckGuest) {
+                if (text.length && checked_memory->QueryRangeAccess(
+                                       buffer, text.length * (text.is_wide ? 2 : 1)) ==
+                                       rex::memory::PageAccess::kNoAccess) {
+                  return -1;
+                }
+              }
               text.buffer = rex::memory::GuestPtr<void*>(base, buffer);
             }
             break;

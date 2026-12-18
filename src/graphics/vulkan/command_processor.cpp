@@ -28,6 +28,7 @@
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/graphics/frame_queue.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/draw_phase_timer.h>
 #include <rex/graphics/util/float_constants.h>
@@ -140,9 +141,11 @@ REXCVAR_DEFINE_BOOL(vulkan_upload_rebar, true, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_INT32(vulkan_max_frames_in_flight, 0, "GPU/Vulkan",
-                     "How many frames the CPU may queue ahead of the GPU, 1 to 3; 0: 3 (canary). "
-                     "2 shortens waits for resolve readbacks and input latency, 1 more so, at "
-                     "some frame rate when the GPU is the limit")
+                     "How many frames the CPU may queue ahead of the GPU (also the native "
+                     "renderer), 1 to 3; 0: automatic, 1 on integrated GPUs, 2 on others. Each "
+                     "queued frame is a frame of input latency while the GPU is the limit; 1 "
+                     "costs a little frame rate then, 3 only adds latency. Frame generation "
+                     "always uses 2")
     .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
@@ -839,6 +842,14 @@ bool VulkanCommandProcessor::SetupContext() {
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   const ui::vulkan::VulkanDevice::Properties& device_properties = vulkan_device->properties();
+  {
+    // The automatic frame queue depth (FrameQueueDepth) is by GPU type.
+    VkPhysicalDeviceProperties physical_device_properties;
+    vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(
+        vulkan_device->physical_device(), &physical_device_properties);
+    integrated_gpu_ =
+        physical_device_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+  }
 
   // Device-loss breadcrumbs keep the work recorded before each draw (ReIGlue
   // 1100).
@@ -4922,7 +4933,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // life. Or even disregard the viewport bounds range in the fragment shader
   // interlocks case completely - apply the viewport and the scissor offset
   // directly to pixel address and to things like ps_param_gen.
-  draw_util::GetHostViewportInfo(
+  viewport_cache_.Get(
       regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
       device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1],
       REXCVAR_GET(vulkan_reverse_depth_range), normalized_depth_control,
@@ -4985,8 +4996,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   phase_timer.Next(DrawPhase::kVertexData);
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   // Also what the draw reads, for upload hoisting once in the render pass.
-  uint32_t vfetch_addresses[96];
-  uint32_t vfetch_sizes[96];
+  std::pair<uint32_t, uint32_t> vfetch_ranges[96];
   uint32_t vfetch_current_queued = 0;
   {
     // Pixel shaders fetch vertices too, at indices they compute, so their
@@ -5057,28 +5067,17 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         } else {
           vfetch_length = std::min(vfetch_length, SharedMemory::kBufferSize - vfetch_start);
         }
-        vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
+        vfetch_ranges[vfetch_current_queued++] = {vfetch_start & ~uint32_t(3),
+                                                vfetch_length & ~uint32_t(3)};
       }
     }
 
-    if (vfetch_current_queued) {
-      // Pre-acquire the critical region so we're not repeatedly re-acquiring it in RequestRange -
-      // SharedMemory tracks dirty pages and only uploads what actually changed, making redundant
-      // calls cheap under a hoisted lock.
-      auto shared_memory_request_range_hoisted =
-          rex::thread::global_critical_region::AcquireDirect();
-
-      for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
-        if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2, vfetch_sizes[i] << 2,
-                                          SharedMemory::RequestKind::kVertex)) {
-          REXGPU_ERROR(
-              "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
-              "memory",
-              vfetch_addresses[i] << 2, vfetch_sizes[i] << 2);
-          return false;
-        }
-      }
+    if (vfetch_current_queued &&
+        !shared_memory_->RequestRanges(vfetch_ranges, vfetch_current_queued,
+                                       SharedMemory::RequestKind::kVertex)) {
+      REXGPU_ERROR("Failed to request {} vertex buffer ranges in shared memory",
+                   vfetch_current_queued);
+      return false;
     }
   }
 
@@ -5206,7 +5205,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (hoist_render_pass_) {
     // The pixel shader's vertex buffers are among these.
     for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
-      MarkSharedMemoryReadInRenderPass(vfetch_addresses[i] << 2, vfetch_sizes[i] << 2);
+      MarkSharedMemoryReadInRenderPass(vfetch_ranges[i].first, vfetch_ranges[i].second);
     }
     const std::pair<uint32_t, uint32_t> guest_index_range =
         primitive_processor_->last_guest_index_range();
@@ -6876,11 +6875,10 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   if (is_opening_frame) {
     // The resource ring keeps kMaxFramesInFlight slots; waiting for a more
     // recent closed frame only limits how far the CPU runs ahead, without
-    // reusing resources before their fences complete.
-    const int32_t configured_depth = REXCVAR_GET(vulkan_max_frames_in_flight);
-    const uint32_t queue_depth = configured_depth > 0
-                                     ? std::min(uint32_t(configured_depth), kMaxFramesInFlight)
-                                     : kMaxFramesInFlight;
+    // reusing resources before their fences complete. This renderer has no
+    // frame generation.
+    const uint32_t queue_depth = FrameQueueDepth(REXCVAR_GET(vulkan_max_frames_in_flight),
+                                                 integrated_gpu_, false, kMaxFramesInFlight);
     await_submission =
         closed_frame_submissions_[(frame_current_ + kMaxFramesInFlight - queue_depth) %
                                   kMaxFramesInFlight];

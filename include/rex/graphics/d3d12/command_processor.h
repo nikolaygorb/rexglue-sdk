@@ -559,23 +559,11 @@ class D3D12CommandProcessor : public CommandProcessor {
   DeferredCommandList deferred_command_list_;
 
   bool debug_markers_enabled_ = false;
+  // The adapter shares memory with the CPU (UMA: an integrated GPU, or WARP),
+  // for the automatic frame queue depth.
+  bool integrated_gpu_ = false;
 
-  // Viewport info caching - avoids redundant GetHostViewportInfo recalculation
-  // when viewport-affecting register state hasn't changed between draws.
-  struct ViewportCacheKey {
-    uint32_t pa_cl_clip_cntl;
-    uint32_t pa_cl_vte_cntl;
-    uint32_t pa_su_sc_mode_cntl;
-    uint32_t pa_su_vtx_cntl;
-    uint32_t pa_sc_window_offset;
-    uint32_t normalized_depth_control;
-    uint32_t vport_regs[6];  // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
-    uint32_t flags;  // packed: convert_z_to_float24, full_float24, ps_writes_depth, draw scale x/y
-    bool operator==(const ViewportCacheKey&) const = default;
-  };
-  ViewportCacheKey previous_viewport_key_{};
-  draw_util::ViewportInfo previous_viewport_info_{};
-  bool viewport_cache_valid_ = false;
+  draw_util::ViewportCache viewport_cache_;
 
   // Should bindless textures and samplers be used - many times faster
   // UpdateBindings than bindful (that becomes a significant bottleneck with

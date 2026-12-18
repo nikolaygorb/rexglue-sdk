@@ -152,7 +152,8 @@ constexpr int8_t kXenosSamplePositions4x[4][2] = {{-2, -2}, {2, 2}, {-6, 6}, {6,
 uint32_t GetHostSampleXenosPositions(xenos::MsaaSamples msaa_samples, bool native_2x,
                                      bool interlock, int8_t (*positions_out)[2]);
 
-reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs);
+reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs,
+                                               bool remove_noop_stencil = true);
 
 // Direct3D 9 and Xenos constant polygon offset is an absolute floating-point
 // value.
@@ -350,6 +351,62 @@ void GetHostViewportInfo(const RegisterFile& regs, uint32_t draw_resolution_scal
                          bool full_float24_in_0_to_1, bool pixel_shader_writes_depth,
                          ViewportInfo& viewport_info_out, bool window_offset_in_edram = false,
                          bool xenos_sample_positions = false);
+
+// CPU-side viewport calculation cache for consecutive Xenos draws. The key
+// includes every input of GetHostViewportInfo, including live pixel-offset
+// settings and the depth format. Host API state still has its own lifetime.
+class ViewportCache {
+ public:
+  bool Get(const RegisterFile& regs, uint32_t draw_resolution_scale_x,
+           uint32_t draw_resolution_scale_y, bool origin_bottom_left, uint32_t x_max,
+           uint32_t y_max, bool allow_reverse_z, reg::RB_DEPTHCONTROL normalized_depth_control,
+           bool convert_z_to_float24, bool full_float24_in_0_to_1, bool pixel_shader_writes_depth,
+           ViewportInfo& out, bool window_offset_in_edram = false,
+           bool xenos_sample_positions = false) {
+    // Keep the churn fallback inline so it calls the same calculation as a
+    // renderer without a cache, without constructing a key on every draw.
+    if (bypass_draws_) {
+      --bypass_draws_;
+      GetHostViewportInfo(regs, draw_resolution_scale_x, draw_resolution_scale_y,
+                          origin_bottom_left, x_max, y_max, allow_reverse_z,
+                          normalized_depth_control, convert_z_to_float24, full_float24_in_0_to_1,
+                          pixel_shader_writes_depth, out, window_offset_in_edram,
+                          xenos_sample_positions);
+      return false;
+    }
+    return GetCached(regs, draw_resolution_scale_x, draw_resolution_scale_y, origin_bottom_left,
+                     x_max, y_max, allow_reverse_z, normalized_depth_control, convert_z_to_float24,
+                     full_float24_in_0_to_1, pixel_shader_writes_depth, out, window_offset_in_edram,
+                     xenos_sample_positions);
+  }
+  void Reset() {
+    entries_[0].valid = entries_[1].valid = false;
+    recent_ = consecutive_misses_ = bypass_draws_ = 0;
+  }
+
+ private:
+  bool GetCached(const RegisterFile& regs, uint32_t draw_resolution_scale_x,
+                 uint32_t draw_resolution_scale_y, bool origin_bottom_left, uint32_t x_max,
+                 uint32_t y_max, bool allow_reverse_z,
+                 reg::RB_DEPTHCONTROL normalized_depth_control, bool convert_z_to_float24,
+                 bool full_float24_in_0_to_1, bool pixel_shader_writes_depth, ViewportInfo& out,
+                 bool window_offset_in_edram, bool xenos_sample_positions);
+  struct Key {
+    uint32_t controls[6];
+    uint32_t viewport[6];
+    uint32_t scale_x, scale_y, x_max, y_max;
+    uint32_t flags;
+    bool operator==(const Key&) const = default;
+  };
+  struct Entry {
+    Key key{};
+    ViewportInfo info{};
+    bool valid = false;
+  } entries_[2];
+  uint32_t recent_ = 0;
+  uint32_t consecutive_misses_ = 0;
+  uint32_t bypass_draws_ = 0;
+};
 
 struct Scissor {
   // Offset from render target UV = 0 to +UV.

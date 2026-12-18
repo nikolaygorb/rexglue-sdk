@@ -27,6 +27,7 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/frame_queue.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/native/edram_tiles.h>
 #include <rex/graphics/native/resolve_placement.h>
@@ -955,21 +956,16 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
     return;
   }
 
-  // Not before the frame vulkan_max_frames_in_flight (0: kMaxFramesInFlight)
-  // back has finished on the GPU, as the Vulkan backend: fewer frames queued
-  // shorten readback waits and input latency.
+  // Not before the frame vulkan_max_frames_in_flight back has finished on the
+  // GPU, as the Vulkan backend: fewer frames queued shorten readback waits and
+  // input latency (FrameQueueDepth: automatic by GPU type, 2 with frame
+  // generation).
   uint32_t frame_slot = uint32_t(frame_ % kMaxFramesInFlight);
   {
-    const int32_t configured_depth = REXCVAR_GET(vulkan_max_frames_in_flight);
-    uint32_t queue_depth = configured_depth > 0
-                               ? std::min(uint32_t(configured_depth), kMaxFramesInFlight)
-                               : kMaxFramesInFlight;
-    // Frame generation holds a real frame back already: fewer queued ones keep
-    // its latency down.
-    if (const ui::Presenter* fg_presenter = graphics_system_ ? graphics_system_->presenter() : nullptr;
-        fg_presenter && fg_presenter->IsFrameGenerationActive()) {
-      queue_depth = std::min(queue_depth, uint32_t(2));
-    }
+    const ui::Presenter* fg_presenter = graphics_system_ ? graphics_system_->presenter() : nullptr;
+    const uint32_t queue_depth = FrameQueueDepth(
+        REXCVAR_GET(vulkan_max_frames_in_flight), integrated_gpu_,
+        fg_presenter && fg_presenter->IsFrameGenerationActive(), kMaxFramesInFlight);
     const uint64_t await_frame_submission =
         frame_submissions_[uint32_t((frame_ + kMaxFramesInFlight - queue_depth) %
                                     kMaxFramesInFlight)];
@@ -1552,7 +1548,9 @@ void NativeCommandProcessor::LogScaledFetchSummary() {
   for (uint64_t count : c) {
     total += count;
   }
-  if (total) {
+  // A periodic diagnostic: only while frame_stats_interval is on, the window
+  // still restarts every 300 frames either way.
+  if (total && frame_stats_enabled()) {
     REXGPU_INFO(
         "Native renderer: textures resolves wrote, fetches over 300 frames: {} at the scale; at "
         "1x: {} not an unsigned 2D texture, {} mips or linear, {} format, {} resolve layout "
@@ -2667,7 +2665,10 @@ bool NativeCommandProcessor::RedirectFastClear(
     return false;
   }
   ++fast_clear_stats_.redirected;
-  if (fast_clear_stats_.redirected <= 4 || !(fast_clear_stats_.redirected % 1000)) {
+  // The first ones always, then every 1000th only while frame_stats_interval
+  // is on (a title clearing every frame would otherwise log every few seconds).
+  if (fast_clear_stats_.redirected <= 4 ||
+      (frame_stats_enabled() && !(fast_clear_stats_.redirected % 1000))) {
     REXGPU_INFO(
         "Native renderer: fast clear redirected ({} so far, {} with colour; no twin {}, colour "
         "{} (format {}, mask {}, blend {}, shader {}, varying {}), other {}): pitch {} 4x -> "
@@ -2822,7 +2823,13 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   }
 
-  reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
+  // The scene contract also uses stencil attachment identity to propagate
+  // scene scaling and to find the scene's depth. Preserve its existing
+  // classification for the whole session when a temporal consumer (upscaler,
+  // frame generation or scene frames) is configured, including the draws
+  // before the first scene marker, and in any scaled scene interval.
+  reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(
+      regs, !SceneFramesEnabled() && !scene_frames_ && !render_targets_.scene_interval());
   uint32_t ps_param_gen_pos = UINT32_MAX;
   uint32_t interpolator_mask =
       pixel_shader ? (vertex_shader->writes_interpolators() &

@@ -1,9 +1,17 @@
 #include <array>
 #include <bit>
+#include <optional>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <rex/system/format.h>
+#include <rex/system/xmemory.h>
+
+#include "test_memory.h"
+
+namespace rex::kernel::xam {
+std::optional<std::string> FormatRtlDebugPrint(PPCContext& ctx, memory::Memory& memory);
+}
 
 namespace {
 struct Args {
@@ -47,4 +55,77 @@ TEST_CASE("Counted printf strings use their byte length without a terminator", "
   wide[0] = 'A';
   wide[1] = 'B';
   CHECK(Format("%wZ", {16}, memory.data()) == "AB");
+}
+
+TEST_CASE("RtlDebugPrint bounds guest reads and formats register and stack arguments",
+          "[kernel][format][debug_print]") {
+  using namespace rex::memory;
+  auto& memory = rex::testing::GetTestMemory();
+  auto* heap = memory.LookupHeapByType(false, 4096);
+  uint32_t address = 0;
+  REQUIRE(heap->Alloc(4096, 4096, kMemoryAllocationReserve | kMemoryAllocationCommit,
+                      kMemoryProtectRead | kMemoryProtectWrite, false, &address));
+  auto* buffer = memory.TranslateVirtual<char*>(address);
+  std::memcpy(buffer, "GFX", 4);
+  PPCContext ctx{};
+  ctx.r3.u32 = 1;
+  ctx.r4.u32 = address;
+  ctx.r5.u32 = address + 32;
+  ctx.r1.u32 = address + 512;
+  ctx.r6.u32 = 1;
+  ctx.r7.u32 = 2;
+  ctx.r8.u32 = 3;
+  ctx.r9.u32 = 4;
+  ctx.r10.u32 = 5;
+  *memory.TranslateVirtual<rex::be<uint64_t>*>(ctx.r1.u32 + 0x50) = 6;
+  auto format = [&](const char* pattern) {
+    std::strcpy(buffer + 32, pattern);
+    return rex::kernel::xam::FormatRtlDebugPrint(ctx, memory);
+  };
+  CHECK(format("%u %u %u %u %u %u") == "ERR[GFX]: 1 2 3 4 5 6");
+  CHECK(format("%1024u") == "ERR[GFX]: " + std::string(259, ' '));
+  ctx.r6.u32 = address;
+  CHECK(format("%s") == "ERR[GFX]: GFX");
+  ctx.r6.u32 = UINT32_MAX;
+  CHECK_FALSE(format("%s").has_value());
+  ctx.r1.u32 = UINT32_MAX;
+  CHECK_FALSE(format("%u %u %u %u %u %u").has_value());
+  ctx.r6.u32 = address + 256;
+  CHECK(format("a%nb") == "ERR[GFX]: ab");
+  CHECK(uint32_t(*memory.TranslateVirtual<rex::be<uint32_t>*>(address + 256)) == 1);
+  ctx.r5.u32 = UINT32_MAX;
+  CHECK_FALSE(format("ignored").has_value());
+  ctx.r3.u32 = 3;
+  ctx.r5.u32 = address + 32;
+  CHECK_FALSE(format("ignored").has_value());
+  CHECK(heap->Release(address, nullptr));
+}
+
+TEST_CASE("RtlDebugPrint checks strings once per guest page they cross",
+          "[kernel][format][debug_print]") {
+  using namespace rex::memory;
+  auto& memory = rex::testing::GetTestMemory();
+  auto* heap = memory.LookupHeapByType(false, 4096);
+  uint32_t address = 0;
+  REQUIRE(heap->Alloc(8192, 4096, kMemoryAllocationReserve | kMemoryAllocationCommit,
+                      kMemoryProtectRead | kMemoryProtectWrite, false, &address));
+  auto* buffer = memory.TranslateVirtual<char*>(address);
+  std::memcpy(buffer, "%s", 3);
+  std::memcpy(buffer + 4094, "AB", 2);
+  std::memcpy(buffer + 4096, "CD", 3);
+  PPCContext ctx{};
+  ctx.r3.u32 = 2;
+  ctx.r5.u32 = address;
+  ctx.r1.u32 = address + 512;
+  ctx.r6.u32 = address + 4094;
+  CHECK(rex::kernel::xam::FormatRtlDebugPrint(ctx, memory) == "WRN[(null)]: ABCD");
+  CHECK(rex::system::format::IsGuestElementReadable(memory, address, 2, 2047));
+  CHECK(rex::system::format::IsGuestElementReadable(memory, address + 1, 2, 2047));
+
+  // The string runs into a page without committed memory.
+  REQUIRE(heap->Decommit(address + 4096, 4096));
+  CHECK_FALSE(rex::kernel::xam::FormatRtlDebugPrint(ctx, memory).has_value());
+  CHECK_FALSE(rex::system::format::IsGuestElementReadable(memory, address + 1, 2, 2047));
+  CHECK_FALSE(rex::system::format::IsGuestElementReadable(memory, UINT32_MAX, 2, 0));
+  CHECK(heap->Release(address, nullptr));
 }

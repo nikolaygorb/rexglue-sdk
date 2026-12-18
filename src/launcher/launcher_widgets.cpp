@@ -448,13 +448,45 @@ bool Select(const char* id, const std::vector<std::string>& labels, int& selecte
     if (item.pressed) {
       ImGui::OpenPopup("##list");
     }
-    ImGui::SetNextWindowPos(ImVec2(item.bb.Min.x, item.bb.Max.y + 4.0f));
+    // The list stays inside the launcher window, or its last choices can't be
+    // reached: below the field when it fits there, otherwise on the side with
+    // more room, as tall as that room with a scrollbar.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    constexpr float kOptionHeight = 30.0f;
+    constexpr float kGap = 4.0f;
+    constexpr float kMargin = 8.0f;
+    const float list_height =
+        float(labels.size()) * (kOptionHeight + style.ItemSpacing.y) - style.ItemSpacing.y +
+        style.WindowPadding.y * 2.0f;
+    const float room_below = display.y - kMargin - (item.bb.Max.y + kGap);
+    const float room_above = item.bb.Min.y - kGap - kMargin;
+    const bool open_above = list_height > room_below && room_above > room_below;
+    const float max_height = std::max(kOptionHeight + style.WindowPadding.y * 2.0f,
+                                      open_above ? room_above : room_below);
+    const float popup_x =
+        std::max(kMargin, std::min(item.bb.Min.x, display.x - kMargin - popup_width));
+    ImGui::SetNextWindowPos(
+        ImVec2(popup_x, open_above ? item.bb.Min.y - kGap : item.bb.Max.y + kGap),
+        ImGuiCond_Always, ImVec2(0.0f, open_above ? 1.0f : 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(popup_width, 0.0f),
+                                       ImVec2(popup_width, max_height));
     ImGui::SetNextWindowSize(ImVec2(popup_width, 0.0f));
     if (ImGui::BeginPopup("##list")) {
+      const bool appearing = ImGui::IsWindowAppearing();
       for (size_t i = 0; i < labels.size(); ++i) {
         ImGui::PushID(int(i));
         Item option;
-        if (AddItem("##option", ImVec2(popup_width - 12.0f, 30.0f), option)) {
+        // Laid out even where scrolled out of view (its rectangle is known).
+        const bool option_visible =
+            AddItem("##option", ImVec2(popup_width - 12.0f, kOptionHeight), option);
+        if (appearing && selected == int(i)) {
+          // Opened: the current choice in the middle of the list.
+          // The window through GetCurrentContext (see the note at the top).
+          ImGui::ScrollToRect(ImGui::GetCurrentContext()->CurrentWindow, option.bb,
+                              ImGuiScrollFlags_AlwaysCenterY);
+        }
+        if (option_visible) {
           ImDrawList* popup_list = option.window->DrawList;
           const bool on = selected == int(i);
           if (on || option.hovered) {

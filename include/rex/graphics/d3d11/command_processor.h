@@ -358,6 +358,7 @@ class D3D11CommandProcessor : public CommandProcessor {
   bool draw_state_valid_ = false;
   const PipelineCache::Pipeline* current_pipeline_ = nullptr;
   D3D11_PRIMITIVE_TOPOLOGY current_topology_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  draw_util::ViewportCache viewport_cache_;
   D3D11_VIEWPORT current_viewport_ = {};
   D3D11_RECT current_scissor_ = {};
   float current_blend_factor_[4] = {};

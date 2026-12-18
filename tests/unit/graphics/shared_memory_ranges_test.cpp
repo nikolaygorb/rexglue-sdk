@@ -9,10 +9,47 @@
  */
 
 #include "shared_memory_test_utils.h"
+#include "cpu_benchmark_utils.h"
 
 using namespace rex::testing::graphics;
 
+TEST_CASE("Xenos warm vertex residency CPU benchmark", "[.af_cpu_benchmark]") {
+  using Kind = rex::graphics::SharedMemory::RequestKind;
+  auto& memory = rex::testing::GetTestMemory();
+  Allocation allocation{memory.LookupHeapByType(true, 65536)};
+  REQUIRE(allocation.heap->Alloc(
+      0x40000, 0x10000,
+      rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
+      rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite, false,
+      &allocation.address));
+  SnapshotMemory snapshot(memory);
+  const uint32_t start = allocation.address - 0xA0000000;
+  std::pair<uint32_t, uint32_t> ranges[16];
+  for (uint32_t i = 0; i < std::size(ranges); ++i) {
+    ranges[i] = {start + i * 8192, 4096};
+  }
+  REQUIRE(snapshot.RequestRanges(ranges, std::size(ranges), Kind::kVertex));
+  const size_t count = GENERATE(1, 4, 16);
+  CAPTURE(count);
+  const std::string label = std::to_string(count) + " vertex ranges";
+  auto baseline = [&]() {
+    auto lock = rex::thread::global_critical_region::AcquireDirect();
+    bool ok = true;
+    for (size_t i = 0; i < count; ++i) {
+      ok &= snapshot.RequestRange(ranges[i].first, ranges[i].second, Kind::kVertex);
+    }
+    return ok;
+  };
+  auto candidate = [&]() {
+    return snapshot.RequestRanges(ranges, count, Kind::kVertex);
+  };
+  MeasureCpuPair(label, baseline, candidate);
+  CHECK(snapshot.upload_calls == 1);
+}
+
 TEST_CASE("Batched byte ranges upload their page union once", "[graphics][memory]") {
+  using Kind = rex::graphics::SharedMemory::RequestKind;
+  const auto kind = GENERATE(Kind::kVertex, Kind::kMemExport);
   const bool skip_unchanged = GENERATE(false, true);
   FlagOverride hash_mode("shared_memory_skip_unchanged_uploads", skip_unchanged);
   auto& memory = rex::testing::GetTestMemory();
@@ -36,9 +73,9 @@ TEST_CASE("Batched byte ranges upload their page union once", "[graphics][memory
       {start + page - 4, 9},     {start + 17, 19}, {start + 2 * page, 0},
   };
   for (const auto& range : ranges) {
-    REQUIRE(individual.RequestRange(range.first, range.second));
+    REQUIRE(individual.RequestRange(range.first, range.second, kind));
   }
-  REQUIRE(batched.RequestRanges(ranges, sizeof(ranges) / sizeof(ranges[0])));
+  REQUIRE(batched.RequestRanges(ranges, std::size(ranges), kind));
   CHECK(batched.pages == individual.pages);
   CHECK(batched.upload_calls == 1);
   CHECK(batched.uploaded_pages == 3);
@@ -46,7 +83,7 @@ TEST_CASE("Batched byte ranges upload their page union once", "[graphics][memory
   CHECK_FALSE(batched.pages.contains((start / page) + 2));
 
   SECTION("Already valid pages are not requested again") {
-    REQUIRE(batched.RequestRanges(ranges, sizeof(ranges) / sizeof(ranges[0])));
+    REQUIRE(batched.RequestRanges(ranges, std::size(ranges), kind));
     CHECK(batched.upload_calls == 1);
   }
   SECTION("CPU writes still invalidate both snapshots") {
@@ -57,9 +94,9 @@ TEST_CASE("Batched byte ranges upload their page union once", "[graphics][memory
     }
     bytes[17] ^= 0xFF;
     for (const auto& range : ranges) {
-      REQUIRE(individual.RequestRange(range.first, range.second));
+      REQUIRE(individual.RequestRange(range.first, range.second, kind));
     }
-    REQUIRE(batched.RequestRanges(ranges, sizeof(ranges) / sizeof(ranges[0])));
+    REQUIRE(batched.RequestRanges(ranges, std::size(ranges), kind));
     CHECK(batched.pages == individual.pages);
     CHECK(batched.pages.at(start / page)[17] == bytes[17]);
   }
@@ -69,10 +106,43 @@ TEST_CASE("Batched byte ranges upload their page union once", "[graphics][memory
       REQUIRE(memory.TriggerPhysicalMemoryCallbacks(std::move(lock), allocation.address, page, true,
                                                     true));
     }
-    REQUIRE(batched.RequestRanges(ranges, sizeof(ranges) / sizeof(ranges[0])));
+    REQUIRE(batched.RequestRanges(ranges, std::size(ranges), kind));
     CHECK(batched.upload_calls == (skip_unchanged ? 1 : 2));
     CHECK(batched.pages == individual.pages);
   }
+}
+
+TEST_CASE("Warm vertex range batches still materialize pending GPU writes",
+          "[graphics][memory]") {
+  using Kind = rex::graphics::SharedMemory::RequestKind;
+  auto& memory = rex::testing::GetTestMemory();
+  Allocation allocation{memory.LookupHeapByType(true, 65536)};
+  REQUIRE(allocation.heap->Alloc(
+      0x10000, 0x10000,
+      rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
+      rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite, false,
+      &allocation.address));
+  SnapshotMemory snapshot(memory);
+  const uint32_t start = allocation.address - 0xA0000000;
+  const uint32_t page = snapshot.page_size();
+  const std::pair<uint32_t, uint32_t> ranges[] = {
+      {start, 16}, {start, 0}, {start + page, 32}, {start + 2 * page, 16}};
+  REQUIRE(snapshot.RequestRanges(ranges, std::size(ranges), Kind::kVertex));
+  const auto uploads = snapshot.upload_calls;
+  std::vector<std::pair<uint32_t, uint32_t>> materialized;
+  snapshot.SetDeferredGpuWriteHandler([&](uint32_t address, uint32_t length) {
+    materialized.emplace_back(address, length);
+    if (address == start + page) {
+      snapshot.MarkGpuWritten(address, length);
+      snapshot.SetDeferredGpuWritesPending(false);
+    }
+  });
+  snapshot.SetDeferredGpuWritesPending(true);
+  REQUIRE(snapshot.RequestRanges(ranges, std::size(ranges), Kind::kVertex));
+  REQUIRE(materialized.size() == 2);
+  CHECK(materialized[0] == ranges[0]);
+  CHECK(materialized[1] == ranges[2]);
+  CHECK(snapshot.upload_calls == uploads);
 }
 
 TEST_CASE("Invalid and failed batch requests can be retried", "[graphics][memory]") {

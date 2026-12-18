@@ -8,9 +8,80 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <optional>
+#include <string>
+#include <string_view>
+
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
+#include <rex/system/format.h>
+
+namespace rex::kernel::xam {
+namespace {
+
+std::optional<std::string> ReadDebugString(memory::Memory& memory, uint32_t address,
+                                           uint32_t limit) {
+  if (!address) {
+    return std::nullopt;
+  }
+  std::string text;
+  for (uint32_t i = 0; i < limit; ++i) {
+    if (!rex::system::format::IsGuestElementReadable(memory, address, 1, i)) {
+      return std::nullopt;
+    }
+    const char c = *memory.TranslateVirtual<const char*>(address + i);
+    if (!c) {
+      return text;
+    }
+    text.push_back(c);
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<std::string> FormatRtlDebugPrint(PPCContext& ctx, memory::Memory& memory) {
+  using namespace system::format;
+  static constexpr std::string_view kLevelNames[] = {"!!!", "ERR", "WRN"};
+  const uint32_t level = ctx.r3.u32;
+  if (level >= std::size(kLevelNames)) {
+    return std::nullopt;
+  }
+  auto pattern = ReadDebugString(memory, ctx.r5.u32, 4096);
+  if (!pattern) {
+    return std::nullopt;
+  }
+  // The formatter looks ahead by up to two bytes for an I32/I64 modifier.
+  pattern->append(2, '\0');
+  auto component = ReadDebugString(memory, ctx.r4.u32, kDebugPrintMaxLength);
+  auto* base = memory.virtual_membase();
+  StackArgList<true> args(ctx, base, 3, &memory);
+  DebugStringFormatData data(reinterpret_cast<const uint8_t*>(pattern->data()));
+  const int32_t count = format_core<true>(base, data, args, false, &memory);
+  if (!args.valid() || (count < 0 && !data.truncated())) {
+    return std::nullopt;
+  }
+  return fmt::format("{}[{}]: {}", kLevelNames[level], component.value_or("(null)"), data.str());
+}
+
+}  // namespace rex::kernel::xam
+
+REX_HOOK_RAW(__imp__RtlDebugPrint) {
+  if (ctx.r3.u32 > 2) {
+    return;
+  }
+  auto* logger = rex::GetLoggerRaw(rex::log::krnl());
+  auto* thread = rex::runtime::ThreadState::Get();
+  if (logger && logger->should_log(spdlog::level::info) && thread && thread->memory()) {
+    if (auto text = rex::kernel::xam::FormatRtlDebugPrint(ctx, *thread->memory())) {
+      REXKRNL_INFO("RtlDebugPrint: {}", *text);
+    }
+  }
+  ctx.r3.u64 = 0;
+}
+static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_RtlDebugPrint("__imp__RtlDebugPrint",
+                                                             &__imp__RtlDebugPrint);
 
 // kinda gross but oh well
 REX_EXPORT_STUB(__imp__CancelWaitableTimer);
@@ -142,7 +213,6 @@ REX_EXPORT_STUB(__imp__RtlDebugCompactHeap);
 REX_EXPORT_STUB(__imp__RtlDebugEntry);
 REX_EXPORT_STUB(__imp__RtlDebugError);
 REX_EXPORT_STUB(__imp__RtlDebugExit);
-REX_EXPORT_STUB(__imp__RtlDebugPrint);
 REX_EXPORT_STUB(__imp__RtlDebugSetLevel);
 REX_EXPORT_STUB(__imp__RtlDebugWalkHeap);
 REX_EXPORT_STUB(__imp__RtlDestroyHeap);

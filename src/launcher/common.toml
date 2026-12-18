@@ -79,6 +79,33 @@ label = "VSync"
 default = true
 help = "Waits for the monitor's refresh, so the picture never tears. Off answers a little sooner but can tear."
 
+# The frame queue: one row per API that has the setting (the native renderer
+# uses the Vulkan one). Frame generation always queues two frames.
+[[row]]
+page = "Display"
+key = "vulkan_max_frames_in_flight"
+kind = "select"
+label = "Pre-rendered frames"
+choices = [[0, "Auto"], [1, "1 · Low latency"], [2, "2 · Balanced"], [3, "3 · High-end GPUs"]]
+default = 0
+backend = "vulkan"
+lock_if = [
+  { key = "native_frame_generation", value = "fsr3", shows = 2 },
+  { key = "native_frame_generation", value = "fsr4", shows = 2 },
+  { key = "native_frame_generation", value = "dlss", shows = 2 },
+]
+help = "How many frames the CPU prepares ahead of the graphics card. It matters only when the graphics card limits the frame rate: each prepared frame then delays your input by one frame. Auto uses 1 on integrated graphics and 2 on a dedicated graphics card. 1 answers fastest and keeps frames even on a weak graphics card, for a few percent of frame rate. 3 adds a frame of delay and rarely raises the frame rate. Locked at 2 while frame generation is on. Can be changed while the game runs."
+
+[[row]]
+page = "Display"
+key = "d3d12_max_frames_in_flight"
+kind = "select"
+label = "Pre-rendered frames (D3D12)"
+choices = [[0, "Auto"], [1, "1 · Low latency"], [2, "2 · Balanced"], [3, "3 · High-end GPUs"]]
+default = 0
+backend = "d3d12"
+help = "As Pre-rendered frames, for the Emulated renderer on D3D12: how many frames the CPU prepares ahead of the graphics card. Auto uses 1 on integrated graphics and 2 on a dedicated graphics card; 1 answers fastest for a few percent of frame rate, 3 adds a frame of delay. Can be changed while the game runs."
+
 #------------------------------------------------------------------------------
 # Graphics
 #------------------------------------------------------------------------------

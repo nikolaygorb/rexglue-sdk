@@ -16,6 +16,7 @@
 #include <string>
 
 #include <rex/assert.h>
+#include <rex/audio/audio_health.h>
 #include <rex/audio/conversion.h>
 #include <rex/audio/downmix.h>
 #include <rex/audio/flags.h>
@@ -154,12 +155,36 @@ bool SDLAudioDriver::Initialize() {
               static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_),
               REXCVAR_GET(audio_output_channels));
 
+  UpdateDeviceBufferFrames(sdl_device);
+
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
   }
 
   return true;
+}
+
+int SDLAudioDriver::UpdateDeviceBufferFrames(SDL_AudioDeviceID device) {
+  // The period hint is only a request: Bluetooth or a sound server with a fixed quantum may give
+  // the device a bigger buffer, which is what the audio worker's pacing spreads out.
+  SDL_AudioSpec device_spec = {};
+  int sample_frames = 0;
+  uint32_t frames = 0;
+  if (SDL_GetAudioDeviceFormat(device, &device_spec, &sample_frames) && sample_frames > 0) {
+    uint64_t at_guest_rate = static_cast<uint64_t>(sample_frames);
+    if (device_spec.freq > 0 && static_cast<uint32_t>(device_spec.freq) != frame_frequency_) {
+      at_guest_rate = at_guest_rate * frame_frequency_ / static_cast<uint32_t>(device_spec.freq);
+    }
+    frames = static_cast<uint32_t>((at_guest_rate + channel_samples_ - 1) / channel_samples_);
+  }
+  device_buffer_frames_.store(frames, std::memory_order_relaxed);
+  return sample_frames;
+}
+
+int32_t SDLAudioDriver::queued_frame_count() {
+  std::unique_lock<std::mutex> guard(frames_mutex_);
+  return static_cast<int32_t>(frames_queued_.size());
 }
 
 void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
@@ -246,6 +271,10 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
         sdl_callback_count++;
       }
+      // Before the first frame the guest hasn't started; that is no gap.
+      if (driver->health_played_) {
+        AudioHealth::Get().AddSilentFrame(++driver->health_silent_run_);
+      }
       std::memset(data, 0, len);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
@@ -255,6 +284,9 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     } else {
       auto buffer = driver->frames_queued_.front();
       driver->frames_queued_.pop();
+      driver->health_played_ = true;
+      driver->health_silent_run_ = 0;
+      AudioHealth::Get().AddQueuedFrame(static_cast<uint32_t>(driver->frames_queued_.size()));
       const bool muted = REXCVAR_GET(audio_mute);
       if (!muted || meter_enabled) {
         switch (driver->sdl_device_channels_) {

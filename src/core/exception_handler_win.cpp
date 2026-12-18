@@ -27,6 +27,25 @@
 #include <rex/assert.h>
 #include <rex/math.h>
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define REX_EXCEPTION_HANDLER_ASAN 1
+#endif
+#endif
+#if !defined(REX_EXCEPTION_HANDLER_ASAN) && defined(__SANITIZE_ADDRESS__)
+#define REX_EXCEPTION_HANDLER_ASAN 1
+#endif
+#if REX_EXCEPTION_HANDLER_ASAN
+#include <cstdint>
+
+#include <sanitizer/asan_interface.h>
+#if defined(__clang__)
+#define REX_NO_SANITIZE_ADDRESS __attribute__((no_sanitize("address")))
+#else
+#define REX_NO_SANITIZE_ADDRESS __declspec(no_sanitize_address)
+#endif
+#endif
+
 namespace rex::arch {
 
 // Handle of the added VectoredExceptionHandler.
@@ -109,6 +128,32 @@ LONG CALLBACK ExceptionHandlerCallback(PEXCEPTION_POINTERS ex_info) {
   }
   return EXCEPTION_CONTINUE_SEARCH;
 }
+
+#if REX_EXCEPTION_HANDLER_ASAN
+// 64-bit Windows ASan commits its shadow memory on demand: an access to a shadow page not yet
+// committed faults, and the runtime's own vectored handler commits the page and continues. Ours
+// is added later, also as the first handler, so it runs before the runtime's. The instrumented
+// ExceptionHandlerCallback poisons its stack frame's shadow on entry, which on a new thread's
+// stack faults on the same uncommitted shadow again: the handler recursed until the stack ran
+// out, and the process ended with no report (seen in the unit tests that start threads once
+// guest memory is set up). This entry is not instrumented and hands every fault inside the
+// shadow range to the runtime before anything touches the shadow.
+REX_NO_SANITIZE_ADDRESS LONG CALLBACK AsanExceptionHandlerCallback(PEXCEPTION_POINTERS ex_info) {
+  const EXCEPTION_RECORD* record = ex_info->ExceptionRecord;
+  if (record->ExceptionCode == STATUS_ACCESS_VIOLATION && record->NumberParameters >= 2) {
+    size_t shadow_scale = 0;
+    size_t shadow_offset = 0;
+    __asan_get_shadow_mapping(&shadow_scale, &shadow_offset);
+    // The shadow of the whole 47-bit user address space, reserved as one range.
+    const uintptr_t address = uintptr_t(record->ExceptionInformation[1]);
+    const uintptr_t shadow_end = uintptr_t(shadow_offset) + ((uintptr_t(1) << 47) >> shadow_scale);
+    if (address >= uintptr_t(shadow_offset) && address < shadow_end) {
+      return EXCEPTION_CONTINUE_SEARCH;
+    }
+  }
+  return ExceptionHandlerCallback(ex_info);
+}
+#endif
 
 // Last-chance crash report (upstream PR #440, with changes for the ReXGlue
 // fork). The handler above only claims the faults guest memory emulation
@@ -288,7 +333,11 @@ LONG WINAPI CrashUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) {
 
 void ExceptionHandler::Install(Handler fn, void* data) {
   if (!veh_handle_) {
+#if REX_EXCEPTION_HANDLER_ASAN
+    veh_handle_ = AddVectoredExceptionHandler(1, AsanExceptionHandlerCallback);
+#else
     veh_handle_ = AddVectoredExceptionHandler(1, ExceptionHandlerCallback);
+#endif
     previous_terminate_handler = std::set_terminate(TerminateHandler);
     std::signal(SIGABRT, AbortSignalHandler);
     SetUnhandledExceptionFilter(CrashUnhandledExceptionFilter);

@@ -169,7 +169,8 @@ bool IsVIZSurveyDraw(const RegisterFile& regs) {
          pa_sc_viz_query.kill_pix_post_hi_z;
 }
 
-reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs) {
+reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs,
+                                               bool remove_noop_stencil) {
   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (edram_mode != xenos::EdramMode::kColorDepth && edram_mode != xenos::EdramMode::kDepthOnly) {
     // Both depth and stencil disabled (EDRAM depth and stencil ignored).
@@ -194,8 +195,21 @@ reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs) {
       depthcontrol.zfunc == xenos::CompareFunction::kAlways) {
     depthcontrol.z_enable = 0;
   }
-  // Stencil is more complex and is expected to be usually enabled explicitly
-  // when needed.
+  // Stencil that always passes and keeps the value on every enabled face
+  // requires no depth/stencil attachment. Binding the otherwise unused EDRAM
+  // range may clip a color target (seen in Brink).
+  if (remove_noop_stencil && depthcontrol.stencil_enable &&
+      depthcontrol.stencilfunc == xenos::CompareFunction::kAlways &&
+      depthcontrol.stencilfail == xenos::StencilOp::kKeep &&
+      depthcontrol.stencilzpass == xenos::StencilOp::kKeep &&
+      depthcontrol.stencilzfail == xenos::StencilOp::kKeep &&
+      (!depthcontrol.backface_enable ||
+       (depthcontrol.stencilfunc_bf == xenos::CompareFunction::kAlways &&
+        depthcontrol.stencilfail_bf == xenos::StencilOp::kKeep &&
+        depthcontrol.stencilzpass_bf == xenos::StencilOp::kKeep &&
+        depthcontrol.stencilzfail_bf == xenos::StencilOp::kKeep))) {
+    depthcontrol.stencil_enable = 0;
+  }
   return depthcontrol;
 }
 
@@ -380,13 +394,14 @@ bool IsPixelShaderNeededWithRasterization(const Shader& shader, const RegisterFi
   return false;
 }
 
-void GetHostViewportInfo(const RegisterFile& regs, uint32_t draw_resolution_scale_x,
+static void CalculateHostViewportInfo(const RegisterFile& regs, uint32_t draw_resolution_scale_x,
                          uint32_t draw_resolution_scale_y, bool origin_bottom_left, uint32_t x_max,
                          uint32_t y_max, bool allow_reverse_z,
                          reg::RB_DEPTHCONTROL normalized_depth_control, bool convert_z_to_float24,
                          bool full_float24_in_0_to_1, bool pixel_shader_writes_depth,
                          ViewportInfo& viewport_info_out, bool window_offset_in_edram,
-                         bool xenos_sample_positions) {
+                         bool xenos_sample_positions, bool half_pixel_offset,
+                         bool scaled_half_pixel_offset) {
   assert_not_zero(draw_resolution_scale_x);
   assert_not_zero(draw_resolution_scale_y);
 
@@ -544,13 +559,12 @@ void GetHostViewportInfo(const RegisterFile& regs, uint32_t draw_resolution_scal
     offset_add_xy[0] += float(pa_sc_window_offset.window_x_offset);
     offset_add_xy[1] += float(pa_sc_window_offset.window_y_offset);
   }
-  if (REXCVAR_GET(half_pixel_offset) && pa_su_vtx_cntl.pix_center == xenos::PixelCenter::kD3DZero) {
+  if (half_pixel_offset && pa_su_vtx_cntl.pix_center == xenos::PixelCenter::kD3DZero) {
     // Half a guest pixel is one or more whole host pixels at a scale above 1,
     // which leaves the first host row and column of a region uncovered; the
     // host-pixel mode keeps them covered (see the cvar).
-    const bool in_host_pixels = REXCVAR_GET(draw_resolution_scaled_half_pixel_offset);
-    offset_add_xy[0] += GetHalfPixelOffset(draw_resolution_scale_x, in_host_pixels);
-    offset_add_xy[1] += GetHalfPixelOffset(draw_resolution_scale_y, in_host_pixels);
+    offset_add_xy[0] += GetHalfPixelOffset(draw_resolution_scale_x, scaled_half_pixel_offset);
+    offset_add_xy[1] += GetHalfPixelOffset(draw_resolution_scale_y, scaled_half_pixel_offset);
   }
   // Only scale the whole pixel part of the viewport offset. Keep the Xenos
   // sample offset in host pixels since programmed sample positions don't scale
@@ -787,6 +801,75 @@ void GetHostViewportInfo(const RegisterFile& regs, uint32_t draw_resolution_scal
     viewport_info_out.ndc_scale[i] = ndc_scale[i];
     viewport_info_out.ndc_offset[i] = ndc_offset[i];
   }
+}
+
+void GetHostViewportInfo(const RegisterFile& regs, uint32_t draw_resolution_scale_x,
+                         uint32_t draw_resolution_scale_y, bool origin_bottom_left, uint32_t x_max,
+                         uint32_t y_max, bool allow_reverse_z,
+                         reg::RB_DEPTHCONTROL normalized_depth_control, bool convert_z_to_float24,
+                         bool full_float24_in_0_to_1, bool pixel_shader_writes_depth,
+                         ViewportInfo& viewport_info_out, bool window_offset_in_edram,
+                         bool xenos_sample_positions) {
+  CalculateHostViewportInfo(
+      regs, draw_resolution_scale_x, draw_resolution_scale_y, origin_bottom_left, x_max, y_max,
+      allow_reverse_z, normalized_depth_control, convert_z_to_float24, full_float24_in_0_to_1,
+      pixel_shader_writes_depth, viewport_info_out, window_offset_in_edram, xenos_sample_positions,
+      REXCVAR_GET(half_pixel_offset), REXCVAR_GET(draw_resolution_scaled_half_pixel_offset));
+}
+
+bool ViewportCache::GetCached(const RegisterFile& regs, uint32_t draw_resolution_scale_x,
+                        uint32_t draw_resolution_scale_y, bool origin_bottom_left, uint32_t x_max,
+                        uint32_t y_max, bool allow_reverse_z,
+                        reg::RB_DEPTHCONTROL normalized_depth_control, bool convert_z_to_float24,
+                        bool full_float24_in_0_to_1, bool pixel_shader_writes_depth,
+                        ViewportInfo& out, bool window_offset_in_edram,
+                        bool xenos_sample_positions) {
+  const bool half_pixel_offset = REXCVAR_GET(half_pixel_offset);
+  const bool scaled_half_pixel_offset = REXCVAR_GET(draw_resolution_scaled_half_pixel_offset);
+  const Key key = {
+      {regs[XE_GPU_REG_PA_CL_CLIP_CNTL], regs[XE_GPU_REG_PA_CL_VTE_CNTL],
+       regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL], regs[XE_GPU_REG_PA_SU_VTX_CNTL],
+       regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET], normalized_depth_control.value},
+      {regs[XE_GPU_REG_PA_CL_VPORT_XSCALE], regs[XE_GPU_REG_PA_CL_VPORT_XOFFSET],
+       regs[XE_GPU_REG_PA_CL_VPORT_YSCALE], regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET],
+       regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE], regs[XE_GPU_REG_PA_CL_VPORT_ZOFFSET]},
+      draw_resolution_scale_x, draw_resolution_scale_y, x_max, y_max,
+      uint32_t(origin_bottom_left) | (uint32_t(allow_reverse_z) << 1) |
+          (uint32_t(convert_z_to_float24) << 2) | (uint32_t(full_float24_in_0_to_1) << 3) |
+          (uint32_t(pixel_shader_writes_depth) << 4) | (uint32_t(window_offset_in_edram) << 5) |
+          (uint32_t(xenos_sample_positions) << 6) | (uint32_t(half_pixel_offset) << 7) |
+          (uint32_t(scaled_half_pixel_offset) << 8) |
+          (uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples) << 9) |
+          (uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format) << 11)};
+  if (entries_[recent_].valid && entries_[recent_].key == key) {
+    out = entries_[recent_].info;
+    consecutive_misses_ = 0;
+    return true;
+  }
+  // Two entries cover the common case of draws alternating between a scene
+  // viewport and a small auxiliary viewport, retaining the most recent on a miss.
+  recent_ ^= 1;
+  Entry& entry = entries_[recent_];
+  if (entry.valid && entry.key == key) {
+    out = entry.info;
+    consecutive_misses_ = 0;
+    return true;
+  }
+  CalculateHostViewportInfo(
+      regs, draw_resolution_scale_x, draw_resolution_scale_y, origin_bottom_left, x_max, y_max,
+      allow_reverse_z, normalized_depth_control, convert_z_to_float24, full_float24_in_0_to_1,
+      pixel_shader_writes_depth, entry.info, window_offset_in_edram, xenos_sample_positions,
+      half_pixel_offset, scaled_half_pixel_offset);
+  entry.key = key;
+  entry.valid = true;
+  out = entry.info;
+  if (++consecutive_misses_ == 4) {
+    consecutive_misses_ = 0;
+    // Retry within a fraction of a typical frame while avoiding repeated key
+    // construction for draws with continuously changing viewports.
+    bypass_draws_ = 128;
+  }
+  return false;
 }
 
 void GetScissor(const RegisterFile& regs, Scissor& scissor_out, bool clamp_to_surface_pitch,

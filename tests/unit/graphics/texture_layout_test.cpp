@@ -11,6 +11,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/xenos.h>
@@ -39,6 +40,10 @@ TEST_CASE("Normal 1D texture layout has one row", "[graphics][texture]") {
 
 namespace {
 
+struct TextureKeyTestAccess : TextureCache {
+  using TextureCache::TextureKey;
+};
+
 // A 256x256 2D texture with mips 0...8 and the given addresses (in 4 KB pages).
 xenos::xe_gpu_texture_fetch_t Make2DFetch(uint32_t base_page, uint32_t mip_page,
                                           uint32_t mip_min_level) {
@@ -55,6 +60,111 @@ xenos::xe_gpu_texture_fetch_t Make2DFetch(uint32_t base_page, uint32_t mip_page,
 }
 
 }  // namespace
+
+TEST_CASE("Tiled or packed 1D fetches cannot reach a layout or sampler", "[graphics][texture]") {
+  auto fetch = Make2DFetch(0x100, 0x200, 0);
+  fetch.dimension = xenos::DataDimension::k1D;
+  fetch.size_1d.width = 255;
+  SECTION("Tiled") { fetch.tiled = 1; }
+  SECTION("Packed") { fetch.packed_mips = 1; }
+  uint32_t width = 123, height = 123, depth = 123;
+  uint32_t base = 123, mip = 123, min_level = 123, max_level = 123;
+  CHECK_FALSE(texture_util::GetSubresourcesFromFetchConstant(fetch, &width, &height, &depth,
+                                                            &base, &mip, &min_level, &max_level));
+  CHECK(width == 0);
+  CHECK(height == 0);
+  CHECK(depth == 0);
+  CHECK(base == 0);
+  CHECK(mip == 0);
+  CHECK(min_level == 0);
+  CHECK(max_level == 0);
+}
+
+TEST_CASE("Dimension flags without a size meaning keep the texture bound",
+          "[graphics][texture]") {
+  auto fetch = Make2DFetch(0x100, 0x200, 0);
+  uint32_t expected_depth = 0;
+  SECTION("Stacked 1D") {
+    fetch.dimension = xenos::DataDimension::k1D;
+    fetch.size_1d.width = 255;
+    fetch.stacked = 1;
+  }
+  SECTION("Stacked 3D") {
+    fetch.dimension = xenos::DataDimension::k3D;
+    fetch.size_3d.width = 63;
+    fetch.size_3d.height = 63;
+    fetch.size_3d.depth = 3;
+    fetch.stacked = 1;
+    expected_depth = 3;
+  }
+  SECTION("Cube with another face count or the stacked flag") {
+    fetch.dimension = xenos::DataDimension::kCube;
+    expected_depth = 5;
+    SECTION("Face count") { fetch.size_2d.stack_depth = 4; }
+    SECTION("Stacked") {
+      fetch.size_2d.stack_depth = 5;
+      fetch.stacked = 1;
+    }
+  }
+  uint32_t depth = 123, base = 0;
+  CHECK(texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, &depth, &base,
+                                                       nullptr, nullptr, nullptr));
+  CHECK(depth == expected_depth);
+  CHECK(base == 0x100);
+}
+
+TEST_CASE("Physical texture ranges must fit before host image creation", "[graphics][texture]") {
+  TextureKeyTestAccess::TextureKey key;
+  key.dimension = xenos::DataDimension::k2DOrStacked;
+  key.width_minus_1 = key.height_minus_1 = 63;
+  key.pitch = 2;
+  key.format = xenos::TextureFormat::k_8_8_8_8;
+  key.base_page = 0x100;
+  CHECK(key.IsGuestLayoutValid(key.GetGuestLayout()));
+
+  SECTION("Exact base extent at the end of physical memory") {
+    key.base_page = 0x1FFFC;
+    CHECK(key.IsGuestLayoutValid(key.GetGuestLayout()));
+    key.base_page++;
+    CHECK_FALSE(key.IsGuestLayoutValid(key.GetGuestLayout()));
+  }
+  SECTION("Mip extent at the end of physical memory") {
+    key.base_page = 0x100;
+    key.mip_page = 0x1FFFE;
+    key.mip_max_level = 1;
+    CHECK(key.IsGuestLayoutValid(key.GetGuestLayout()));
+    key.mip_max_level = 2;
+    CHECK_FALSE(key.IsGuestLayoutValid(key.GetGuestLayout()));
+  }
+  SECTION("Compressed or stacked data retains real layout size") {
+    key.tiled = 1;
+    key.format = xenos::TextureFormat::k_DXT1;
+    key.depth_or_array_size_minus_1 = 4;
+    CHECK(key.IsGuestLayoutValid(key.GetGuestLayout()));
+    key.base_page = 0x1FFFF;
+    CHECK_FALSE(key.IsGuestLayoutValid(key.GetGuestLayout()));
+  }
+  SECTION("Overflow and unsupported sub-byte formats have no usable layout") {
+    key.format = xenos::TextureFormat::k_1;
+    CHECK_FALSE(key.IsGuestLayoutValid(key.GetGuestLayout()));
+    key.format = xenos::TextureFormat::k_32_32_32_32_FLOAT;
+    key.width_minus_1 = key.height_minus_1 = 8191;
+    key.depth_or_array_size_minus_1 = 63;
+    key.pitch = 256;
+    CHECK_FALSE(key.IsGuestLayoutValid(key.GetGuestLayout()));
+  }
+  SECTION("Constant-swizzle placeholder has no data to validate") {
+    key.base_page = 0;
+    CHECK(key.IsGuestLayoutValid(key.GetGuestLayout()));
+  }
+  SECTION("Wide 1D remains a valid mapped grid") {
+    key.dimension = xenos::DataDimension::k1D;
+    key.width_minus_1 = 8191;
+    key.height_minus_1 = 2;
+    key.pitch = 256;
+    CHECK(key.IsGuestLayoutValid(key.GetGuestLayout()));
+  }
+}
 
 // xenia-canary 4a863a0e1: a nonzero minimum mip level is sampler state and doesn't mean the base
 // is missing - the base stays when it has its own page.

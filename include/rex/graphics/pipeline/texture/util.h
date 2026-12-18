@@ -29,7 +29,10 @@ namespace rex::graphics::texture_util {
 // Extracts the size from the fetch constant, and also cleans up addresses and
 // mip range based on the base and mip addresses and guest mip levels. Returns 6
 // faces for cube textures.
-void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
+// Returns false for a tiled or packed 1D texture, which has no defined layout.
+// Requested outputs are zeroed in this case so callers using only the
+// sampler's mip range can proceed safely.
+bool GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
                                       uint32_t* width_minus_1_out, uint32_t* height_minus_1_out,
                                       uint32_t* depth_or_array_size_minus_1_out,
                                       uint32_t* base_page_out, uint32_t* mip_page_out,

@@ -342,7 +342,7 @@ class XThread : public XObject {
   uint32_t last_error();
   void set_last_error(uint32_t error_code);
   void set_name(const std::string_view name);
-  const std::string& thread_name() const { return thread_name_; }
+  std::string thread_name() const;
 
   X_STATUS Create();
   X_STATUS Exit(int exit_code);
@@ -465,7 +465,7 @@ class XThread : public XObject {
   bool early_resume_ = false;
 #endif
 
-  std::mutex thread_lock_;
+  mutable std::mutex thread_lock_;
 
   rex::thread::global_critical_region global_critical_region_;
   uint32_t apc_lock_old_irql_ = 0;

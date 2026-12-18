@@ -252,9 +252,14 @@ void XThread::set_name(const std::string_view name) {
 
   if (thread_) {
     // May be getting set before the thread is created.
-    // One the thread is ready it will handle it.
+    // Once the thread is ready it will handle it.
     thread_->set_name(thread_name_);
   }
+}
+
+std::string XThread::thread_name() const {
+  std::lock_guard<std::mutex> lock(thread_lock_);
+  return thread_name_;
 }
 
 static uint8_t GetFakeCpuNumber(uint8_t proc_mask) {
@@ -502,17 +507,17 @@ X_STATUS XThread::Create() {
   rex::thread::Thread::CreationParameters params;
   params.stack_size = 16_MiB;  // Allocate a big host stack.
   params.create_suspended = true;
-  thread_ = rex::thread::Thread::Create(params, [this]() {
+  auto created_thread = rex::thread::Thread::Create(params, [this]() {
     rex::initialize_seh_thread();
     runtime::ThreadState::Bind(thread_state_.get());
 
     // Set thread ID override. This is used by logging.
     rex::thread::set_current_thread_id(handle());
 
-    // Set name immediately, if we have one.
-    thread_->set_name(thread_name_);
-
-    PROFILE_THREAD_ENTER(thread_name_.c_str());
+    // The host name is applied when the suspended thread is published. Keep
+    // a snapshot for the profiler while the guest may rename this thread.
+    const std::string startup_name = thread_name();
+    PROFILE_THREAD_ENTER(startup_name.c_str());
     PROFILE_THREAD_CREATED();
 
     // Execute user code.
@@ -529,15 +534,21 @@ X_STATUS XThread::Create() {
     ReleaseHandle();
   });
 
-  if (!thread_) {
+  if (!created_thread) {
     // TODO(benvanik): translate error?
     REXSYS_ERROR("CreateThread failed");
     return X_STATUS_NO_MEMORY;
   }
 
-  // Set the thread name based on host ID (for easier debugging).
-  if (thread_name_.empty()) {
-    set_name(fmt::format("XThread{:04X}", thread_->system_id()));
+  // Publish the host thread and apply the latest name atomically with
+  // respect to guest SetThreadName. A late startup cannot overwrite a rename.
+  {
+    std::lock_guard<std::mutex> lock(thread_lock_);
+    thread_ = std::move(created_thread);
+    if (thread_name_.empty()) {
+      thread_name_ = fmt::format("XThread{:04X} ({:08X})", thread_->system_id(), handle());
+    }
+    thread_->set_name(thread_name_);
   }
 
   if (creation_params_.creation_flags & 0x60) {
@@ -648,7 +659,7 @@ X_STATUS XThread::Terminate(int exit_code) {
 
 void XThread::Execute() {
   REXSYS_NOISY_DEBUG("Execute thid {} (handle={:08X}, '{}', native={:08X})", thread_id_, handle(),
-                     thread_name_, thread_->system_id());
+                     thread_name(), thread_->system_id());
 
   // Let the kernel know we are starting.
   kernel_state_->OnThreadExecute(this);
@@ -1504,7 +1515,7 @@ bool XThread::Save(stream::ByteStream* stream) {
   }
 
   stream->Write(kThreadSaveSignature);
-  stream->Write(thread_name_);
+  stream->Write(thread_name());
 
   ThreadSavedState state;
   state.thread_id = thread_id_;
@@ -1581,15 +1592,13 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state, stream::ByteStre
     rex::thread::Thread::CreationParameters params;
     params.create_suspended = true;  // Not done restoring yet.
     params.stack_size = 16_MiB;
-    thread->thread_ = rex::thread::Thread::Create(params, [thread, state]() {
+    auto created_thread = rex::thread::Thread::Create(params, [thread, state]() {
       // Set thread ID override. This is used by logging.
       rex::thread::set_current_thread_id(thread->handle());
       runtime::ThreadState::Bind(thread->thread_state_.get());
 
-      // Set name immediately, if we have one.
-      thread->thread_->set_name(thread->name());
-
-      PROFILE_THREAD_ENTER(thread->name().c_str());
+      const std::string startup_name = thread->thread_name();
+      PROFILE_THREAD_ENTER(startup_name.c_str());
 
       current_xthread_tls_ = thread;
 
@@ -1616,7 +1625,14 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state, stream::ByteStre
       // Release the self-reference to the thread.
       thread->ReleaseHandle();
     });
-    assert_not_null(thread->thread_);
+    assert_not_null(created_thread);
+    {
+      std::lock_guard<std::mutex> lock(thread->thread_lock_);
+      thread->thread_ = std::move(created_thread);
+      if (thread->thread_) {
+        thread->thread_->set_name(thread->thread_name_);
+      }
+    }
 
     // NOTE(tomc): if this is kept and processor notification dispatch is implemented,
     //             this needs to send a signal to the processor that a thread was started
@@ -1633,7 +1649,7 @@ XHostThread::XHostThread(KernelState* kernel_state, uint32_t stack_size, uint32_
 
 void XHostThread::Execute() {
   REXSYS_DEBUG("XThread::Execute thid {} (handle={:08X}, '{}', native={:08X}, <host>)", thread_id_,
-               handle(), thread_name_, thread_->system_id());
+               handle(), thread_name(), thread_->system_id());
 
   // Let the kernel know we are starting.
   kernel_state_->OnThreadExecute(this);

@@ -912,7 +912,7 @@ bool D3D11CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   bool convert_z_to_float24 = render_target_cache_->depth_float24_convert_in_pixel_shader();
   bool ps_writes_depth = pixel_shader && pixel_shader->writes_depth();
   draw_util::ViewportInfo viewport_info;
-  draw_util::GetHostViewportInfo(regs, draw_resolution_scale_x, draw_resolution_scale_y, true,
+  viewport_cache_.Get(regs, draw_resolution_scale_x, draw_resolution_scale_y, true,
                                  D3D11_VIEWPORT_BOUNDS_MAX, D3D11_VIEWPORT_BOUNDS_MAX, false,
                                  normalized_depth_control, convert_z_to_float24, true,
                                  ps_writes_depth, viewport_info, window_offset_tiles != 0, false);
@@ -978,8 +978,7 @@ bool D3D11CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // Ensure vertex buffers are resident.
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   {
-    uint32_t vfetch_addresses[96];
-    uint32_t vfetch_sizes[96];
+    std::pair<uint32_t, uint32_t> vfetch_ranges[96];
     uint32_t vfetch_current_queued = 0;
     // Pixel shaders fetch vertices too, at indices they compute, so their
     // buffers are requested whole (xenia-canary fc87e0269, xenia-edge
@@ -1035,23 +1034,16 @@ bool D3D11CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         } else {
           vfetch_length = std::min(vfetch_length, SharedMemory::kBufferSize - vfetch_start);
         }
-        vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
+        vfetch_ranges[vfetch_current_queued++] = {vfetch_start & ~uint32_t(3),
+                                                vfetch_length & ~uint32_t(3)};
       }
     }
-    if (vfetch_current_queued) {
-      // Pre-acquire the critical region so it's not repeatedly re-acquired in
-      // RequestRange.
-      auto shared_memory_request_range_hoisted =
-          rex::thread::global_critical_region::AcquireDirect();
-      for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
-        if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2, vfetch_sizes[i] << 2,
-                                          SharedMemory::RequestKind::kVertex)) {
-          REXGPU_ERROR("Failed to request vertex buffer at 0x{:08X} (size {}) in the shared memory",
-                       vfetch_addresses[i] << 2, vfetch_sizes[i] << 2);
-          return false;
-        }
-      }
+    if (vfetch_current_queued &&
+        !shared_memory_->RequestRanges(vfetch_ranges, vfetch_current_queued,
+                                       SharedMemory::RequestKind::kVertex)) {
+      REXGPU_ERROR("Failed to request {} vertex buffer ranges in shared memory",
+                   vfetch_current_queued);
+      return false;
     }
   }
 

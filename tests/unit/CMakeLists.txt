@@ -18,6 +18,7 @@ add_executable(unit_tests
     graphics/gpu_breadcrumbs_test.cpp
     graphics/register_draw_test.cpp
     ui/present_rate_limiter_test.cpp
+    ui/overlay_font_test.cpp
     ui/guest_output_liveness_test.cpp
     ui/shader_compile_filter_test.cpp
     ui/display_aspect_test.cpp
@@ -48,6 +49,8 @@ add_executable(unit_tests
     kernel/critical_section_test.cpp
     core/cvar_test.cpp
     launcher/settings_test.cpp
+    launcher/manifest_test.cpp
+    graphics/frame_queue_test.cpp
     ${PROJECT_SOURCE_DIR}/src/launcher/launcher_settings.cpp
     ${PROJECT_SOURCE_DIR}/src/launcher/launcher_manifest.cpp
     core/fiber_test.cpp
@@ -107,6 +110,8 @@ add_executable(unit_tests
     audio/xma_packet_test.cpp
     audio/xma_work_test.cpp
     audio/audio_output_fallback_test.cpp
+    audio/audio_health_test.cpp
+    audio/audio_callback_pacer_test.cpp
     input/input_assignment_test.cpp
     input/mnk_stick_test.cpp
     input/mnk_capture_test.cpp
@@ -278,6 +283,9 @@ target_link_libraries(unit_tests PRIVATE
     rexruntime
     Catch2::Catch2WithMain
 )
+# The launcher's common rows, parsed as shipped (launcher/manifest_test.cpp).
+target_compile_definitions(unit_tests PRIVATE
+    REX_LAUNCHER_COMMON_TOML="${PROJECT_SOURCE_DIR}/src/launcher/common.toml")
 if(REXGLUE_USE_D3D11)
     # The D3D11 UI backend is in rexui only with the option on.
     target_sources(unit_tests PRIVATE ui/d3d11_presenter_test.cpp)
@@ -356,3 +364,8 @@ catch_discover_tests(unit_tests
         LABELS "unit"
         TIMEOUT 60
 )
+
+# The runtime integration test owns its own process-wide guest memory mapping.
+add_test(NAME unit.xthread_rename_startup
+    COMMAND unit_tests "[.thread_name_integration]")
+set_tests_properties(unit.xthread_rename_startup PROPERTIES LABELS "unit" TIMEOUT 60)

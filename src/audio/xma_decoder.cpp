@@ -22,6 +22,8 @@
 #include <rex/system/thread_state.h>
 #include <rex/system/xthread.h>
 
+#include "audio_thread_priority.h"
+
 extern "C" {
 #include "libavutil/log.h"
 }  // extern "C"
@@ -133,6 +135,7 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   worker_thread_->set_name("XMA Decoder");
 
   worker_thread_->Create();
+  ApplyAudioThreadPriority(worker_thread_->thread());
 
   return X_STATUS_SUCCESS;
 }

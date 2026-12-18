@@ -110,6 +110,10 @@ if(APPLE)
 elseif(UNIX)
     target_link_libraries(rexcore PRIVATE pthread rt dl)
 endif()
+if(UNIX)
+    # system_posix.cpp shows ShowSimpleMessageBox with SDL; rexruntime links SDL3 already.
+    target_link_libraries(rexcore PRIVATE SDL3::SDL3)
+endif()
 
 target_link_libraries(rexcore
     PUBLIC

@@ -59,7 +59,8 @@ REXCVAR_DEFINE_INT32(trace_replay_draw_limit, -1, "GPU/Trace",
 REXCVAR_DEFINE_INT32(frame_stats_interval, 0, "GPU",
                      "Log guest frame pacing (fps and frame time percentiles between swaps), the "
                      "renderer's draw and graphics card times and the uploads every this many "
-                     "seconds; 0 = off")
+                     "seconds, and let the renderers' periodic diagnostic lines through; 0 = off "
+                     "(only their first occurrences)")
     .range(0, 3600);
 
 REXCVAR_DEFINE_BOOL(gpu_indirect_buffer_survey, false, "GPU",

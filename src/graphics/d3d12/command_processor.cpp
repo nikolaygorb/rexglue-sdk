@@ -23,6 +23,7 @@
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/frame_queue.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/float_constants.h>
@@ -42,9 +43,10 @@
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(d3d12_max_frames_in_flight, 0, "GPU/D3D12",
-                     "How many frames the CPU may queue ahead of the GPU, 1 to 3; 0: 3 (canary). "
-                     "1 keeps the GPU at most one frame behind (Fable II flicker when the GPU "
-                     "falls behind), at some frame rate when the GPU is the limit")
+                     "How many frames the CPU may queue ahead of the GPU, 1 to 3; 0: automatic, "
+                     "1 on integrated GPUs (shared memory), 2 on others. Each queued frame is a "
+                     "frame of input latency while the GPU is the limit; 1 keeps the GPU at most "
+                     "one frame behind, at a little frame rate")
     .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
@@ -789,6 +791,15 @@ bool D3D12CommandProcessor::SetupContext() {
   const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
   ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
+  {
+    // The automatic frame queue depth (FrameQueueDepth): memory shared with
+    // the CPU is an integrated GPU (or WARP).
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+    integrated_gpu_ = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,
+                                                            &architecture,
+                                                            sizeof(architecture))) &&
+                      architecture.UMA;
+  }
 
   completion_timeline_ = ui::d3d12::D3D12GPUCompletionTimeline::Create(device);
   queue_operations_since_submission_completion_timeline_ =
@@ -2785,39 +2796,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   bool xenos_sample_positions_viewport =
       !host_render_targets_used || xenos_sample_positions_used();
 
-  // Build a cache key from all viewport-affecting state to skip redundant
-  // recalculation when the viewport registers haven't changed between draws.
-  ViewportCacheKey viewport_key;
-  viewport_key.pa_cl_clip_cntl = regs[XE_GPU_REG_PA_CL_CLIP_CNTL];
-  viewport_key.pa_cl_vte_cntl = regs[XE_GPU_REG_PA_CL_VTE_CNTL];
-  viewport_key.pa_su_sc_mode_cntl = regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL];
-  viewport_key.pa_su_vtx_cntl = regs[XE_GPU_REG_PA_SU_VTX_CNTL];
-  viewport_key.pa_sc_window_offset = regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
-  viewport_key.normalized_depth_control = normalized_depth_control.value;
-  std::memcpy(viewport_key.vport_regs, &regs[XE_GPU_REG_PA_CL_VPORT_XSCALE],
-              sizeof(viewport_key.vport_regs));
-  // With a scale threshold the scale can differ per draw, and the cached
-  // viewport has to match it.
-  viewport_key.flags = (uint32_t(convert_z_to_float24) << 0) |
-                       (uint32_t(host_render_targets_used) << 1) |
-                       (uint32_t(ps_writes_depth) << 2) | (draw_resolution_scale_x << 3) |
-                       (draw_resolution_scale_y << 8) | (uint32_t(window_offset_tiles != 0) << 13) |
-                       (uint32_t(xenos_sample_positions_viewport) << 14) |
-                       (uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples) << 15);
-
   draw_util::ViewportInfo viewport_info;
-  if (viewport_cache_valid_ && viewport_key == previous_viewport_key_) {
-    viewport_info = previous_viewport_info_;
-  } else {
-    draw_util::GetHostViewportInfo(regs, draw_resolution_scale_x, draw_resolution_scale_y, true,
-                                   D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, false,
-                                   normalized_depth_control, convert_z_to_float24,
-                                   host_render_targets_used, ps_writes_depth, viewport_info,
-                                   window_offset_tiles != 0, xenos_sample_positions_viewport);
-    previous_viewport_key_ = viewport_key;
-    previous_viewport_info_ = viewport_info;
-    viewport_cache_valid_ = true;
-  }
+  viewport_cache_.Get(regs, draw_resolution_scale_x, draw_resolution_scale_y, true,
+                      D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, false,
+                      normalized_depth_control, convert_z_to_float24, host_render_targets_used,
+                      ps_writes_depth, viewport_info, window_offset_tiles != 0,
+                      xenos_sample_positions_viewport);
 
   draw_util::Scissor scissor;
   draw_util::GetScissor(regs, scissor, true, window_offset_tiles != 0);
@@ -2857,8 +2841,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // validity is tracked.
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   {
-    uint32_t vfetch_addresses[96];
-    uint32_t vfetch_sizes[96];
+    std::pair<uint32_t, uint32_t> vfetch_ranges[96];
     uint32_t vfetch_current_queued = 0;
     // Pixel shaders fetch vertices too, at indices they compute, so their
     // buffers are requested whole (xenia-canary fc87e0269, xenia-edge
@@ -2918,26 +2901,17 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         } else {
           vfetch_length = std::min(vfetch_length, SharedMemory::kBufferSize - vfetch_start);
         }
-        vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
+        vfetch_ranges[vfetch_current_queued++] = {vfetch_start & ~uint32_t(3),
+                                                vfetch_length & ~uint32_t(3)};
       }
     }
 
-    if (vfetch_current_queued) {
-      // Pre-acquire the critical region so it's not repeatedly re-acquired in RequestRange.
-      auto shared_memory_request_range_hoisted =
-          rex::thread::global_critical_region::AcquireDirect();
-
-      for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
-        if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2, vfetch_sizes[i] << 2,
-                                          SharedMemory::RequestKind::kVertex)) {
-          REXGPU_ERROR(
-              "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
-              "shared memory",
-              vfetch_addresses[i] << 2, vfetch_sizes[i] << 2);
-          return false;
-        }
-      }
+    if (vfetch_current_queued &&
+        !shared_memory_->RequestRanges(vfetch_ranges, vfetch_current_queued,
+                                       SharedMemory::RequestKind::kVertex)) {
+      REXGPU_ERROR("Failed to request {} vertex buffer ranges in shared memory",
+                   vfetch_current_queued);
+      return false;
     }
   }
 
@@ -3907,12 +3881,11 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // The frame ring keeps kQueueFrames slots; awaiting a more recent closed
   // frame only limits how far the CPU runs ahead (d3d12_max_frames_in_flight,
   // as vulkan_max_frames_in_flight; Fable 2 gpu_sync_at_frame_start is 1).
+  // This renderer has no frame generation.
   uint64_t await_submission = 0;
   if (is_opening_frame) {
-    const int32_t configured_depth = REXCVAR_GET(d3d12_max_frames_in_flight);
-    const uint32_t queue_depth = configured_depth > 0
-                                     ? std::min(uint32_t(configured_depth), uint32_t(kQueueFrames))
-                                     : uint32_t(kQueueFrames);
+    const uint32_t queue_depth = FrameQueueDepth(REXCVAR_GET(d3d12_max_frames_in_flight),
+                                                 integrated_gpu_, false, kQueueFrames);
     await_submission =
         closed_frame_submissions_[(frame_current_ + kQueueFrames - queue_depth) % kQueueFrames];
   }
@@ -3949,7 +3922,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     ff_scissor_update_needed_ = true;
     ff_blend_factor_update_needed_ = true;
     ff_stencil_ref_update_needed_ = true;
-    viewport_cache_valid_ = false;
+    viewport_cache_.Reset();
     current_guest_pipeline_ = nullptr;
     current_external_pipeline_ = nullptr;
     current_graphics_root_signature_ = nullptr;

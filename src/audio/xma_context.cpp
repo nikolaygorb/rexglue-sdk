@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 
+#include <rex/audio/audio_health.h>
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
@@ -323,13 +324,14 @@ void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
 void XmaContext::ResetDecoderState() {
   // A freed or re-initialized context is a new logical stream, so the previous
   // wave's MDCT overlap-add tail must not survive into frame 0 of the next one.
-  // Our FFmpeg registers wmapro_flush for xmaframes, clearing the overlap
-  // without rebuilding MDCT/VLC tables every time a voice is recycled.
-  // avcodec_flush_buffers only calls the codec's flush callback: an FFmpeg
-  // without it for xmaframes (the fork's pinned commit; the line is
-  // memory/thirdparty/0745-ffmpeg-xmaframes-flush.patch) keeps the old
-  // overlap and bit stream state. Then the decoder is freed, as before 0745,
-  // and PrepareDecoder makes a new one on the next decode.
+  // The SDK builds xmaframes with a flush callback (a patched copy of
+  // wmaprodec.c, thirdparty/CMakeLists.txt): it clears the overlap and resets
+  // the previous block length as a new decoder starts, without rebuilding the
+  // MDCT tables every time a voice is recycled. avcodec_flush_buffers only
+  // calls the codec's flush callback: an FFmpeg without it for xmaframes (the
+  // copy could not be patched, a configure warning says so) keeps the old
+  // overlap and bit stream state. Then the decoder is freed, and PrepareDecoder
+  // makes a new one on the next decode.
   if (av_context_ && avcodec_is_open(av_context_) && av_codec_ && av_codec_->flush) {
     avcodec_flush_buffers(av_context_);
   } else if (av_context_) {
@@ -719,6 +721,7 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
       avcodec_free_context(&av_context_);
       return -1;
     }
+    AudioHealth::Get().AddXmaOpen();
     return 1;
   }
   return 0;

@@ -191,7 +191,8 @@ Conditions, on any row:
   and can't be changed; the setting's own value stays in the file (common.toml's Graphics API row: Native renders
   with Vulkan only).
 - Any condition may be an array of such tables: it holds when any of them does (common.toml's Anti-aliasing:
-  enabled while the upscaler is off or the renderer is Emulated).
+  enabled while the upscaler is off or the renderer is Emulated). A `lock_if` array shows the first entry's
+  `shows` whichever entry holds (Pre-rendered frames: 2 while any frame generation is chosen).
 - `status = "upscaler.log"`: the first line of that file in the game's `logs/` is shown in the help panel as
   "Last run: ..." (the native renderer writes the upscaler's name and version or why it didn't run; the presenter writes
   `frame_generation.log` the same way).

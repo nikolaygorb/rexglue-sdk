@@ -203,16 +203,20 @@ bool FallbackAudioDriver::OpenDeviceWith(const OutputAttempt& attempt, bool quie
   // first thing worth knowing when a report says the balance is wrong on one
   // speaker setup and right on another.
   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch "
-              "(audio_output_channels {})",
+  // The device buffer says how many frames the device takes at once (audio_pace_callbacks).
+  const int buffer_samples = UpdateDeviceBufferFrames(sdl_device);
+  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}, buffer {} samples ({} "
+              "frames); submitting {} ch (audio_output_channels {})",
               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
-              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(channels),
+              static_cast<uint32_t>(obtained_spec.format), buffer_samples,
+              device_buffer_frames(), static_cast<int>(channels),
               REXCVAR_GET(audio_output_channels));
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     std::string reason = std::string("SDL_ResumeAudioDevice() failed: ") + SDL_GetError();
     SDL_DestroyAudioStream(stream);
     sdl_device_channels_ = previous_channels;
+    device_buffer_frames_.store(0, std::memory_order_relaxed);
     return refused(std::move(reason));
   }
   sdl_stream_ = stream;

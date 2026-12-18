@@ -17,7 +17,9 @@
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
+#include <rex/platform/env.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/ui_event.h>
@@ -186,17 +188,63 @@ void ImGuiDrawer::Initialize() {
   io.Fonts->AddFontFromMemoryCompressedBase85TTF(kProggyTinyCompressedDataBase85, 10.0f,
                                                  &font_config, font_glyph_ranges);
 
+  // Keep the compact Latin font and merge only the additional glyphs needed
+  // by localized achievement text and other guest strings. The launcher
+  // already ships Roboto as fonts/default.ttf. For standalone SDK consumers,
+  // use the platform's installed fonts without redistributing them.
+  const std::filesystem::path packaged_font =
+      rex::filesystem::GetExecutableFolder() / "launcher" / "fonts" / "default.ttf";
+#if REX_PLATFORM_WIN32
+  const auto system_fonts =
+      rex::to_path(rex::platform::env::get("SystemRoot").value_or("C:\\Windows")) / "Fonts";
+  const std::filesystem::path fallback_fonts[] = {packaged_font, system_fonts / "segoeui.ttf",
+                                                   system_fonts / "arial.ttf"};
+#elif REX_PLATFORM_MAC
+  const std::filesystem::path fallback_fonts[] = {
+      packaged_font, "/System/Library/Fonts/Supplemental/Arial.ttf",
+      "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"};
+#else
+  const std::filesystem::path fallback_fonts[] = {
+      packaged_font, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+      "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"};
+#endif
+  static const ImWchar fallback_glyph_ranges[] = {
+      0x0100, 0x024F,  // Latin Extended A and B
+      0x0370, 0x052F,  // Greek and Cyrillic
+      0,
+  };
+  ImFontConfig fallback_config = font_config;
+  fallback_config.MergeMode = true;
+  bool fallback_loaded = false;
+  for (const auto& font_path : fallback_fonts) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(font_path, ec)) {
+      const auto utf8_path = rex::path_to_utf8(font_path);
+      if (io.Fonts->AddFontFromFileTTF(utf8_path.c_str(), 10.0f, &fallback_config,
+                                       fallback_glyph_ranges)) {
+        fallback_loaded = true;
+        break;
+      }
+    }
+  }
+  if (!fallback_loaded) {
+    REXLOG_WARN("Unable to load additional overlay glyphs for Greek and Cyrillic text");
+  }
+
 #if REX_PLATFORM_WIN32
   // TODO(benvanik): jp font on other platforms?
   // https://github.com/Koruri/kibitaki looks really good, but is 1.5MiB.
-  const char* jp_font_path = "C:\\Windows\\Fonts\\msgothic.ttc";
-  if (std::filesystem::exists(jp_font_path)) {
+  const auto jp_font_path = system_fonts / "msgothic.ttc";
+  std::error_code jp_font_error;
+  if (std::filesystem::is_regular_file(jp_font_path, jp_font_error)) {
     ImFontConfig jp_font_config;
     jp_font_config.MergeMode = true;
     jp_font_config.OversampleH = jp_font_config.OversampleV = 1;
     jp_font_config.PixelSnapH = true;
     jp_font_config.FontNo = 0;
-    io.Fonts->AddFontFromFileTTF(jp_font_path, 12.0f, &jp_font_config,
+    io.Fonts->AddFontFromFileTTF(rex::path_to_utf8(jp_font_path).c_str(), 12.0f, &jp_font_config,
                                  io.Fonts->GetGlyphRangesJapanese());
   } else {
     REXLOG_WARN("Unable to load Japanese font; JP characters will be boxes");

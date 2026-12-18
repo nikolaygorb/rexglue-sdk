@@ -1,8 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <rex/logging.h>
+#include <rex/runtime.h>
 #include <rex/system/xthread.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <thread>
+#include <type_traits>
 
 TEST_CASE("KTHREAD critical region nesting is stored in guest byte order", "[kernel][thread]") {
   rex::system::X_KTHREAD thread{};
@@ -25,4 +31,63 @@ TEST_CASE("KAPC type is stored in guest byte order", "[kernel][thread]") {
   REQUIRE(bytes[0] == 0);
   REQUIRE(bytes[1] == 18);
   REQUIRE(uint16_t(apc.type) == 18);
+}
+
+TEST_CASE("XThread names are returned as owned snapshots", "[kernel][thread]") {
+  STATIC_REQUIRE(std::is_same_v<decltype(std::declval<const rex::system::XThread&>().thread_name()),
+                                std::string>);
+}
+
+// Runtime and GetTestMemory each own the process-wide guest memory mapping.
+// Run this integration case by itself (see unit.xthread_rename_startup).
+TEST_CASE("XThread startup tolerates concurrent guest renames", "[.thread_name_integration]") {
+  using rex::X_STATUS;
+  rex::InitLogging();
+  rex::Runtime runtime(std::filesystem::path{});
+  rex::RuntimeConfig config;
+  config.tool_mode = true;
+  REQUIRE(runtime.Setup(std::move(config)) == X_STATUS_SUCCESS);
+
+  std::atomic<bool> started{false}, finish{false};
+  rex::system::object_ref<rex::system::XHostThread> worker(new rex::system::XHostThread(
+      runtime.kernel_state(), 16 * 1024, 0, [&] {
+        started = true;
+        while (!finish.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        return 0;
+      }));
+  constexpr std::string_view kFirst = "first worker name long enough to allocate";
+  constexpr std::string_view kSecond = "second worker name long enough to allocate";
+  worker->set_name(kFirst);
+  std::jthread renamer([&](std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      worker->set_name(kFirst);
+      worker->set_name(kSecond);
+    }
+  });
+  const auto status = worker->Create();
+  bool coherent = true;
+  if (XSUCCEEDED(status)) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!started && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 128; ++i) {
+      const auto name = worker->thread_name();
+      coherent &= name.starts_with(kFirst) || name.starts_with(kSecond);
+    }
+  }
+  renamer.request_stop();
+  renamer.join();
+  worker->set_name("final worker name");
+  const std::string final_name = worker->thread_name();
+  finish.store(true, std::memory_order_release);
+  REQUIRE(status == X_STATUS_SUCCESS);
+  REQUIRE(rex::thread::Wait(worker->thread(), false, std::chrono::seconds(5)) ==
+          rex::thread::WaitResult::kSuccess);
+  CHECK(started.load());
+  CHECK(coherent);
+  CHECK(final_name.starts_with("final worker name"));
+  CHECK(worker->thread_name() == final_name);
 }

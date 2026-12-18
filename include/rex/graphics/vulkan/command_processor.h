@@ -1185,6 +1185,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   // binding any pipeline to the bind point with static state (even if it's
   // unused, like depth bias being disabled, but the values themselves still not
   // declared as dynamic in the pipeline) invalidates such dynamic state.
+  draw_util::ViewportCache viewport_cache_;
+  // The rendering GPU is integrated (the automatic frame queue depth).
+  bool integrated_gpu_ = false;
   VkViewport dynamic_viewport_;
   VkRect2D dynamic_scissor_;
   // Dynamic fixed-function depth bias, blend constants, stencil state are

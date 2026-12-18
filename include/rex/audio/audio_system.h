@@ -62,6 +62,8 @@ class AudioSystem : public system::IAudioSystem {
   virtual void Initialize();
 
   void WorkerThreadMain();
+  // Runs the client's guest callback once; false when the slot has no callback (unregistered).
+  bool RunClientCallback(size_t index, uint32_t& diag_pump_count);
 
   virtual X_STATUS CreateDriver(size_t index, rex::thread::Semaphore* semaphore,
                                 AudioDriver** out_driver) = 0;
@@ -87,13 +89,16 @@ class AudioSystem : public system::IAudioSystem {
     uint32_t callback_arg = 0;
     uint32_t wrapped_callback_arg = 0;
     bool in_use = false;
+    // Bumped under clients_mutex_ at each registration, so the paced worker drops what it still
+    // owed the slot's previous client (audio_pace_callbacks).
+    uint32_t generation = 0;
     // Held by the worker while it runs the callback; UnregisterClient waits on
     // it. Recursive, as a callback may unregister its own client.
     std::recursive_mutex callback_mutex;
   };
   ClientSlot clients_[kMaximumClientCount];
 
-  // Clears everything but the mutex.
+  // Clears everything but the mutex and the generation.
   static void ResetClient(ClientSlot& client);
 
   int FindFreeClient();

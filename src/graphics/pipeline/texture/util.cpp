@@ -19,7 +19,7 @@
 
 namespace rex::graphics::texture_util {
 
-void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
+bool GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
                                       uint32_t* width_minus_1_out, uint32_t* height_minus_1_out,
                                       uint32_t* depth_or_array_size_minus_1_out,
                                       uint32_t* base_page_out, uint32_t* mip_page_out,
@@ -27,11 +27,12 @@ void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch
   uint32_t width_minus_1 = 0;
   uint32_t height_minus_1 = 0;
   uint32_t depth_or_array_size_minus_1 = 0;
+  bool valid = true;
   switch (fetch.dimension) {
     case xenos::DataDimension::k1D:
-      assert_false(fetch.stacked);
-      assert_false(fetch.tiled);
-      assert_false(fetch.packed_mips);
+      // A tiled or packed 1D layout has no defined addressing. The stacked
+      // flag doesn't affect a 1D size and is ignored, as before.
+      valid = !fetch.tiled && !fetch.packed_mips;
       width_minus_1 = fetch.size_1d.width;
       break;
     case xenos::DataDimension::k2DOrStacked:
@@ -40,18 +41,22 @@ void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch
       depth_or_array_size_minus_1 = fetch.stacked ? fetch.size_2d.stack_depth : 0;
       break;
     case xenos::DataDimension::k3D:
-      assert_false(fetch.stacked);
+      // The stacked flag doesn't affect the 3D size fields and is ignored.
       width_minus_1 = fetch.size_3d.width;
       height_minus_1 = fetch.size_3d.height;
       depth_or_array_size_minus_1 = fetch.size_3d.depth;
       break;
     case xenos::DataDimension::kCube:
-      assert_false(fetch.stacked);
-      assert_true(fetch.size_2d.stack_depth == 5);
+      // Always six faces, whatever stack_depth and the stacked flag say. The
+      // layout is still well defined, and the physical extent is validated
+      // with the texture key.
       width_minus_1 = fetch.size_2d.width;
       height_minus_1 = fetch.size_2d.height;
       depth_or_array_size_minus_1 = 5;
       break;
+  }
+  if (!valid) {
+    width_minus_1 = height_minus_1 = depth_or_array_size_minus_1 = 0;
   }
   if (width_minus_1_out) {
     *width_minus_1_out = width_minus_1;
@@ -69,8 +74,8 @@ void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch
   }
   uint32_t size_mip_max_level = rex::log2_floor(longest_axis_minus_1 + uint32_t(1));
 
-  uint32_t base_page = fetch.base_address & 0x1FFFF;
-  uint32_t mip_page = fetch.mip_address & 0x1FFFF;
+  uint32_t base_page = valid ? fetch.base_address & 0x1FFFF : 0;
+  uint32_t mip_page = valid ? fetch.mip_address & 0x1FFFF : 0;
 
   // If level 0 is packed, the whole tail uses base_address, even if
   // mip_address is nonzero.
@@ -114,6 +119,7 @@ void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch
   if (mip_max_level_out) {
     *mip_max_level_out = mip_max_level;
   }
+  return valid;
 }
 
 bool GetPackedMipOffset(uint32_t width, uint32_t height, uint32_t depth,
@@ -285,6 +291,9 @@ TextureGuestLayout GetGuestTextureLayout(xenos::DataDimension dimension,
 
   const FormatInfo* format_info = FormatInfo::Get(format);
   uint32_t bytes_per_block = format_info->bytes_per_block();
+  if (!bytes_per_block) {
+    return {};
+  }
 
   // The loop counter can mean two things depending on whether the packed mip
   // tail is stored as mip 0, because in this case, it would be ambiguous since
@@ -443,7 +452,8 @@ TextureGuestLayout GetGuestTextureLayout(xenos::DataDimension dimension,
     // cache would request and watch a wrapped-around range. An empty layout
     // makes it create the texture without loading any data, like for an
     // empty texture.
-    if (level_data_extent_bytes > kGuestPhysicalMemoryBytes ||
+    if (array_slice_stride_bytes > UINT32_MAX ||
+        level_data_extent_bytes > kGuestPhysicalMemoryBytes ||
         mips_total_extent_bytes > kGuestPhysicalMemoryBytes) {
       std::memset(&layout, 0, sizeof(layout));
       return layout;

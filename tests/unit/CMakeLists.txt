@@ -145,6 +145,7 @@ add_executable(unit_tests
     graphics/texture_layout_test.cpp
     graphics/pipeline_priority_test.cpp
     graphics/shader_storage_test.cpp
+    graphics/readback_slot_test.cpp
     graphics/resolve_clear_value_test.cpp
     graphics/resolve_info_test.cpp
     graphics/primitive_reset_test.cpp
@@ -247,6 +248,9 @@ if(REXGLUE_USE_VULKAN)
         graphics/fsr_spirv_test.cpp
         graphics/render_area_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/draw_state.cpp
+        # The driver cache file (header check, stamp, atomic write; no device).
+        graphics/pipeline_cache_file_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/vulkan/pipeline_cache_file.cpp
         # The SPIR-V translator (both Vulkan renderers), as shader_spirv_fuzzer
         # builds it.
         graphics/spirv_translator_test.cpp
@@ -293,7 +297,7 @@ endif()
 if(WIN32)
     # WARP checks of the D3D11 shaders; the render target shader copy uses
     # dxgiformat.h.
-    target_link_libraries(unit_tests PRIVATE d3d11)
+    target_link_libraries(unit_tests PRIVATE d3d11 ws2_32)
     target_sources(unit_tests PRIVATE
         graphics/d3d11_draw_path_test.cpp
         graphics/d3d11_render_target_shaders_test.cpp
@@ -369,3 +373,6 @@ catch_discover_tests(unit_tests
 add_test(NAME unit.xthread_rename_startup
     COMMAND unit_tests "[.thread_name_integration]")
 set_tests_properties(unit.xthread_rename_startup PROPERTIES LABELS "unit" TIMEOUT 60)
+add_test(NAME unit.xthread_kernel_apc_poll
+    COMMAND unit_tests "[.thread_apc_integration]")
+set_tests_properties(unit.xthread_kernel_apc_poll PROPERTIES LABELS "unit" TIMEOUT 60)

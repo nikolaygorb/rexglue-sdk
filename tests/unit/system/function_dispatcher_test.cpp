@@ -26,7 +26,10 @@ namespace {
 using rex::testing::GetTestMemory;
 
 void DummyFn(PPCContext&, uint8_t*) {}
-void OtherFn(PPCContext&, uint8_t*) {}
+// Keep the two host targets distinct even with Release identical-code folding.
+void OtherFn(PPCContext& context, uint8_t*) {
+  context.r3.u64 = 1;
+}
 
 }  // namespace
 

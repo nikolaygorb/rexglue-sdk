@@ -89,6 +89,9 @@ class VulkanCommandProcessor : public CommandProcessor {
       if (this == &acquisition) {
         return *this;
       }
+      // Assigning over a held acquisition ends it, as destruction does;
+      // otherwise the scratch buffer would stay in use for good.
+      Release();
       command_processor_ = acquisition.command_processor_;
       buffer_ = acquisition.buffer_;
       stage_mask_ = acquisition.stage_mask_;
@@ -100,17 +103,7 @@ class VulkanCommandProcessor : public CommandProcessor {
       return *this;
     }
 
-    ~ScratchBufferAcquisition() {
-      if (buffer_ != VK_NULL_HANDLE) {
-        assert_true(command_processor_->scratch_buffer_used_);
-        assert_true(command_processor_->scratch_buffer_ == buffer_);
-        command_processor_->scratch_buffer_last_stage_mask_ = stage_mask_;
-        command_processor_->scratch_buffer_last_access_mask_ = access_mask_;
-        command_processor_->scratch_buffer_last_usage_submission_ =
-            command_processor_->GetCurrentSubmission();
-        command_processor_->scratch_buffer_used_ = false;
-      }
-    }
+    ~ScratchBufferAcquisition() { Release(); }
 
     // VK_NULL_HANDLE if failed to acquire or if moved.
     VkBuffer buffer() const { return buffer_; }
@@ -129,6 +122,19 @@ class VulkanCommandProcessor : public CommandProcessor {
     }
 
    private:
+    void Release() {
+      if (buffer_ != VK_NULL_HANDLE) {
+        assert_true(command_processor_->scratch_buffer_used_);
+        assert_true(command_processor_->scratch_buffer_ == buffer_);
+        command_processor_->scratch_buffer_last_stage_mask_ = stage_mask_;
+        command_processor_->scratch_buffer_last_access_mask_ = access_mask_;
+        command_processor_->scratch_buffer_last_usage_submission_ =
+            command_processor_->GetCurrentSubmission();
+        command_processor_->scratch_buffer_used_ = false;
+        buffer_ = VK_NULL_HANDLE;
+      }
+    }
+
     VulkanCommandProcessor* command_processor_ = nullptr;
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VkPipelineStageFlags stage_mask_ = 0;
@@ -654,6 +660,8 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint32_t sizes[2] = {0, 0};
     uint64_t submission_written[2] = {0, 0};
     uint32_t written_size[2] = {0, 0};
+    uint64_t copy_id[2] = {0, 0};
+    uint32_t guest_copied_size = 0;
     uint32_t current_index = 0;
     uint64_t last_used_frame = 0;
     // The slot holds only some pieces of the destination (a full readback
@@ -661,6 +669,16 @@ class VulkanCommandProcessor : public CommandProcessor {
     bool partial[2] = {false, false};
   };
   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
+  void RetireReadbackAllocation(VkBuffer buffer, VkDeviceMemory memory, bool mapped,
+                                 uint64_t last_submission);
+  void RetireReadbackSlot(ReadbackBuffer& readback, uint32_t index);
+  struct RetiredReadbackAllocation {
+    uint64_t submission;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+  };
+  std::deque<RetiredReadbackAllocation> retired_readback_allocations_;
+  void ReclaimReadbackAllocations(uint64_t completed_submission);
   // Makes sure a slot of a resolve readback buffer exists, mapped, with at
   // least `size` bytes.
   bool EnsureReadbackBufferSlot(ReadbackBuffer& readback, uint32_t index, uint32_t size);
@@ -673,7 +691,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   // those, each to its own offset.
   bool RecordResolveReadbackCopy(
       uint32_t address, uint32_t length, uint32_t pixel_size_log2, bool is_scaled,
-      VkBuffer target, const std::vector<std::pair<uint32_t, uint32_t>>* pieces = nullptr);
+      VkBuffer target, uint64_t previous_write,
+      const std::vector<std::pair<uint32_t, uint32_t>>* pieces = nullptr);
+  void OrderReadbackSlotWrite(VkBuffer buffer, uint64_t previous_write);
   // The pieces of the current full readback (IssueCopy_ReadbackResolvePath).
   std::vector<std::pair<uint32_t, uint32_t>> readback_pieces_;
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
@@ -1115,6 +1135,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkBuffer resolve_downscale_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory resolve_downscale_buffer_memory_ = VK_NULL_HANDLE;
   uint32_t resolve_downscale_buffer_size_ = 0;
+  uint64_t resolve_downscale_last_submission_ = 0;
 
   VkImage swap_fxaa_source_image_ = VK_NULL_HANDLE;
   VkDeviceMemory swap_fxaa_source_image_memory_ = VK_NULL_HANDLE;
@@ -1166,7 +1187,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   struct DeferredReadbackSlot {
     uint64_t buffer_key;
     uint32_t index;
+    uint64_t copy_id;
   };
+  uint64_t next_resolve_copy_id_ = 0;
   std::unordered_map<uint64_t, DeferredReadbackSlot> deferred_readback_slots_;
   std::unordered_map<uint64_t, ReadbackBuffer> memexport_readback_buffers_;
 

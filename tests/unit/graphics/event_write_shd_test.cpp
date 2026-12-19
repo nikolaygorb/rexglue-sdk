@@ -19,6 +19,22 @@
 
 using rex::graphics::EventWriteShdPhysicalAddress;
 
+TEST_CASE("EVENT_WRITE_EXT encodes pairs in every endian mode", "[graphics][pm4]") {
+  const std::array<uint16_t, 6> extents{0x1234, 0x5678, 0x9ABC, 0xDEF0, 0, 1};
+  const std::array<uint32_t, 4> expected{0x56781234, 0x78563412, 0x34127856, 0x12345678};
+  for (uint32_t endian = 0; endian < 4; ++endian) {
+    auto encoded = rex::graphics::EncodeEventWriteExt(0xC0000100 | endian, extents);
+    REQUIRE(encoded);
+    CHECK(encoded->address == 0x100);
+    CHECK(encoded->words[0] == expected[endian]);
+  }
+  auto last = rex::graphics::EncodeEventWriteExt(0x1FFFFFF5, extents);
+  REQUIRE(last);
+  CHECK(last->address == 0x1FFFFFF4);
+  CHECK_FALSE(rex::graphics::EncodeEventWriteExt(0x1FFFFFF8, extents));
+  CHECK_FALSE(rex::graphics::EncodeEventWriteExt(0x1FFFFFFE, extents));
+}
+
 TEST_CASE("EVENT_WRITE_SHD writeback registers are canary's", "[graphics][pm4]") {
   CHECK(rex::graphics::XE_GPU_REG_WRITEBACK_START == 0x0A04);
   CHECK(rex::graphics::XE_GPU_REG_WRITEBACK_SIZE == 0x0A05);

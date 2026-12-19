@@ -1731,7 +1731,9 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
       }
     }
   }
-  return any_invalidated
+  // An inexact fault only invalidated these buckets. Keep watches on unrelated
+  // cached and in-progress conversions even when this bucket was empty.
+  return any_invalidated || !exact_range
              ? std::make_pair(physical_address_start, physical_address_end - physical_address_start)
              : std::make_pair(uint32_t(0), UINT32_MAX);
 }

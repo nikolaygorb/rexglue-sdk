@@ -39,6 +39,15 @@ extensions are available. Unsupported devices disable markers. The existing
 it deliberately avoids NV checkpoint queries on a healthy device. A report's
 first unconfirmed operation is a candidate, not proof of the faulting draw.
 
+## Guest thread priorities: time critical threads
+
+| Setting | Default | When it changes | Effect |
+|---|---|---|---|
+| `kernel_time_critical_threads` | `false` | live, from the game's next priority change | Games give the threads that must run the moment they wake, such as an audio mixing thread, `THREAD_PRIORITY_TIME_CRITICAL` (`KeSetBasePriorityThread` at the +16 saturation). With `ignore_thread_priorities` (the default) every guest thread runs at normal host priority, so such a thread can wait a scheduler quantum (about 15 ms on Windows) behind busy game threads. `true`: those threads run at host priority above normal, whatever `ignore_thread_priorities` says, and the game also reads back the priority increment it set (as on the console), so a thread it raises for a moment and restores returns to what it had. The log names each thread raised (`Guest thread ... is time critical`). Above normal and not highest, so a time critical thread that spins keeps at most one core from the game's other threads. |
+
+A game that mixes audio on its own time critical thread shows the wait in the `audio health` line: its slowest guest
+callback is then about one or two scheduler quanta (12 to 17 ms, or 33 ms) while the rest of the line is quiet.
+
 ## Guest waits: Sleep(0) loops and the command-ring space wait
 
 | Setting | Default | When it changes | Effect |

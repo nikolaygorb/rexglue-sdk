@@ -58,6 +58,12 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot, bool host) {
   ObjectTableEntry* table = host ? host_table_ : table_;
   const uint32_t capacity = host ? host_table_capacity_ : table_capacity_;
   uint32_t& last_free_entry = host ? last_free_host_entry_ : last_free_entry_;
+  // Round-robin from the slot after the last one handed out, so the occupied
+  // run before it is not scanned again (COGBox SDK 97). This also delays the
+  // reuse of a just-closed handle.
+  const auto advance = [&](uint32_t found) {
+    last_free_entry = found + 1 < (host ? host_table_capacity_ : table_capacity_) ? found + 1 : 1;
+  };
   // Find a free slot.
   uint32_t slot = last_free_entry;
   uint32_t scan_count = 0;
@@ -65,6 +71,7 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot, bool host) {
     ObjectTableEntry& entry = table[slot];
     if (!entry.object) {
       *out_slot = slot;
+      advance(slot);
       return X_STATUS_SUCCESS;
     }
     scan_count++;
@@ -83,8 +90,9 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot, bool host) {
   }
 
   // Never allow 0 handles.
-  slot = ++last_free_entry;
+  slot = std::max(last_free_entry, 1u);
   *out_slot = slot;
+  advance(slot);
 
   return X_STATUS_SUCCESS;
 }

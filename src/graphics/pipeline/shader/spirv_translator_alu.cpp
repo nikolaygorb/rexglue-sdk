@@ -616,21 +616,29 @@ void SpirvShaderTranslator::ProcessAluInstruction(const ParsedAluInstruction& in
       shader.IsAluScalarResultRoundingSensitive(instruction_address);
   spv::Id scalar_result = ProcessScalarAluOperation(instr, memexport_eM_potentially_written_before,
                                                     predicate_written_scalar);
-  if (scalar_result != spv::NoResult) {
+  const bool store_scalar = scalar_result != spv::NoResult || instr.scalar_result.is_clamped;
+  if (scalar_result == spv::NoResult &&
+      (store_scalar || instr.scalar_result.GetUsedWriteMask())) {
     EnsureBuildPointAvailable();
-    builder_->createStore(scalar_result, var_main_previous_scalar_);
-  } else {
-    // Special retain_prev case - load ps only if needed and don't store the
-    // same value back to ps.
-    if (instr.scalar_result.GetUsedWriteMask()) {
-      EnsureBuildPointAvailable();
-      scalar_result = builder_->createLoad(var_main_previous_scalar_, spv::NoPrecision);
+    scalar_result = builder_->createLoad(var_main_previous_scalar_, spv::NoPrecision);
+  }
+  if (store_scalar) {
+    EnsureBuildPointAvailable();
+    // The next instruction reads the saturated previous scalar, including
+    // a retain_prev instruction without a destination write.
+    if (instr.scalar_result.is_clamped) {
+      scalar_result = builder_->createTriBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                    GLSLstd450NClamp, scalar_result,
+                                                    const_float_0_, const_float_1_);
     }
+    builder_->createStore(scalar_result, var_main_previous_scalar_);
   }
 
   StoreResult(instr.vector_and_constant_result, vector_result,
               instr.GetMemExportStreamConstant() != UINT32_MAX);
-  StoreResult(instr.scalar_result, scalar_result);
+  InstructionResult saturated_scalar_result = instr.scalar_result;
+  saturated_scalar_result.is_clamped = false;
+  StoreResult(saturated_scalar_result, scalar_result);
 
   if (predicate_written_vector || predicate_written_scalar) {
     cf_exec_predicate_written_ = true;
@@ -1738,6 +1746,7 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
     }
     case ucode::AluScalarOpcode::kSetpClr:
       builder_->createStore(builder_->makeBoolConstant(false), var_main_predicate_);
+      predicate_written = true;
       return builder_->makeFloatConstant(FLT_MAX);
     case ucode::AluScalarOpcode::kSetpRstr: {
       spv::Id a = GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001);

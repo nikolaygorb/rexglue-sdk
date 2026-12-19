@@ -26,6 +26,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/shader/spirv_builder.h>
+#include <rex/graphics/vulkan/transfer_component16.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/registers.h>
@@ -3778,7 +3779,6 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
   spv::Id const_float_1 = builder.makeFloatConstant(1.0f);
   spv::Id const_float_minus_1 = builder.makeFloatConstant(-1.0f);
   spv::Id const_float_32767 = builder.makeFloatConstant(32767.0f);
-  spv::Id const_float_inv_32767 = builder.makeFloatConstant(1.0f / 32767.0f);
   auto PackSource16ComponentToUint = [&](spv::Id component) -> spv::Id {
     if (source_color_is_uint) {
       return component;
@@ -3812,24 +3812,8 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
   };
   auto UnpackDest16ComponentFromUint32 = [&](spv::Id packed_word,
                                              uint32_t component_index) -> spv::Id {
-    spv::Id component_offset = component_index & 1 ? const_uint_16 : const_uint_0;
-    if (dest_color_is_uint) {
-      return builder.createTriOp(spv::OpBitFieldUExtract, type_uint, packed_word, component_offset,
-                                 const_uint_16);
-    }
-    if (dest_color_16_is_float) {
-      spv::Id component_pair = builder.createUnaryBuiltinCall(
-          type_float2, ext_inst_glsl_std_450, GLSLstd450UnpackHalf2x16, packed_word);
-      return builder.createCompositeExtract(component_pair, type_float, component_index & 1);
-    }
-    spv::Id component_snorm = builder.createTriOp(spv::OpBitFieldSExtract, type_int, packed_word,
-                                                  component_offset, const_uint_16);
-    spv::Id component_float =
-        builder.createBinOp(spv::OpFMul, type_float,
-                            builder.createUnaryOp(spv::OpConvertSToF, type_float, component_snorm),
-                            const_float_inv_32767);
-    return builder.createTriBuiltinCall(type_float, ext_inst_glsl_std_450, GLSLstd450NClamp,
-                                        component_float, const_float_minus_1, const_float_1);
+    return UnpackTransferDest16Component(builder, ext_inst_glsl_std_450, packed_word,
+                                         component_index, dest_color_is_uint, dest_color_16_is_float);
   };
 
   if (dest_is_64bpp) {

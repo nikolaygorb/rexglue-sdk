@@ -25,4 +25,11 @@ X_STATUS xeRtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs, 
 // big-endian, atomically; returns the new value.
 int32_t CriticalSectionAddLockCount(volatile int32_t* lock_count, int32_t delta);
 
+// Whether a section with this (host-order) LockCount and RecursionCount can
+// still become free for a spinning RtlEnterCriticalSection: not while threads
+// wait, as each release hands it to one of them.
+constexpr bool CriticalSectionSpinMayAcquire(int32_t lock_count, int32_t recursion_count) {
+  return lock_count + 1 - recursion_count <= 0;
+}
+
 }  // namespace rex::kernel::xboxkrnl

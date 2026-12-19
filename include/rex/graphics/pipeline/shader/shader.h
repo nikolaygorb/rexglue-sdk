@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -879,15 +880,16 @@ class Shader {
   size_t ucode_dword_count() const { return ucode_data_.size(); }
 
   bool is_ucode_analyzed() const { return is_ucode_analyzed_; }
-  // ucode_disasm_buffer is temporary storage for disassembly (provided
-  // externally so it won't need to be reallocated for every shader).
+  // The analysis formats no disassembly (rexglue b319ecd1): ucode_disassembly()
+  // does on its first call. ucode_disasm_buffer is kept for the callers.
   void AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer);
 
   // The following parameters, until the translation, are valid if ucode
   // information has been gathered.
 
-  // Microcode disassembly in D3D format.
-  const std::string& ucode_disassembly() const { return ucode_disassembly_; }
+  // Microcode disassembly in D3D format, formatted on the first call after the
+  // analysis (empty before it). Thread-safe.
+  const std::string& ucode_disassembly() const;
 
   // All vertex bindings used in the shader.
   const std::vector<VertexBinding>& vertex_bindings() const { return vertex_bindings_; }
@@ -1086,7 +1088,8 @@ class Shader {
   // is collected during the ucode analysis.
   bool is_ucode_analyzed_ = false;
 
-  std::string ucode_disassembly_;
+  mutable std::string ucode_disassembly_;
+  mutable std::once_flag ucode_disassembly_once_;
   // Whether an exec past the end of the microcode was logged (once a shader).
   bool ucode_past_end_logged_ = false;
   std::vector<VertexBinding> vertex_bindings_;
@@ -1136,19 +1139,21 @@ class Shader {
   std::atomic<uint32_t> ucode_storage_index_{UINT32_MAX};
 
  private:
+  // ucode_disasm receives the disassembly, or is null to format none.
+  void AnalyzeUcode(string::StringBuffer* ucode_disasm);
   void GatherExecInformation(const ParsedExecInstruction& instr,
                              ucode::VertexFetchInstruction& previous_vfetch_full,
                              uint32_t& unique_texture_bindings,
-                             string::StringBuffer& ucode_disasm_buffer);
+                             string::StringBuffer* ucode_disasm);
   void GatherVertexFetchInformation(const ucode::VertexFetchInstruction& op,
                                     uint32_t exec_cf_index, bool exec_is_unconditional,
                                     ucode::VertexFetchInstruction& previous_vfetch_full,
-                                    string::StringBuffer& ucode_disasm_buffer);
+                                    string::StringBuffer* ucode_disasm);
   void GatherTextureFetchInformation(const ucode::TextureFetchInstruction& op,
                                      uint32_t& unique_texture_bindings,
-                                     string::StringBuffer& ucode_disasm_buffer);
+                                     string::StringBuffer* ucode_disasm);
   void GatherAluInstructionInformation(const ucode::AluInstruction& op, uint32_t exec_cf_index,
-                                       string::StringBuffer& ucode_disasm_buffer);
+                                       string::StringBuffer* ucode_disasm);
   void GatherOperandInformation(const InstructionOperand& operand);
   void GatherFetchResultInformation(const InstructionResult& result);
   void GatherAluRoundingSensitivity();

@@ -20,6 +20,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
+#include <rex/ui/vulkan/device.h>
 
 using namespace rex::graphics;
 using namespace rex::graphics::native;
@@ -531,5 +532,16 @@ TEST_CASE("Native viewport: guest pixels to host pixels at a scale", "[graphics]
     draw_util::ViewportInfo info = make(5, 0, 1.0f, 0.0f);
     ScaleViewportInfo(info, 6);
     CHECK(info.xy_extent[0] == 0);
+  }
+}
+
+TEST_CASE("Vulkan views of 4:2:2 formats may be swizzled except on MoltenVK",
+          "[graphics][vulkan]") {
+  using rex::ui::vulkan::VulkanDevice;
+  CHECK_FALSE(VulkanDevice::AreSwizzled422ImageViewsSupported(VK_DRIVER_ID_MOLTENVK));
+  for (const VkDriverId driver :
+       {VkDriverId(0), VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_DRIVER_ID_MESA_RADV,
+        VK_DRIVER_ID_AMD_PROPRIETARY, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS}) {
+    CHECK(VulkanDevice::AreSwizzled422ImageViewsSupported(driver));
   }
 }

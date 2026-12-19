@@ -46,7 +46,36 @@ using namespace ucode;
 // Lots of naming comes from the disassembly spit out by the XNA GS compiler
 // and dumps of d3dcompiler and games: https://pastebin.com/i4kAv7bB
 
-void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
+void Shader::AnalyzeUcode(string::StringBuffer&) {
+  if (is_ucode_analyzed_) {
+    return;
+  }
+  AnalyzeUcode(static_cast<string::StringBuffer*>(nullptr));
+
+  // An empty shader can be created internally by shader translators as a dummy,
+  // don't dump it.
+  if (!REXCVAR_GET(dump_shaders).empty() && !ucode_data().empty()) {
+    DumpUcode(REXCVAR_GET(dump_shaders));
+  }
+}
+
+const std::string& Shader::ucode_disassembly() const {
+  if (!is_ucode_analyzed_) {
+    return ucode_disassembly_;
+  }
+  std::call_once(ucode_disassembly_once_, [this] {
+    // The same analysis on a copy of the microcode, formatting this time.
+    Shader disassembled(shader_type_, ucode_data_hash_, ucode_data_.data(), ucode_data_.size(),
+                        std::endian::native);
+    disassembled.ucode_past_end_logged_ = true;
+    string::StringBuffer buffer;
+    disassembled.AnalyzeUcode(&buffer);
+    ucode_disassembly_ = std::move(disassembled.ucode_disassembly_);
+  });
+  return ucode_disassembly_;
+}
+
+void Shader::AnalyzeUcode(string::StringBuffer* ucode_disasm) {
   if (is_ucode_analyzed_) {
     return;
   }
@@ -105,7 +134,9 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
   vfetch_full_fetched_with_initial_r0_x_ = false;
 
   // Disassemble and gather information.
-  ucode_disasm_buffer.Reset();
+  if (ucode_disasm) {
+    ucode_disasm->Reset();
+  }
   VertexFetchInstruction previous_vfetch_full;
   std::memset(&previous_vfetch_full, 0, sizeof(previous_vfetch_full));
   uint32_t unique_texture_bindings = 0;
@@ -114,23 +145,27 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
     UnpackControlFlowInstructions(ucode_data_.data() + i * 3, cf_ab);
     for (uint32_t j = 0; j < 2; ++j) {
       uint32_t cf_index = i * 2 + j;
-      if (label_addresses_.find(cf_index) != label_addresses_.end()) {
-        ucode_disasm_buffer.AppendFormat("                label L{}\n", cf_index);
+      if (ucode_disasm) {
+        if (label_addresses_.find(cf_index) != label_addresses_.end()) {
+          ucode_disasm->AppendFormat("                label L{}\n", cf_index);
+        }
+        ucode_disasm->AppendFormat("/* {:4d}.{} */ ", i, j);
       }
-      ucode_disasm_buffer.AppendFormat("/* {:4d}.{} */ ", i, j);
 
       const ControlFlowInstruction& cf = cf_ab[j];
       uint32_t bool_constant_index = UINT32_MAX;
       switch (cf.opcode()) {
         case ControlFlowOpcode::kNop:
-          ucode_disasm_buffer.Append("      cnop\n");
+          if (ucode_disasm) {
+            ucode_disasm->Append("      cnop\n");
+          }
           break;
         case ControlFlowOpcode::kExec:
         case ControlFlowOpcode::kExecEnd: {
           ParsedExecInstruction instr;
           ParseControlFlowExec(cf.exec, cf_index, instr);
           GatherExecInformation(instr, previous_vfetch_full, unique_texture_bindings,
-                                ucode_disasm_buffer);
+                                ucode_disasm);
         } break;
         case ControlFlowOpcode::kCondExec:
         case ControlFlowOpcode::kCondExecEnd:
@@ -140,31 +175,37 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
           ParsedExecInstruction instr;
           ParseControlFlowCondExec(cf.cond_exec, cf_index, instr);
           GatherExecInformation(instr, previous_vfetch_full, unique_texture_bindings,
-                                ucode_disasm_buffer);
+                                ucode_disasm);
         } break;
         case ControlFlowOpcode::kCondExecPred:
         case ControlFlowOpcode::kCondExecPredEnd: {
           ParsedExecInstruction instr;
           ParseControlFlowCondExecPred(cf.cond_exec_pred, cf_index, instr);
           GatherExecInformation(instr, previous_vfetch_full, unique_texture_bindings,
-                                ucode_disasm_buffer);
+                                ucode_disasm);
         } break;
         case ControlFlowOpcode::kLoopStart: {
           ParsedLoopStartInstruction instr;
           ParseControlFlowLoopStart(cf.loop_start, cf_index, instr);
-          instr.Disassemble(&ucode_disasm_buffer);
+          if (ucode_disasm) {
+            instr.Disassemble(ucode_disasm);
+          }
           constant_register_map_.loop_bitmap |= uint32_t(1) << instr.loop_constant_index;
         } break;
         case ControlFlowOpcode::kLoopEnd: {
           ParsedLoopEndInstruction instr;
           ParseControlFlowLoopEnd(cf.loop_end, cf_index, instr);
-          instr.Disassemble(&ucode_disasm_buffer);
+          if (ucode_disasm) {
+            instr.Disassemble(ucode_disasm);
+          }
           constant_register_map_.loop_bitmap |= uint32_t(1) << instr.loop_constant_index;
         } break;
         case ControlFlowOpcode::kCondCall: {
           ParsedCallInstruction instr;
           ParseControlFlowCondCall(cf.cond_call, cf_index, instr);
-          instr.Disassemble(&ucode_disasm_buffer);
+          if (ucode_disasm) {
+            instr.Disassemble(ucode_disasm);
+          }
           if (instr.type == ParsedCallInstruction::Type::kConditional) {
             bool_constant_index = instr.bool_constant_index;
           }
@@ -172,12 +213,16 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
         case ControlFlowOpcode::kReturn: {
           ParsedReturnInstruction instr;
           ParseControlFlowReturn(cf.ret, cf_index, instr);
-          instr.Disassemble(&ucode_disasm_buffer);
+          if (ucode_disasm) {
+            instr.Disassemble(ucode_disasm);
+          }
         } break;
         case ControlFlowOpcode::kCondJmp: {
           ParsedJumpInstruction instr;
           ParseControlFlowCondJmp(cf.cond_jmp, cf_index, instr);
-          instr.Disassemble(&ucode_disasm_buffer);
+          if (ucode_disasm) {
+            instr.Disassemble(ucode_disasm);
+          }
           if (instr.type == ParsedJumpInstruction::Type::kConditional) {
             bool_constant_index = instr.bool_constant_index;
           }
@@ -185,7 +230,9 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
         case ControlFlowOpcode::kAlloc: {
           ParsedAllocInstruction instr;
           ParseControlFlowAlloc(cf.alloc, cf_index, type() == xenos::ShaderType::kVertex, instr);
-          instr.Disassemble(&ucode_disasm_buffer);
+          if (ucode_disasm) {
+            instr.Disassemble(ucode_disasm);
+          }
         } break;
         case ControlFlowOpcode::kMarkVsFetchDone:
           break;
@@ -199,7 +246,9 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
       }
     }
   }
-  ucode_disassembly_ = ucode_disasm_buffer.to_string();
+  if (ucode_disasm) {
+    ucode_disassembly_ = ucode_disasm->to_string();
+  }
 
   if (constant_register_map_.float_dynamic_addressing) {
     // All potentially can be referenced.
@@ -260,7 +309,7 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
             // Already marked as written before this instruction (and thus
             // before all its successors too). Possibly this instruction is in a
             // loop, in this case an instruction may succeed itself.
-            break;
+            continue;
           }
           // The first instruction in the traversal is the writing instruction
           // itself, not its successor. However, if it has been visited by the
@@ -333,12 +382,6 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer) {
   }
 
   is_ucode_analyzed_ = true;
-
-  // An empty shader can be created internally by shader translators as a dummy,
-  // don't dump it.
-  if (!REXCVAR_GET(dump_shaders).empty() && !ucode_data().empty()) {
-    DumpUcode(REXCVAR_GET(dump_shaders));
-  }
 }
 
 uint32_t Shader::GetInterpolatorInputMask(reg::SQ_PROGRAM_CNTL sq_program_cntl,
@@ -363,8 +406,10 @@ uint32_t Shader::GetInterpolatorInputMask(reg::SQ_PROGRAM_CNTL sq_program_cntl,
 void Shader::GatherExecInformation(const ParsedExecInstruction& instr,
                                    ucode::VertexFetchInstruction& previous_vfetch_full,
                                    uint32_t& unique_texture_bindings,
-                                   string::StringBuffer& ucode_disasm_buffer) {
-  instr.Disassemble(&ucode_disasm_buffer);
+                                   string::StringBuffer* ucode_disasm) {
+  if (ucode_disasm) {
+    instr.Disassemble(ucode_disasm);
+  }
   // Malformed microcode may point an exec past the end of the program: the
   // instructions there are skipped, in the analysis and in translation (on the
   // console they read whatever follows; ReIGlue 0510, FH1 #808: an FM4 track
@@ -384,9 +429,11 @@ void Shader::GatherExecInformation(const ParsedExecInstruction& instr,
   uint32_t sequence = instr.sequence;
   for (uint32_t instr_offset = instr.instruction_address; instr_offset < instr_end;
        ++instr_offset, sequence >>= 2) {
-    ucode_disasm_buffer.AppendFormat("/* {:4d}   */ ", instr_offset);
-    if (sequence & 0b10) {
-      ucode_disasm_buffer.Append("         serialize\n             ");
+    if (ucode_disasm) {
+      ucode_disasm->AppendFormat("/* {:4d}   */ ", instr_offset);
+      if (sequence & 0b10) {
+        ucode_disasm->Append("         serialize\n             ");
+      }
     }
     const uint32_t* op_ptr = ucode_data_.data() + instr_offset * 3;
     if (sequence & 0b01) {
@@ -394,14 +441,13 @@ void Shader::GatherExecInformation(const ParsedExecInstruction& instr,
       if (op.opcode() == FetchOpcode::kVertexFetch) {
         GatherVertexFetchInformation(op.vertex_fetch(), instr.dword_index,
                                      instr.type == ParsedExecInstruction::Type::kUnconditional,
-                                     previous_vfetch_full, ucode_disasm_buffer);
+                                     previous_vfetch_full, ucode_disasm);
       } else {
-        GatherTextureFetchInformation(op.texture_fetch(), unique_texture_bindings,
-                                      ucode_disasm_buffer);
+        GatherTextureFetchInformation(op.texture_fetch(), unique_texture_bindings, ucode_disasm);
       }
     } else {
       auto& op = *reinterpret_cast<const AluInstruction*>(op_ptr);
-      GatherAluInstructionInformation(op, instr.dword_index, ucode_disasm_buffer);
+      GatherAluInstructionInformation(op, instr.dword_index, ucode_disasm);
     }
   }
 }
@@ -409,12 +455,14 @@ void Shader::GatherExecInformation(const ParsedExecInstruction& instr,
 void Shader::GatherVertexFetchInformation(const VertexFetchInstruction& op,
                                           uint32_t exec_cf_index, bool exec_is_unconditional,
                                           VertexFetchInstruction& previous_vfetch_full,
-                                          string::StringBuffer& ucode_disasm_buffer) {
+                                          string::StringBuffer* ucode_disasm) {
   ParsedVertexFetchInstruction fetch_instr;
   if (ParseVertexFetchInstruction(op, previous_vfetch_full, fetch_instr)) {
     previous_vfetch_full = op;
   }
-  fetch_instr.Disassemble(&ucode_disasm_buffer);
+  if (ucode_disasm) {
+    fetch_instr.Disassemble(ucode_disasm);
+  }
 
   // Whether the index is the initial r0.x, checked before the result of this
   // fetch (which may be r0.x itself) is written (xenia-edge 0f0f6c3a4).
@@ -497,10 +545,12 @@ void Shader::GatherVertexFetchInformation(const VertexFetchInstruction& op,
 
 void Shader::GatherTextureFetchInformation(const TextureFetchInstruction& op,
                                            uint32_t& unique_texture_bindings,
-                                           string::StringBuffer& ucode_disasm_buffer) {
+                                           string::StringBuffer* ucode_disasm) {
   TextureBinding binding;
   ParseTextureFetchInstruction(op, binding.fetch_instr);
-  binding.fetch_instr.Disassemble(&ucode_disasm_buffer);
+  if (ucode_disasm) {
+    binding.fetch_instr.Disassemble(ucode_disasm);
+  }
 
   GatherFetchResultInformation(binding.fetch_instr.result);
   for (size_t i = 0; i < binding.fetch_instr.operand_count; ++i) {
@@ -541,10 +591,12 @@ void Shader::GatherTextureFetchInformation(const TextureFetchInstruction& op,
 }
 
 void Shader::GatherAluInstructionInformation(const AluInstruction& op, uint32_t exec_cf_index,
-                                             string::StringBuffer& ucode_disasm_buffer) {
+                                             string::StringBuffer* ucode_disasm) {
   ParsedAluInstruction instr;
   ParseAluInstruction(op, type(), instr);
-  instr.Disassemble(&ucode_disasm_buffer);
+  if (ucode_disasm) {
+    instr.Disassemble(ucode_disasm);
+  }
 
   kills_pixels_ = kills_pixels_ ||
                   (ucode::GetAluVectorOpcodeInfo(op.vector_opcode()).changed_state &
@@ -1814,6 +1866,7 @@ bool ParsedAluInstruction::IsScalarOpDefaultNop() const {
 
 bool ParsedAluInstruction::IsNop() const {
   return scalar_opcode == ucode::AluScalarOpcode::kRetainPrev &&
+         !scalar_result.is_clamped &&
          !scalar_result.GetUsedWriteMask() && !vector_and_constant_result.GetUsedWriteMask() &&
          !ucode::GetAluVectorOpcodeInfo(vector_opcode).changed_state;
 }

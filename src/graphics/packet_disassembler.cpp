@@ -167,6 +167,14 @@ bool PacketDisassembler::DisasmPacketType3(const uint8_t* base_ptr, uint32_t pac
       uint32_t wait = memory::load_and_swap<uint32_t>(ptr + 16);
       break;
     }
+    case PM4_WAIT_REG_EQ:
+    case PM4_WAIT_REG_GTE: {
+      static const PacketTypeInfo eq_info = {PacketCategory::kGeneric, "PM4_WAIT_REG_EQ"};
+      static const PacketTypeInfo gte_info = {PacketCategory::kGeneric, "PM4_WAIT_REG_GTE"};
+      out_info->type_info = opcode == PM4_WAIT_REG_EQ ? &eq_info : &gte_info;
+      result = count >= 4;
+      break;
+    }
     case PM4_REG_RMW: {
       // register read/modify/write
       // ? (used during shader upload and edram setup)

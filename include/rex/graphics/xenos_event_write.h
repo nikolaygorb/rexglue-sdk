@@ -11,7 +11,11 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
+
+#include <rex/graphics/xenos.h>
 
 namespace rex::graphics {
 
@@ -40,6 +44,30 @@ constexpr uint32_t EventWriteShdPhysicalAddress(uint32_t address, uint32_t write
     }
   }
   return address & kPhysicalMask;
+}
+
+struct EventWriteExtData {
+  uint32_t address;
+  std::array<uint32_t, 3> words;
+};
+
+// GPU_SCREENEXTENT consists of six 16-bit values, with GPUENDIAN acting on
+// each pair as a little-endian dword. Reject the entire report if it would
+// run beyond physical memory; masking the individual stores would wrap it.
+inline std::optional<EventWriteExtData> EncodeEventWriteExt(
+    uint32_t operand, const std::array<uint16_t, 6>& extents) {
+  EventWriteExtData data{};
+  data.address = operand & 0x1FFFFFFC;
+  if (data.address > 0x20000000u - sizeof(data.words)) {
+    return std::nullopt;
+  }
+  const auto endian = static_cast<xenos::Endian>(operand & 3);
+  for (uint32_t i = 0; i < data.words.size(); ++i) {
+    data.words[i] = xenos::GpuSwap(uint32_t(extents[i * 2]) |
+                                      (uint32_t(extents[i * 2 + 1]) << 16),
+                                  endian);
+  }
+  return data;
 }
 
 }  // namespace rex::graphics

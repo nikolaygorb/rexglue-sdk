@@ -104,9 +104,52 @@ void InputSystem::RefreshDevices() {
     enumerated.clear();
     driver->EnumerateDevices(enumerated);
     for (auto& info : enumerated) {
-      seen.push_back(info);
+      seen.push_back(std::move(info));
       owners.push_back(driver.get());
     }
+  }
+
+  // The drivers were polled, but most calls see the very same devices. Keep
+  // the list (and its ordinals) when the rebuild below would produce it again:
+  // the same ids from the same drivers with the same metadata. devices_ is
+  // sorted by ordinal, physical devices first, so they match by id whatever
+  // order the drivers enumerate them in (a replugged pad enumerates before an
+  // older one); the synthetic ones share one ordinal and keep their enumeration
+  // order, which decides GetCapabilities, so that order must match too.
+  const auto same_devices = [&] {
+    if (seen.size() != devices_.size()) {
+      return false;
+    }
+    const size_t physical_count = size_t(std::count_if(
+        devices_.begin(), devices_.end(), [](const DeviceInfo& d) { return !d.synthetic; }));
+    size_t synthetic_seen = 0;
+    // Each known device answers one enumerated one (ids could repeat).
+    uint64_t matched = 0;
+    if (devices_.size() > 64) {
+      return false;
+    }
+    for (size_t i = 0; i < seen.size(); i++) {
+      size_t j = 0;
+      while (j < devices_.size() && devices_[j].id != seen[i].id) {
+        j++;
+      }
+      if (j == devices_.size() || (matched >> j & 1) || device_owners_[j] != owners[i]) {
+        return false;
+      }
+      matched |= uint64_t(1) << j;
+      const DeviceInfo& known = devices_[j];
+      if (known.name != seen[i].name || known.guid != seen[i].guid ||
+          known.subtype != seen[i].subtype || known.synthetic != seen[i].synthetic) {
+        return false;
+      }
+      if (seen[i].synthetic && j != physical_count + synthetic_seen++) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (same_devices()) {
+    return;
   }
 
   // Carry forward ordinals already handed out, so a device keeps its guest user
@@ -175,7 +218,7 @@ void InputSystem::RefreshDevices() {
   devices_.clear();
   device_owners_.clear();
   for (size_t i : order) {
-    devices_.push_back(seen[i]);
+    devices_.push_back(std::move(seen[i]));
     device_owners_.push_back(owners[i]);
   }
 
@@ -267,14 +310,14 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   // which users have one (canary `96ce1ac47`, title 58410A24).
   if (ui_input_blockers_.load() > 0) {
     X_INPUT_STATE discarded = {};
-    const X_RESULT connected = GetStateForUI(user_index, &discarded);
+    const X_RESULT connected = GetStateLocked(user_index, &discarded);
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
     }
     return connected;
   }
 
-  X_RESULT result = GetStateForUI(user_index, out_state);
+  X_RESULT result = GetStateLocked(user_index, out_state);
 
   if (result == X_ERROR_SUCCESS && out_state && user_index < kMaxGuestUsers &&
       consumed_buttons_[user_index] != 0) {
@@ -290,6 +333,10 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
 X_RESULT InputSystem::GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
   std::lock_guard lock(devices_mutex_);
+  return GetStateLocked(user_index, out_state);
+}
+
+X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_state) {
   if (!assignment_) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
@@ -343,7 +390,7 @@ void InputSystem::RemoveUIInputBlocker() {
   std::lock_guard lock(devices_mutex_);
   X_INPUT_STATE state = {};
   for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
-    if (GetStateForUI(user_index, &state) == X_ERROR_SUCCESS) {
+    if (GetStateLocked(user_index, &state) == X_ERROR_SUCCESS) {
       consumed_buttons_[user_index] |= static_cast<uint16_t>(state.gamepad.buttons);
     }
   }

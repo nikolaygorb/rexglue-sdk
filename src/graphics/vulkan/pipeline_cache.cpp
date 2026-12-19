@@ -14,10 +14,12 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -36,6 +38,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline_util.h>
 #include <rex/graphics/pipeline/shader/spirv_builder.h>
+#include <rex/graphics/vulkan/geometry_shader_distances.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
@@ -265,7 +268,11 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
                   edram_fsi_used && REXCVAR_GET(occlusion_query_full_counters) ? "-fc" : "");
   pipeline_config.api_magic = kPipelineStorageAPIMagicVulkan;
   pipeline_config.version =
-      std::max(PipelineDescription::kVersion, SpirvShaderTranslator::Modification::kVersion);
+      CombinePipelineStorageVersions(PipelineDescription::kVersion,
+                                     SpirvShaderTranslator::Modification::kVersion +
+                                         (edram_fsi_used
+                                              ? SpirvShaderTranslator::Modification::kInterlockRevision
+                                              : 0));
 
   uint32_t storage_index = storage_writer_.storage_index() + 1;
 
@@ -315,17 +322,30 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
 
   // Try to load existing VkPipelineCache data.
   std::vector<uint8_t> pipeline_cache_data;
-  if (FILE* cache_file = rex::filesystem::OpenFile(vk_pipeline_cache_path_, "rb")) {
-    rex::filesystem::Seek(cache_file, 0, SEEK_END);
-    int64_t cache_size = rex::filesystem::Tell(cache_file);
-    if (cache_size > 0) {
-      pipeline_cache_data.resize(size_t(cache_size));
-      rex::filesystem::Seek(cache_file, 0, SEEK_SET);
-      pipeline_cache_data.resize(
-          fread(pipeline_cache_data.data(), 1, pipeline_cache_data.size(), cache_file));
+  if (storage_writer_.pipeline_storage_invalidated()) {
+    // A VkPipelineCache never forgets: kept, it would carry the old version's
+    // pipelines forever and grow with every translator change.
+    std::error_code ec;
+    if (std::filesystem::remove(vk_pipeline_cache_path_, ec)) {
+      REXGPU_INFO(
+          "Stored pipelines of another version dropped, the VkPipelineCache data with them");
     }
-    fclose(cache_file);
-    REXGPU_INFO("Loaded {} bytes of VkPipelineCache data", pipeline_cache_data.size());
+  } else {
+    pipeline_cache_data = ReadPipelineCacheFile(vk_pipeline_cache_path_);
+    if (!pipeline_cache_data.empty()) {
+      REXGPU_INFO("Loaded {} bytes of VkPipelineCache data", pipeline_cache_data.size());
+    }
+  }
+  vk_pipeline_cache_stamp_ = pipeline_cache_data.empty()
+                                 ? PipelineCacheFileStamp{}
+                                 : PipelineCacheFileStamp::Of(pipeline_cache_data);
+  // A foreign cache would be ignored by the driver at best: dropped here, with
+  // the reason (a driver update shows up as long pipeline creation otherwise).
+  if (!pipeline_cache_data.empty()) {
+    if (const char* mismatch = PipelineCacheHeaderMismatch(pipeline_cache_data, *vulkan_device)) {
+      REXGPU_INFO("VkPipelineCache data is {}, starting empty", mismatch);
+      pipeline_cache_data.clear();
+    }
   }
 
   // Recreate the VkPipelineCache with the loaded data. Pipelines queued
@@ -462,24 +482,25 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
 }
 
 void VulkanPipelineCache::ShutdownShaderStorage() {
-  // Save VkPipelineCache to disk before shutting down storage.
+  // Save VkPipelineCache to disk before shutting down storage: what is created
+  // so far (creation threads may still add, VK_INCOMPLETE is retried), unless
+  // it is what the file holds already, through a temporary file so an exit
+  // while writing leaves the previous one.
   if (vk_pipeline_cache_ != VK_NULL_HANDLE && !vk_pipeline_cache_path_.empty()) {
-    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
-    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-    const VkDevice device = vulkan_device->device();
-
-    size_t cache_size = 0;
-    if (dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_, &cache_size, nullptr) ==
-            VK_SUCCESS &&
-        cache_size > 0) {
-      std::vector<uint8_t> cache_data(cache_size);
-      if (dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_, &cache_size, cache_data.data()) ==
-          VK_SUCCESS) {
-        if (FILE* cache_file = rex::filesystem::OpenFile(vk_pipeline_cache_path_, "wb")) {
-          fwrite(cache_data.data(), 1, cache_size, cache_file);
-          fclose(cache_file);
-          REXGPU_INFO("Saved {} bytes of VkPipelineCache data", cache_size);
-        }
+    std::vector<uint8_t> cache_data;
+    if (GetPipelineCacheData(*command_processor_.GetVulkanDevice(), vk_pipeline_cache_,
+                             std::numeric_limits<size_t>::max(), cache_data) &&
+        !cache_data.empty()) {
+      const PipelineCacheFileStamp stamp = PipelineCacheFileStamp::Of(cache_data);
+      if (stamp.Matches(vk_pipeline_cache_stamp_)) {
+        REXGPU_INFO("VkPipelineCache data unchanged ({} bytes), not written again",
+                    cache_data.size());
+      } else if (WritePipelineCacheFile(vk_pipeline_cache_path_, cache_data)) {
+        vk_pipeline_cache_stamp_ = stamp;
+        REXGPU_INFO("Saved {} bytes of VkPipelineCache data", cache_data.size());
+      } else {
+        REXGPU_WARN("Can't write VkPipelineCache data to {}",
+                    rex::path_to_utf8(vk_pipeline_cache_path_));
       }
     }
   }
@@ -1142,6 +1163,11 @@ void VulkanPipelineCache::TranslateShadersForStorage(
                translations_needed.lower_bound(std::make_pair(ucode_data_hash, uint64_t(0)));
            needed_it != translations_needed.end() && needed_it->first == ucode_data_hash;
            ++needed_it) {
+        if (shader->type() == xenos::ShaderType::kVertex &&
+            !translator.SupportsVertexDistances(
+                SpirvShaderTranslator::Modification(needed_it->second))) {
+          continue;
+        }
         VulkanShader::VulkanTranslation* translation =
             static_cast<VulkanShader::VulkanTranslation*>(
                 shader->GetOrCreateTranslation(needed_it->second));
@@ -1537,6 +1563,11 @@ bool VulkanPipelineCache::ArePipelineRequirementsMet(const PipelineDescription& 
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       command_processor_.GetVulkanDevice()->properties();
 
+  if (!shader_translator_->SupportsVertexDistances(
+          SpirvShaderTranslator::Modification(description.vertex_shader_modification))) {
+    return false;
+  }
+
   if (!device_properties.geometryShader &&
       description.geometry_shader != PipelineGeometryShader::kNone) {
     return false;
@@ -1749,15 +1780,12 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
   }
 
   uint32_t clip_distance_count = key.user_clip_plane_cull ? 0 : key.user_clip_plane_count;
-  uint32_t point_user_cull_distance_count =
-      key.type == PipelineGeometryShader::kPointList && key.user_clip_plane_cull
-          ? key.user_clip_plane_count
-          : 0;
-  uint32_t cull_distance_count = point_user_cull_distance_count + key.has_vertex_kill_and;
+  uint32_t user_cull_distance_count = key.user_clip_plane_cull ? key.user_clip_plane_count : 0;
+  uint32_t cull_distance_count = user_cull_distance_count + key.has_vertex_kill_and;
   bool point_recalculate_clip_distances = key.type == PipelineGeometryShader::kPointList &&
                                           clip_distance_count && key.point_ps_ucp_mode >= 2;
   bool point_recalculate_cull_distances = key.type == PipelineGeometryShader::kPointList &&
-                                          point_user_cull_distance_count &&
+                                          user_cull_distance_count &&
                                           key.point_ps_ucp_mode >= 3;
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -2101,30 +2129,23 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
     spv::Id const_member_in_gl_per_vertex_cull_distance =
         builder.makeIntConstant(int32_t(member_in_gl_per_vertex_cull_distance));
     spv::Id const_float_0 = builder.makeFloatConstant(0.0f);
-    spv::Id cull_condition = spv::NoResult;
     uint32_t cull_distance_start =
-        point_recalculate_cull_distances ? point_user_cull_distance_count : 0;
+        point_recalculate_cull_distances ? user_cull_distance_count : 0;
     if (cull_distance_start < cull_distance_count) {
-      for (uint32_t i = cull_distance_start; i < cull_distance_count; ++i) {
-        for (uint32_t j = 0; j < input_primitive_vertex_count; ++j) {
-          id_vector_temp.clear();
-          id_vector_temp.push_back(builder.makeIntConstant(int32_t(j)));
-          id_vector_temp.push_back(const_member_in_gl_per_vertex_cull_distance);
-          id_vector_temp.push_back(builder.makeIntConstant(int32_t(i)));
-          spv::Id cull_distance_is_negative = builder.createBinOp(
-              spv::OpFOrdLessThan, type_bool,
-              builder.createLoad(builder.createAccessChain(spv::StorageClassInput, in_gl_per_vertex,
-                                                           id_vector_temp),
-                                 spv::NoPrecision),
-              const_float_0);
-          if (cull_condition != spv::NoResult) {
-            cull_condition = builder.createBinOp(spv::OpLogicalAnd, type_bool, cull_condition,
-                                                 cull_distance_is_negative);
-          } else {
-            cull_condition = cull_distance_is_negative;
-          }
-        }
-      }
+      spv::Id cull_condition = BuildPrimitiveCullCondition(
+          builder, cull_distance_start, cull_distance_count, input_primitive_vertex_count,
+          [&](uint32_t i, uint32_t j) {
+            id_vector_temp.clear();
+            id_vector_temp.push_back(builder.makeIntConstant(int32_t(j)));
+            id_vector_temp.push_back(const_member_in_gl_per_vertex_cull_distance);
+            id_vector_temp.push_back(builder.makeIntConstant(int32_t(i)));
+            return builder.createBinOp(
+                spv::OpFOrdLessThan, type_bool,
+                builder.createLoad(builder.createAccessChain(spv::StorageClassInput,
+                                                             in_gl_per_vertex, id_vector_temp),
+                                   spv::NoPrecision),
+                const_float_0);
+          });
       assert_true(cull_condition != spv::NoResult);
       spv::Block& discard_predecessor = *builder.getBuildPoint();
       spv::Block& discard_then_block = builder.makeNewBlock();
@@ -2295,7 +2316,7 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
                                                          uniform_system_constants, id_vector_temp),
                                spv::NoPrecision);
         uint32_t point_user_clip_plane_count =
-            point_recalculate_cull_distances ? point_user_cull_distance_count : clip_distance_count;
+            point_recalculate_cull_distances ? user_cull_distance_count : clip_distance_count;
         for (uint32_t i = 0; i < point_user_clip_plane_count; ++i) {
           id_vector_temp.clear();
           id_vector_temp.push_back(builder.makeIntConstant(int32_t(kPointConstantUserClipPlanes)));
@@ -2354,7 +2375,7 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
           point_guest_positions[i] = builder.createCompositeConstruct(type_float4, id_vector_temp);
         }
         spv::Id point_cull_condition = spv::NoResult;
-        for (uint32_t i = 0; i < point_user_cull_distance_count; ++i) {
+        for (uint32_t i = 0; i < user_cull_distance_count; ++i) {
           spv::Id point_plane_cull_condition = spv::NoResult;
           for (uint32_t j = 0; j < 4; ++j) {
             spv::Id point_distance_is_negative = builder.createBinOp(

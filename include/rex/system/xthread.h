@@ -383,6 +383,16 @@ class XThread : public XObject {
   int32_t priority() const { return priority_; }
   int32_t QueryPriority();
   void SetPriority(int32_t increment);
+  // After SetPriority from KeSetBasePriorityThread: with kernel_time_critical_threads, a
+  // base increment at the console's +16 saturation (THREAD_PRIORITY_TIME_CRITICAL) runs
+  // the thread at host priority above normal, whatever ignore_thread_priorities says, and
+  // a lower one later takes that back.
+  void ApplyTimeCriticalPriority(int32_t base_increment);
+  // What KeQueryBasePriorityThread returns (and KeSetBasePriorityThread as the previous
+  // value): with kernel_time_critical_threads the base increment the guest set, saturated
+  // at +-16 as on the console, so a thread raised to time critical and restored gets back
+  // what it had; otherwise the host priority, as before.
+  int32_t QueryBasePriority();
 
   // Xbox thread IDs:
   // 0 - core 0, thread 0 - user
@@ -456,6 +466,10 @@ class XThread : public XObject {
   std::unique_ptr<runtime::ThreadState> thread_state_;
 
   int32_t priority_ = 0;
+  // Raised by ApplyTimeCriticalPriority.
+  bool time_critical_host_priority_ = false;
+  // The last KeSetBasePriorityThread increment, saturated at +-16.
+  int32_t base_priority_increment_ = 0;
 
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
   std::mutex suspend_mutex_;

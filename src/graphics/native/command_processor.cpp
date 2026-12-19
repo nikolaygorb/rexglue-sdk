@@ -2017,7 +2017,10 @@ bool GetClearRectangleDepth(const RegisterFile& regs, const memory::Memory& memo
     const uint32_t vertex_index =
         std::min(max_index, std::max(min_index, (i + index_offset) & 0xFFFFFF));
     interpreter.temp_registers()[0] = float(vertex_index);
-    interpreter.Execute();
+    if (!interpreter.Execute()) {
+      exact = false;
+      break;
+    }
     if (sink.killed || !(sink.written & 0b0100)) {
       exact = false;
       break;
@@ -2092,7 +2095,9 @@ std::optional<float> GetDepthClearRectangleValue(const RegisterFile& regs,
   for (uint32_t i = 0; i < 3; ++i) {
     sink.Reset();
     interpreter.temp_registers()[0] = float(i);
-    interpreter.Execute();
+    if (!interpreter.Execute()) {
+      return std::nullopt;
+    }
     if (sink.killed || sink.written != 0b1111 || sink.position[3] != 1.0f) {
       return std::nullopt;
     }
@@ -2163,7 +2168,9 @@ void GetClearRectangleInterpolators(const RegisterFile& regs, const memory::Memo
     const uint32_t vertex_index =
         std::min(max_index, std::max(min_index, (i + index_offset) & 0xFFFFFF));
     interpreter.temp_registers()[0] = float(vertex_index);
-    interpreter.Execute();
+    if (!interpreter.Execute()) {
+      return;
+    }
     interpreter.SetExportSink(nullptr);
     for (uint32_t j = 0; j < xenos::kMaxInterpolators; ++j) {
       if (!(constant & (uint32_t(1) << j))) {
@@ -2240,7 +2247,9 @@ bool GetConstantPixelShaderColors(const RegisterFile& regs, const memory::Memory
     }
     ColorExportSink sink;
     interpreter.SetExportSink(&sink);
-    interpreter.Execute();
+    if (!interpreter.Execute()) {
+      return false;
+    }
     interpreter.SetExportSink(nullptr);
     for (uint32_t target = 0; target < xenos::kMaxColorRenderTargets && exact; ++target) {
       const uint32_t components = (needed >> (target * 4)) & 0b1111;

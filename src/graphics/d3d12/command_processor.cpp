@@ -3302,6 +3302,9 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
   if (!ensure_readback_slot(write_index, readback_size)) {
     return IssueDraw_MemexportReadbackFullPath(total_size);
   }
+  if (!BeginSubmission(false)) {
+    return false;
+  }
 
   shared_memory_->UseAsCopySource();
   SubmitBarriers();
@@ -3394,6 +3397,7 @@ bool D3D12CommandProcessor::EnsureReadbackBufferSlot(ReadbackBuffer& rb, uint32_
   rb.mapped_data[index] = mapping;
   rb.submission_written[index] = 0;
   rb.written_size[index] = 0;
+  rb.copy_id[index] = 0;
   rb.partial[index] = false;
   return true;
 }
@@ -3614,53 +3618,55 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     return true;
   }
   rb.partial[write_index] = !all_pieces;
+  rb.submission_written[write_index] = GetCurrentSubmission();
+  rb.written_size[write_index] = readback_length;
+  rb.copy_id[write_index] = ++next_resolve_copy_id_;
+  const uint32_t previous_index = 1 - write_index;
+  rb.current_index = previous_index;
 
   // readback_resolve_full_deferred: the guest gets this copy at its next
   // access to the destination (CompleteDeferredReadbacks waits for it then,
   // usually long done), so this thread doesn't wait for the GPU here.
   if (!use_delayed_sync &&
       DeferResolveReadback(written_address, readback_length, all_pieces, readback_pieces_)) {
-    rb.submission_written[write_index] = GetCurrentSubmission();
-    rb.written_size[write_index] = readback_length;
     deferred_readback_slots_[(uint64_t(written_address & 0x1FFFFFFF) << 32) | readback_length] = {
-        resolve_key, write_index};
-    rb.current_index = 1 - rb.current_index;
+        resolve_key, write_index, rb.copy_id[write_index]};
     return true;
   }
 
-  uint32_t read_index = write_index;
-  if (use_delayed_sync) {
-    read_index = 1 - write_index;
-  } else if (!AwaitAllQueueOperationsCompletion()) {
+  const ReadbackSlotView previous{rb.buffers[previous_index] && rb.mapped_data[previous_index],
+                                  rb.partial[previous_index], rb.sizes[previous_index],
+                                  rb.written_size[previous_index],
+                                  rb.submission_written[previous_index]};
+  const auto source = PlanResolveReadback(readback_mode, previous, readback_length,
+                                          rb.guest_copied_size);
+  if (source == ResolveReadbackSource::kSkip) {
     return true;
   }
-
-  bool is_cache_miss = false;
-  if (use_delayed_sync && (!rb.buffers[read_index] || readback_length > rb.sizes[read_index] ||
-                           !rb.mapped_data[read_index] || rb.partial[read_index])) {
-    // Delayed sync, but the previous buffer doesn't exist (or holds only
-    // pieces) - use the current buffer with a sync as a fallback.
-    is_cache_miss = true;
-    read_index = write_index;
-    if (!AwaitAllQueueOperationsCompletion()) {
+  const uint32_t read_index = source == ResolveReadbackSource::kPrevious ? previous_index
+                                                                        : write_index;
+  const uint64_t await_submission = rb.submission_written[read_index];
+  if (await_submission > GetCompletedSubmission()) {
+    CheckSubmissionCompletion(await_submission);
+    if (await_submission > GetCompletedSubmission()) {
       return true;
     }
   }
 
-  bool should_copy = (readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true;
-  if (should_copy && rb.buffers[read_index] && readback_length <= rb.sizes[read_index] &&
+  if (rb.buffers[read_index] && readback_length <= rb.written_size[read_index] &&
       rb.mapped_data[read_index]) {
     // All of it, or the pieces the guest reads (readback_resolve_cpu_pages_only):
     // the ones copied from the GPU above for a full readback.
     const uint8_t* data = static_cast<const uint8_t*>(rb.mapped_data[read_index]);
     if (all_pieces) {
-      CopyResolveToGuest(written_address, readback_length, data);
+      if (CopyResolveToGuest(written_address, readback_length, data)) {
+        rb.guest_copied_size = std::max(rb.guest_copied_size, readback_length);
+      }
     } else {
       CopyResolvePiecesToGuest(written_address, readback_length, data, false, readback_pieces_);
     }
   }
 
-  rb.current_index = 1 - rb.current_index;
   return true;
 }
 
@@ -3684,6 +3690,9 @@ void D3D12CommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, siz
       continue;
     }
     rb.partial[index] = false;
+    rb.submission_written[index] = GetCurrentSubmission();
+    rb.written_size[index] = fetch.length;
+    rb.copy_id[index] = ++next_resolve_copy_id_;
     slots[i] = {&rb, index};
     any_recorded = true;
   }
@@ -3709,7 +3718,7 @@ void D3D12CommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetche
   for (size_t i = 0; i < count; ++i) {
     auto slot = deferred_readback_slots_.find((uint64_t(fetches[i].address) << 32) |
                                               uint64_t(fetches[i].length));
-    if (slot == deferred_readback_slots_.end()) {
+    if (slot == deferred_readback_slots_.end() || slot->second.buffer_key != fetches[i].buffer_key) {
       continue;
     }
     auto buffer = readback_buffers_.find(slot->second.buffer_key);
@@ -3718,7 +3727,8 @@ void D3D12CommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetche
     }
     const ReadbackBuffer& rb = buffer->second;
     const uint32_t index = slot->second.index;
-    if (!rb.buffers[index] || !rb.mapped_data[index] || !rb.submission_written[index] ||
+    if (rb.copy_id[index] != slot->second.copy_id || !rb.buffers[index] ||
+        !rb.mapped_data[index] || !rb.submission_written[index] ||
         rb.written_size[index] < fetches[i].length) {
       continue;
     }

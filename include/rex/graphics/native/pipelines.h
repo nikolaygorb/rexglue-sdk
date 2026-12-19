@@ -131,7 +131,8 @@ class Pipelines {
   // The driver's pipeline cache: its data, and a new one from stored data
   // (once no pipeline is being created; what the old one held is dropped).
   // Without await_idle, what is created so far (Vulkan synchronizes the cache
-  // internally).
+  // internally), from any thread while the cache isn't replaced or destroyed.
+  // Stored data from another GPU or driver (its header) starts an empty one.
   bool GetPipelineCacheData(std::vector<uint8_t>& data_out,
                             size_t max_size = std::numeric_limits<size_t>::max(),
                             size_t* cache_size_out = nullptr, bool await_idle = true);

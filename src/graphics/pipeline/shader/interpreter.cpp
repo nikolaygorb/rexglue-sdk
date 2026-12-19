@@ -24,7 +24,7 @@
 
 namespace rex::graphics {
 
-void ShaderInterpreter::Execute() {
+bool ShaderInterpreter::Execute() {
   // For more consistency between invocations in case of a malformed shader.
   state_.Reset();
 
@@ -32,7 +32,14 @@ void ShaderInterpreter::Execute() {
 
   bool exec_ended = false;
   uint32_t cf_index_next = 1;
+  // This interpreter is only used to prove optional draw shortcuts. A shader
+  // that loops too long can take the ordinary GPU path instead.
+  uint32_t steps_remaining = 65536;
   for (uint32_t cf_index = 0; !exec_ended; cf_index = cf_index_next) {
+    if (!steps_remaining-- || (cf_index >> 1) >= cf_pair_index_bound_ ||
+        (cf_index >> 1) >= ucode_instruction_count_) {
+      return false;
+    }
     cf_index_next = cf_index + 1;
 
     const uint32_t* cf_pair = &ucode_[3 * (cf_index >> 1)];
@@ -60,6 +67,9 @@ void ShaderInterpreter::Execute() {
       case ucode::ControlFlowOpcode::kCondExecPredCleanEnd: {
         ucode::ControlFlowExecInstruction cf_exec =
             *reinterpret_cast<const ucode::ControlFlowExecInstruction*>(&cf_instr);
+        if (size_t(cf_exec.address()) + cf_exec.count() > ucode_instruction_count_) {
+          return false;
+        }
 
         switch (cf_opcode) {
           case ucode::ControlFlowOpcode::kCondExec:
@@ -121,10 +131,8 @@ void ShaderInterpreter::Execute() {
       case ucode::ControlFlowOpcode::kLoopStart: {
         ucode::ControlFlowLoopStartInstruction cf_loop_start =
             *reinterpret_cast<const ucode::ControlFlowLoopStartInstruction*>(&cf_instr);
-        assert_true(state_.loop_stack_depth < 4);
         if (state_.loop_stack_depth >= 4) {
-          cf_index_next = cf_loop_start.address();
-          continue;
+          return false;
         }
         auto loop_constant = register_file_.Get<xenos::LoopConstant>(
             XE_GPU_REG_SHADER_CONSTANT_LOOP_00 + cf_loop_start.loop_id());
@@ -141,17 +149,17 @@ void ShaderInterpreter::Execute() {
       } break;
 
       case ucode::ControlFlowOpcode::kLoopEnd: {
-        assert_not_zero(state_.loop_stack_depth);
         if (!state_.loop_stack_depth) {
-          continue;
+          return false;
         }
         ucode::ControlFlowLoopEndInstruction cf_loop_end =
             *reinterpret_cast<const ucode::ControlFlowLoopEndInstruction*>(&cf_instr);
         xenos::LoopConstant loop_constant = state_.loop_constants[state_.loop_stack_depth - 1];
-        assert_zero(
-            std::memcmp(&loop_constant,
+        if (std::memcmp(&loop_constant,
                         &register_file_[XE_GPU_REG_SHADER_CONSTANT_LOOP_00 + cf_loop_end.loop_id()],
-                        sizeof(loop_constant)));
+                        sizeof(loop_constant))) {
+          return false;
+        }
         uint32_t loop_iterator = ++state_.loop_iterators[state_.loop_stack_depth - 1];
         if (loop_iterator < loop_constant.count &&
             (!cf_loop_end.is_predicated_break() || cf_loop_end.condition() != state_.predicate)) {
@@ -162,9 +170,8 @@ void ShaderInterpreter::Execute() {
       } break;
 
       case ucode::ControlFlowOpcode::kCondCall: {
-        assert_true(state_.call_stack_depth < 4);
         if (state_.call_stack_depth >= 4) {
-          continue;
+          return false;
         }
         const ucode::ControlFlowCondCallInstruction cf_cond_call =
             *reinterpret_cast<const ucode::ControlFlowCondCallInstruction*>(&cf_instr);
@@ -225,9 +232,10 @@ void ShaderInterpreter::Execute() {
       } break;
 
       default:
-        assert_unhandled_case(cf_opcode);
+        return false;
     }
   }
+  return true;
 }
 
 const std::array<float, 4> ShaderInterpreter::GetFloatConstant(uint32_t address, bool is_relative,
@@ -891,8 +899,10 @@ void ShaderInterpreter::ExecuteAluInstruction(ucode::AluInstruction instr) {
       vector_result[i] = rex::saturate(vector_result[i]);
     }
   }
-  float scalar_result =
-      instr.scalar_clamp() ? rex::saturate(state_.previous_scalar) : state_.previous_scalar;
+  if (instr.scalar_clamp()) {
+    state_.previous_scalar = rex::saturate(state_.previous_scalar);
+  }
+  float scalar_result = state_.previous_scalar;
 
   uint32_t scalar_result_write_mask = instr.GetScalarOpResultWriteMask();
   if (instr.is_export()) {

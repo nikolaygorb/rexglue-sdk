@@ -418,6 +418,8 @@ class D3D12CommandProcessor : public CommandProcessor {
     void* mapped_data[2] = {nullptr, nullptr};
     uint64_t submission_written[2] = {0, 0};
     uint32_t written_size[2] = {0, 0};
+    uint64_t copy_id[2] = {0, 0};
+    uint32_t guest_copied_size = 0;
     uint32_t current_index = 0;
     uint64_t last_used_frame = 0;
     // The slot holds only some pieces of the destination (a full readback
@@ -784,7 +786,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   struct DeferredReadbackSlot {
     uint64_t buffer_key;
     uint32_t index;
+    uint64_t copy_id;
   };
+  uint64_t next_resolve_copy_id_ = 0;
   std::unordered_map<uint64_t, DeferredReadbackSlot> deferred_readback_slots_;
   std::unordered_map<uint64_t, ReadbackBuffer> memexport_readback_buffers_;
 

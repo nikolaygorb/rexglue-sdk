@@ -475,13 +475,23 @@ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
     return;
   }
 
-  // Spin loop
+  // Spin loop: compare-and-swap only when the section reads free; stop early
+  // once waiters are queued (upstream rexglue ccc231e9).
+  const volatile int32_t* lock_count = &cs->lock_count;
+  const volatile int32_t* recursion_count =
+      reinterpret_cast<const volatile int32_t*>(&cs->recursion_count);
   while (spin_count--) {
-    if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
-      // Acquired.
-      cs->owning_thread = cur_thread;
-      cs->recursion_count = 1;
-      return;
+    const int32_t raw = *lock_count;
+    if (raw == -1) {
+      if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
+        // Acquired.
+        cs->owning_thread = cur_thread;
+        cs->recursion_count = 1;
+        return;
+      }
+    } else if (!CriticalSectionSpinMayAcquire(rex::byte_swap(raw),
+                                              rex::byte_swap(int32_t(*recursion_count)))) {
+      break;
     }
   }
 

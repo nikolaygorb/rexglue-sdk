@@ -703,10 +703,12 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
       }
       VulkanTexture* texture = static_cast<VulkanTexture*>(binding->texture);
       if (texture) {
+        texture->Refresh3DAs2D();
         texture->GetOrCreate3DAs2DImageView(false, binding->host_swizzle);
       }
       VulkanTexture* texture_signed = static_cast<VulkanTexture*>(binding->texture_signed);
       if (texture_signed) {
+        texture_signed->Refresh3DAs2D();
         texture_signed->GetOrCreate3DAs2DImageView(true, binding->host_swizzle);
       }
     }
@@ -1011,8 +1013,13 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
   }
   sampler_create_info.minLod = float(parameters.mip_min_level);
   if (parameters.mip_base_map) {
-    assert_false(parameters.mip_linear);
-    sampler_create_info.maxLod = sampler_create_info.minLod + 0.25f;
+    // 0.25 tells minification from magnification; anisotropic filtering is
+    // linear for both and between mips, so it stays on one level (as D3D12).
+    sampler_create_info.maxLod = sampler_create_info.minLod;
+    if (parameters.aniso_filter == xenos::AnisoFilter::kDisabled) {
+      assert_false(parameters.mip_linear);
+      sampler_create_info.maxLod += 0.25f;
+    }
   } else {
     sampler_create_info.maxLod = VK_LOD_CLAMP_NONE;
   }
@@ -2551,6 +2558,20 @@ VkImageView VulkanTextureCache::VulkanTexture::GetView(bool is_signed, uint32_t 
   return view;
 }
 
+void VulkanTextureCache::VulkanTexture::Refresh3DAs2D() {
+  if (!texture_3d_as_2d_ || !texture_3d_as_2d_->outdated_mask()) {
+    return;
+  }
+  // The wrapper watches its own copy of the guest range. Refresh it during
+  // texture requests, before the draw's descriptors and pipelines are bound.
+  auto& cache = static_cast<VulkanTextureCache&>(texture_cache());
+  if (!cache.LoadTextureData(*texture_3d_as_2d_)) {
+    REXGPU_ERROR("VulkanTextureCache: Failed to reload 3D-as-2D wrapper data");
+  }
+  // A partially failed load may still have recorded a copy or transition.
+  cache.TransitionTextureUsage(*texture_3d_as_2d_, Usage::kGuestShaderSampled);
+}
+
 VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool is_signed,
                                                                           uint32_t host_swizzle) {
   if (!REXCVAR_GET(gpu_3d_to_2d_texture)) {
@@ -3199,6 +3220,8 @@ bool VulkanTextureCache::Initialize() {
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_R16G16B16A16_SFLOAT,
                                           &r16g16b16a16_sfloat_properties);
   VkFormatProperties format_properties;
+  const bool swizzled_422_views_supported =
+      ui::vulkan::VulkanDevice::AreSwizzled422ImageViewsSupported(device_properties.driverID);
   // k_Cr_Y1_Cb_Y0_REP, k_Y1_Cr_Y0_Cb_REP.
   HostFormatPair& host_format_gbgr =
       host_formats_[uint32_t(xenos::TextureFormat::k_Cr_Y1_Cb_Y0_REP)];
@@ -3206,7 +3229,8 @@ bool VulkanTextureCache::Initialize() {
   assert_true(host_format_gbgr.format_signed.format == VK_FORMAT_UNDEFINED);
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_G8B8G8R8_422_UNORM_KHR,
                                           &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
+  if (!swizzled_422_views_supported ||
+      (format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
     host_format_gbgr.format_unsigned.load_shader = kLoadShaderIndexGBGR8ToRGB8;
     host_format_gbgr.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
     host_format_gbgr.format_unsigned.block_compressed = false;
@@ -3218,7 +3242,8 @@ bool VulkanTextureCache::Initialize() {
   assert_true(host_format_bgrg.format_signed.format == VK_FORMAT_UNDEFINED);
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_B8G8R8G8_422_UNORM_KHR,
                                           &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
+  if (!swizzled_422_views_supported ||
+      (format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
     host_format_bgrg.format_unsigned.load_shader = kLoadShaderIndexBGRG8ToRGB8;
     host_format_bgrg.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
     host_format_bgrg.format_unsigned.block_compressed = false;

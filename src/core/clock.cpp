@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <mutex>
 
@@ -17,6 +18,11 @@
 #include <rex/chrono/guest_tick_accumulator.h>
 #include <rex/cvar.h>
 #include <rex/math.h>
+#include <rex/thread.h>
+
+#if REX_ARCH_ARM64 && REX_COMPILER_MSVC
+#include <intrin.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(clock_no_scaling, false, "Clock",
                     "Disable clock scaling (inverted: false = scaling enabled)");
@@ -36,9 +42,39 @@ uint64_t guest_system_time_base_ = Clock::QueryHostSystemTime();
 // Computed by RecomputeGuestTickScalar.
 std::pair<uint64_t, uint64_t> guest_tick_ratio_ = std::make_pair(1, 1);
 
-// Native guest ticks, from the last sampled host tick count.
-GuestTickAccumulator guest_ticks_{Clock::QueryHostTickCount()};
-// Mutex to keep guest_ticks_ consistent.
+// The scaled guest clock: a GuestTickEpoch published under a sequence counter.
+// Readers take no lock and write nothing shared; the sequence is odd while a
+// rebase is being written. Only RecomputeGuestTickScalar writes, under
+// tick_mutex_, which also guards guest_tick_ratio_.
+namespace {
+std::atomic<uint32_t> epoch_sequence_{0};
+std::atomic<uint64_t> epoch_host_base_{Clock::QueryHostTickCount()};
+std::atomic<uint64_t> epoch_guest_base_{0};
+std::atomic<uint64_t> epoch_numerator_{1};
+std::atomic<uint64_t> epoch_denominator_{1};
+
+GuestTickEpoch LoadEpochRelaxed() {
+  GuestTickEpoch epoch;
+  epoch.host_base = epoch_host_base_.load(std::memory_order_relaxed);
+  epoch.guest_base = epoch_guest_base_.load(std::memory_order_relaxed);
+  epoch.numerator = epoch_numerator_.load(std::memory_order_relaxed);
+  epoch.denominator = epoch_denominator_.load(std::memory_order_relaxed);
+  return epoch;
+}
+
+// ARM64 may run a later load ahead of a host tick read, or the read ahead of an
+// earlier store (upstream rexglue 37149d6a); x86 keeps that order.
+inline void FinishEarlierInstructions() {
+#if REX_ARCH_ARM64
+#if REX_COMPILER_MSVC
+  __isb(_ARM64_BARRIER_SY);
+#else
+  __asm__ volatile("isb");
+#endif
+#endif
+}
+}  // namespace
+
 std::mutex tick_mutex_;
 
 void RecomputeGuestTickScalar() {
@@ -58,30 +94,45 @@ void RecomputeGuestTickScalar() {
 
   std::lock_guard<std::mutex> lock(tick_mutex_);
   guest_tick_ratio_ = frac;
-  // The remainder is in units of the old denominator.
-  guest_ticks_.remainder = 0;
+  const uint32_t sequence = epoch_sequence_.load(std::memory_order_relaxed);
+  epoch_sequence_.store(sequence + 1, std::memory_order_relaxed);
+  // The rebase point is read after the sequence turns odd, so no reader can
+  // return a later reading of the old epoch than the new base. One tick ahead
+  // covers a reader whose host read completed after its sequence check.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  FinishEarlierInstructions();
+  GuestTickEpoch epoch = LoadEpochRelaxed();
+  epoch.Rebase(Clock::QueryHostTickCount() + 1, frac.first, frac.second);
+  epoch_host_base_.store(epoch.host_base, std::memory_order_relaxed);
+  epoch_guest_base_.store(epoch.guest_base, std::memory_order_relaxed);
+  epoch_numerator_.store(epoch.numerator, std::memory_order_relaxed);
+  epoch_denominator_.store(epoch.denominator, std::memory_order_relaxed);
+  epoch_sequence_.store(sequence + 2, std::memory_order_release);
 }
 
-// Update the guest timer for all threads.
-// Return a copy of the value so locking is reduced.
+// Current guest tick count, computed from this thread's own host reading.
 uint64_t UpdateGuestClock() {
-  uint64_t host_tick_count = Clock::QueryHostTickCount();
-
   if (REXCVAR_GET(clock_no_scaling)) {
     // Nothing to update, calculate on the fly
-    return host_tick_count * guest_tick_ratio_.first / guest_tick_ratio_.second;
+    return Clock::QueryHostTickCount() * guest_tick_ratio_.first / guest_tick_ratio_.second;
   }
 
-  std::unique_lock<std::mutex> lock(tick_mutex_, std::defer_lock);
-  if (lock.try_lock()) {
-    // Translate host tick count to guest tick count, only forwards (see
-    // GuestTickAccumulator).
-    return guest_ticks_.Advance(host_tick_count, guest_tick_ratio_.first,
-                                guest_tick_ratio_.second);
-  } else {
-    // Wait until another thread has finished updating the clock.
-    lock.lock();
-    return guest_ticks_.guest_ticks;
+  while (true) {
+    const uint32_t sequence = epoch_sequence_.load(std::memory_order_acquire);
+    if (sequence & 1) {
+      // A rebase is being written (a few stores under tick_mutex_): a spin-wait
+      // hint, so a writer preempted meanwhile doesn't have readers burn its core.
+      rex::thread::SpinPause(1);
+      continue;
+    }
+    const GuestTickEpoch epoch = LoadEpochRelaxed();
+    // Read after the sequence, so it is not older than a base published before.
+    const uint64_t host_tick_count = Clock::QueryHostTickCount();
+    FinishEarlierInstructions();
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (epoch_sequence_.load(std::memory_order_relaxed) == sequence) {
+      return epoch.TicksAt(host_tick_count);
+    }
   }
 }
 

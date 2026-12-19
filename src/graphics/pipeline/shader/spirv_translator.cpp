@@ -749,13 +749,15 @@ void SpirvShaderTranslator::StartTranslation() {
       // arrays - the block type's BuiltIn and ArrayStride decorations are only
       // valid in Input and Output storage. Desktop drivers accept it anyway,
       // MoltenVK's SPIRV-Cross does not.
+      // A nonzero builder stride creates a distinct array type. It does not
+      // add an ArrayStride decoration by itself.
       spv::Id type_rectangle_per_vertex_array =
-          builder_->makeArrayType(type_float4_, builder_->makeUintConstant(3), 0);
+          builder_->makeArrayType(type_float4_, builder_->makeUintConstant(3), sizeof(float) * 4);
       var_main_rectangle_per_vertex_ =
           builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction,
                                    type_rectangle_per_vertex_array, "xe_var_rectangle_per_vertex");
       spv::Id type_rectangle_distance_array =
-          builder_->makeArrayType(type_float_, builder_->makeUintConstant(3), 0);
+          builder_->makeArrayType(type_float_, builder_->makeUintConstant(3), sizeof(float));
       uint32_t clip_distance_count = shader_modification.GetVertexClipDistanceCount();
       assert_true(clip_distance_count <= kMaxRectanglePerVertexDistances);
       for (uint32_t i = 0; i < clip_distance_count; ++i) {
@@ -775,7 +777,7 @@ void SpirvShaderTranslator::StartTranslation() {
       while (rex::bit_scan_forward(interpolators_remaining, &interpolator_index)) {
         interpolators_remaining &= ~(UINT32_C(1) << interpolator_index);
         spv::Id type_rectangle_interpolator_array =
-            builder_->makeArrayType(type_float4_, builder_->makeUintConstant(3), 0);
+            builder_->makeArrayType(type_float4_, builder_->makeUintConstant(3), sizeof(float) * 4);
         var_main_rectangle_interpolators_[interpolator_index] = builder_->createVariable(
             spv::NoPrecision, spv::StorageClassFunction, type_rectangle_interpolator_array,
             fmt::format("xe_var_rectangle_interpolator_{}", interpolator_index).c_str());
@@ -2149,7 +2151,8 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
     assert_true(features_.clip_distance);
     builder_->addCapability(spv::CapabilityClipDistance);
     spv::Id type_clip_distance =
-        builder_->makeArrayType(type_float_, builder_->makeUintConstant(clip_distance_count), 0);
+        builder_->makeArrayType(type_float_, builder_->makeUintConstant(clip_distance_count),
+                                sizeof(float));
     builder_->addDecoration(type_clip_distance, spv::DecorationArrayStride, sizeof(float));
     output_per_vertex_member_clip_distance_ = uint32_t(struct_per_vertex_members.size());
     struct_per_vertex_members.push_back(type_clip_distance);
@@ -2159,7 +2162,8 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
     assert_true(features_.cull_distance);
     builder_->addCapability(spv::CapabilityCullDistance);
     spv::Id type_cull_distance =
-        builder_->makeArrayType(type_float_, builder_->makeUintConstant(cull_distance_count), 0);
+        builder_->makeArrayType(type_float_, builder_->makeUintConstant(cull_distance_count),
+                                sizeof(float));
     builder_->addDecoration(type_cull_distance, spv::DecorationArrayStride, sizeof(float));
     output_per_vertex_member_cull_distance_ = uint32_t(struct_per_vertex_members.size());
     struct_per_vertex_members.push_back(type_cull_distance);

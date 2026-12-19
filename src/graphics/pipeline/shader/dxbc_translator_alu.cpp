@@ -1065,11 +1065,17 @@ void DxbcShaderTranslator::ProcessAluInstruction(const ParsedAluInstruction& ins
   bool predicate_written_scalar = false;
   ProcessScalarAluOperation(instr, memexport_eM_potentially_written_before,
                             predicate_written_scalar);
+  if (instr.scalar_result.is_clamped) {
+    a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0001),
+             dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kXXXX), true);
+  }
 
   StoreResult(instr.vector_and_constant_result,
               dxbc::Src::R(system_temp_result_, vector_result_swizzle),
               instr.GetMemExportStreamConstant() != UINT32_MAX);
-  StoreResult(instr.scalar_result, dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kXXXX));
+  InstructionResult saturated_scalar_result = instr.scalar_result;
+  saturated_scalar_result.is_clamped = false;
+  StoreResult(saturated_scalar_result, dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kXXXX));
 
   if (predicate_written_vector || predicate_written_scalar) {
     cf_exec_predicate_written_ = true;

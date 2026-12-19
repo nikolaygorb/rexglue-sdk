@@ -32,10 +32,12 @@ class SpirvShaderTranslator : public ShaderTranslator {
   union Modification {
     // If anything in this is structure is changed in a way not compatible with
     // the previous layout, invalidate the pipeline storages by increasing this
-    // version number (0xYYYYMMDD)! The pipeline storage version is the
-    // maximum of this and the pipeline description's kVersion (a date), so this
-    // must be a date too: a small counter never raised it.
-    static constexpr uint32_t kVersion = 0x20261202;
+    // version number (0xYYYYMMDD), which is added to the pipeline description
+    // version by CombinePipelineStorageVersions.
+    static constexpr uint32_t kVersion = 0x20261221;
+    // Added to kVersion for the classic Vulkan fragment-interlock path.
+    // Changes local to FSI need not invalidate host-render-target storage.
+    static constexpr uint32_t kInterlockRevision = 1;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -498,6 +500,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
   // Whether shaders translated with these features use spirv_fast_zero_products.
   static bool FastZeroProducts(const Features& features);
+
+  bool SupportsVertexDistances(const Modification& modification) const {
+    return (features_.clip_distance || !modification.GetVertexClipDistanceCount()) &&
+           (features_.cull_distance || !modification.GetVertexCullDistanceCount());
+  }
 
   SpirvShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
                         bool native_2x_msaa_no_attachments, bool edram_fragment_shader_interlock,

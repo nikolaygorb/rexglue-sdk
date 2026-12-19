@@ -77,6 +77,8 @@ class InputSystem : public system::IInputSystem {
   /// Re-enumerates every driver and notifies the assignment when the set
   /// changed.
   void RefreshDevices();
+  // Caller holds devices_mutex_ across device refresh and the state read.
+  X_RESULT GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_state);
   InputDriver* DriverForDevice(DeviceId id);
   const DeviceInfo* DeviceInfoFor(DeviceId id) const;
   /// The device that speaks for a user, preferring the one most recently in

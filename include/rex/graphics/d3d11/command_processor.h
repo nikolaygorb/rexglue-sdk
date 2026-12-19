@@ -227,10 +227,12 @@ class D3D11CommandProcessor : public CommandProcessor {
     const uint8_t* mapping = nullptr;
     // What the last copy into it holds: bytes, and whether only pieces.
     uint32_t written_size = 0;
+    uint64_t copy_id = 0;
     bool partial = false;
   };
   struct ReadbackBuffer {
     ReadbackSlot slots[2];
+    uint32_t guest_copied_size = 0;
     uint32_t current_index = 0;
     uint64_t last_used_frame = 0;
   };
@@ -384,7 +386,9 @@ class D3D11CommandProcessor : public CommandProcessor {
   struct DeferredReadbackSlot {
     uint64_t buffer_key;
     uint32_t index;
+    uint64_t copy_id;
   };
+  uint64_t next_resolve_copy_id_ = 0;
   std::unordered_map<uint64_t, DeferredReadbackSlot> deferred_readback_slots_;
   // The pieces of the current full resolve readback.
   std::vector<std::pair<uint32_t, uint32_t>> readback_pieces_;

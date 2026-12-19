@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -69,6 +70,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
   void OnHostGpuLossFromAnyThread(bool is_responsible);
 
   RegisterFile* register_file() { return &register_file_; }
+  static std::optional<uint32_t> ReadSpecialRegister(uint32_t index);
   CommandProcessor* command_processor() const { return command_processor_.get(); }
   uint32_t GetRegisterDrawProtocolVersion() const override;
   bool QueryRegisterDrawStats(uint64_t* values, uint32_t count) const override;

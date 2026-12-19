@@ -207,9 +207,11 @@ void VulkanImmediateDrawer::Begin(UIDrawContext& ui_draw_context, float coordina
       continue;
     }
     DestroyTextureResource(it->first);
-    if (std::next(it) != textures_deleted_.end()) {
-      *it = textures_deleted_.back();
+    if (std::next(it) == textures_deleted_.end()) {
+      textures_deleted_.pop_back();
+      break;
     }
+    *it = textures_deleted_.back();
     textures_deleted_.pop_back();
   }
 
@@ -505,6 +507,13 @@ void VulkanImmediateDrawer::OnLeavePresenter() {
     texture->last_usage_submission_ = 0;
   }
 
+  // All use on the former presenter's timeline is complete. These textures
+  // must be retired before the submission indices are reset.
+  for (auto& deleted_texture : textures_deleted_) {
+    DestroyTextureResource(deleted_texture.first);
+  }
+  textures_deleted_.clear();
+
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
@@ -514,6 +523,7 @@ void VulkanImmediateDrawer::OnLeavePresenter() {
     dfn.vkFreeMemory(device, submitted_texture_upload_buffer.buffer_memory, nullptr);
   }
 
+  texture_upload_buffers_submitted_.clear();
   vertex_buffer_pool_->ChangeSubmissionTimeline();
 
   last_paint_submission_index_ = 0;
@@ -989,8 +999,12 @@ void VulkanImmediateDrawer::OnImmediateTextureDestroyed(VulkanImmediateTexture& 
   // Remove from the pending uploads.
   size_t pending_upload_index = texture.pending_upload_index_;
   if (pending_upload_index != SIZE_MAX) {
+    PendingTextureUpload& pending_upload = texture_uploads_pending_[pending_upload_index];
+    const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+    const VkDevice device = vulkan_device_->device();
+    util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, pending_upload.buffer);
+    util::DestroyAndNullHandle(dfn.vkFreeMemory, device, pending_upload.buffer_memory);
     if (pending_upload_index + 1 < texture_uploads_pending_.size()) {
-      PendingTextureUpload& pending_upload = texture_uploads_pending_[pending_upload_index];
       pending_upload = texture_uploads_pending_.back();
       if (pending_upload.texture) {
         pending_upload.texture->pending_upload_index_ = pending_upload_index;

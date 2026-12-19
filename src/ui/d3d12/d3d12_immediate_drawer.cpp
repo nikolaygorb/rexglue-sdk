@@ -334,9 +334,11 @@ void D3D12ImmediateDrawer::Begin(UIDrawContext& ui_draw_context, float coordinat
       ++it;
       continue;
     }
-    if (std::next(it) != textures_deleted_.end()) {
-      *it = textures_deleted_.back();
+    if (std::next(it) == textures_deleted_.end()) {
+      textures_deleted_.pop_back();
+      break;
     }
+    *it = std::move(textures_deleted_.back());
     textures_deleted_.pop_back();
   }
 
@@ -581,6 +583,8 @@ void D3D12ImmediateDrawer::OnLeavePresenter() {
     texture->SetLastUsageSubmissionIndex(0);
   }
 
+  // The retired textures belong to the completed submission timeline.
+  textures_deleted_.clear();
   texture_uploads_submitted_.clear();
 
   vertex_buffer_pool_->ChangeSubmissionTimeline();

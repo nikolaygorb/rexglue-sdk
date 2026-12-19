@@ -26,6 +26,7 @@
 #include <rex/graphics/native/submission.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/vulkan/glsl_compile.h>
+#include <rex/graphics/vulkan/pipeline_cache_file.h>
 #include <rex/graphics/vulkan/tessellation_shaders.h>
 #include <rex/hash.h>
 #include <rex/logging.h>
@@ -271,27 +272,10 @@ bool Pipelines::GetPipelineCacheData(std::vector<uint8_t>& data_out, size_t max_
   if (await_idle) {
     AwaitIdle();
   }
-  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  size_t size = 0;
-  if (dfn.vkGetPipelineCacheData(vulkan_device->device(), pipeline_cache_, &size, nullptr) !=
-      VK_SUCCESS) {
-    return false;
-  }
-  if (cache_size_out) {
-    *cache_size_out = size;
-  }
-  if (size > max_size) {
-    return false;
-  }
-  data_out.resize(size);
-  if (size && dfn.vkGetPipelineCacheData(vulkan_device->device(), pipeline_cache_, &size,
-                                         data_out.data()) != VK_SUCCESS) {
-    data_out.clear();
-    return false;
-  }
-  data_out.resize(size);
-  return true;
+  // Retries VK_INCOMPLETE: without await_idle, workers may add pipelines
+  // between the size query and the copy.
+  return vulkan::GetPipelineCacheData(*submitter_->vulkan_device(), pipeline_cache_, max_size,
+                                      data_out, cache_size_out);
 }
 
 void Pipelines::ReplacePipelineCache(const std::vector<uint8_t>& data) {
@@ -303,17 +287,26 @@ void Pipelines::ReplacePipelineCache(const std::vector<uint8_t>& data) {
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  // A foreign cache would be ignored by the driver at best: dropped here, with
+  // the reason (a driver update shows up as a long warm-up otherwise).
+  const char* mismatch =
+      data.empty() ? nullptr : vulkan::PipelineCacheHeaderMismatch(data, *vulkan_device);
+  if (mismatch) {
+    REXGPU_INFO("Native renderer: the stored pipeline cache is {}, starting empty", mismatch);
+  }
+  const bool use_data = !data.empty() && !mismatch;
   VkPipelineCacheCreateInfo cache_info = {};
   cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-  cache_info.initialDataSize = data.size();
-  cache_info.pInitialData = data.empty() ? nullptr : data.data();
+  cache_info.initialDataSize = use_data ? data.size() : 0;
+  cache_info.pInitialData = use_data ? data.data() : nullptr;
   VkPipelineCache new_cache = VK_NULL_HANDLE;
   if (dfn.vkCreatePipelineCache(device, &cache_info, nullptr, &new_cache) != VK_SUCCESS) {
-    // Data from another driver or GPU: the cache it would have warmed starts
-    // empty.
-    if (data.empty()) {
+    // Not even an empty one: the old cache stays.
+    if (!use_data) {
       return;
     }
+    // Data the header check let through but the driver refused: the cache it
+    // would have warmed starts empty.
     REXGPU_WARN("Native renderer: the stored pipeline cache was not accepted, starting empty");
     cache_info.initialDataSize = 0;
     cache_info.pInitialData = nullptr;

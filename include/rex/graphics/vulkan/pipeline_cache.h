@@ -36,6 +36,7 @@
 #include <rex/graphics/primitive_processor.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/vulkan/pipeline_cache_file.h>
 #include <rex/graphics/vulkan/render_target_cache.h>
 #include <rex/graphics/vulkan/shader.h>
 #include <rex/graphics/xenos.h>
@@ -256,7 +257,7 @@ class VulkanPipelineCache {
 
     // Including all the padding, for a stable hash. Bumped for the line
     // geometry shader widening geometry_shader.
-    static constexpr uint32_t kVersion = 0x20261103;
+    static constexpr uint32_t kVersion = 0x20261219;
     PipelineDescription() {
       Reset();
     }
@@ -485,6 +486,9 @@ class VulkanPipelineCache {
   VkPipelineCache vk_pipeline_cache_ = VK_NULL_HANDLE;
   // VkPipelineCache persistence path.
   std::filesystem::path vk_pipeline_cache_path_;
+  // Its bytes as loaded or last written: the cache recreated from them
+  // usually serializes back to the same bytes, not written again then.
+  PipelineCacheFileStamp vk_pipeline_cache_stamp_;
 
   mutable std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;

@@ -625,7 +625,8 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
   // 'DBRT'.
   pipeline_config.api_magic = 0x54524244;
   pipeline_config.version =
-      std::max(PipelineDescription::kVersion, DxbcShaderTranslator::Modification::kVersion);
+      CombinePipelineStorageVersions(PipelineDescription::kVersion,
+                                     DxbcShaderTranslator::Modification::kVersion);
   uint32_t storage_index = storage_writer_.storage_index() + 1;
   std::vector<PipelineStoredDescription> stored_descriptions;
   if (!storage_writer_.InitializeShaderStorage(

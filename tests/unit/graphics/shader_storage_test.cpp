@@ -109,6 +109,15 @@ LoadResult Load(const fs::path& cache_root) {
 
 }  // namespace
 
+TEST_CASE("Pipeline storage version changes with either input", "[graphics][shader_storage]") {
+  constexpr uint32_t description = 0x20261103;
+  constexpr uint32_t modification = 0x20261013;
+  const uint32_t version = CombinePipelineStorageVersions(description, modification);
+  CHECK(version != description);
+  CHECK(version != CombinePipelineStorageVersions(description + 1, modification));
+  CHECK(version != CombinePipelineStorageVersions(description, modification + 1));
+}
+
 // xenia-canary 64e51c544.
 TEST_CASE("Shader storage creates valid empty files", "[graphics][shader_storage]") {
   Scratch scratch("empty");
@@ -260,9 +269,32 @@ TEST_CASE("Shader storage discards pipelines of another version", "[graphics][sh
       scratch.root, kTestTitleId, config,
       [](xenos::ShaderType, const uint32_t*, uint32_t, uint64_t) { return true; }, nullptr,
       pipelines));
+  // The Vulkan renderers drop their driver cache file on this.
+  CHECK(writer.pipeline_storage_invalidated());
   writer.ShutdownShaderStorage();
   CHECK(pipelines.empty());
   CHECK(fs::file_size(pipeline_path) == sizeof(PipelineStorageFileHeader));
+
+  // Opened again with the same version: nothing dropped.
+  REQUIRE(writer.InitializeShaderStorage(
+      scratch.root, kTestTitleId, config,
+      [](xenos::ShaderType, const uint32_t*, uint32_t, uint64_t) { return true; }, nullptr,
+      pipelines));
+  CHECK_FALSE(writer.pipeline_storage_invalidated());
+  writer.ShutdownShaderStorage();
+}
+
+TEST_CASE("Shader storage doesn't report a new pipeline file as invalidated",
+          "[graphics][shader_storage]") {
+  Scratch scratch("new_file");
+  ShaderStorageWriter<TestPipelineStoredDescription> writer;
+  std::vector<TestPipelineStoredDescription> pipelines;
+  REQUIRE(writer.InitializeShaderStorage(
+      scratch.root, kTestTitleId, TestConfig(),
+      [](xenos::ShaderType, const uint32_t*, uint32_t, uint64_t) { return true; }, nullptr,
+      pipelines));
+  CHECK_FALSE(writer.pipeline_storage_invalidated());
+  writer.ShutdownShaderStorage();
 }
 
 // ForzaHorizon1-ReImagined SDK patch 0064 (drain part).

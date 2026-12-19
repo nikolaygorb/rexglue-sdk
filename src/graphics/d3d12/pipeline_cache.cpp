@@ -348,7 +348,8 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
   // 'DXRO' or 'DXRT'.
   pipeline_config.api_magic = edram_rov_used ? 0x4F525844 : 0x54525844;
   pipeline_config.version =
-      std::max(PipelineDescription::kVersion, DxbcShaderTranslator::Modification::kVersion);
+      CombinePipelineStorageVersions(PipelineDescription::kVersion,
+                                     DxbcShaderTranslator::Modification::kVersion);
 
   uint32_t storage_index = storage_writer_.storage_index() + 1;
 

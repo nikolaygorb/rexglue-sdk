@@ -2,11 +2,13 @@
 
 #include <rex/logging.h>
 #include <rex/runtime.h>
+#include <rex/system/xmemory.h>
 #include <rex/system/xthread.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <thread>
 #include <type_traits>
 
@@ -90,4 +92,54 @@ TEST_CASE("XThread startup tolerates concurrent guest renames", "[.thread_name_i
   CHECK(coherent);
   CHECK(final_name.starts_with("final worker name"));
   CHECK(worker->thread_name() == final_name);
+}
+
+TEST_CASE("Kernel APC polling handles empty, disabled and pending guest lists",
+          "[.thread_apc_integration]") {
+  using namespace rex::system;
+  using rex::X_STATUS;
+  rex::InitLogging();
+  rex::Runtime runtime(std::filesystem::path{});
+  rex::RuntimeConfig config;
+  config.tool_mode = true;
+  REQUIRE(runtime.Setup(std::move(config)) == X_STATUS_SUCCESS);
+  auto* memory = runtime.memory();
+  const uint32_t apc_address = memory->SystemHeapAlloc(sizeof(XAPC));
+  REQUIRE(apc_address != 0);
+  auto* apc = memory->TranslateVirtual<XAPC*>(apc_address);
+  std::memset(apc, 0, sizeof(*apc));
+
+  // The worker stays suspended while the fixture inspects and changes its
+  // guest list, so no APC can be delivered concurrently with this setup.
+  object_ref<XHostThread> worker(new XHostThread(
+      runtime.kernel_state(), 16 * 1024, X_CREATE_SUSPENDED, [] { return 0; }));
+  REQUIRE(worker->Create() == X_STATUS_SUCCESS);
+  auto* kthread = worker->guest_object<X_KTHREAD>();
+  auto* pcr = memory->TranslateVirtual<X_KPCR*>(worker->pcr_ptr());
+  pcr->current_irql = 0;
+  CHECK_FALSE(worker->HasDeliverableKernelApc());
+
+  kthread->apc_lists[1].InsertTail(apc, memory);
+  CHECK_FALSE(worker->HasDeliverableKernelApc());
+  util::XeRemoveEntryList(&apc->list_entry, memory);
+
+  kthread->apc_lists[0].InsertTail(apc, memory);
+  CHECK(worker->HasDeliverableKernelApc());
+  kthread->apc_disable_count = -1;
+  CHECK_FALSE(worker->HasDeliverableKernelApc());
+  kthread->apc_disable_count = 0;
+  pcr->current_irql = 1;
+  CHECK_FALSE(worker->HasDeliverableKernelApc());
+  pcr->current_irql = 0;
+  kthread->executing_kernel_apc = 1;
+  CHECK_FALSE(worker->HasDeliverableKernelApc());
+  kthread->executing_kernel_apc = 0;
+  CHECK(worker->HasDeliverableKernelApc());
+  util::XeRemoveEntryList(&apc->list_entry, memory);
+  CHECK_FALSE(worker->HasDeliverableKernelApc());
+
+  memory->SystemHeapFree(apc_address);
+  CHECK(worker->Resume() == X_STATUS_SUCCESS);
+  CHECK(rex::thread::Wait(worker->thread(), false, std::chrono::seconds(5)) ==
+        rex::thread::WaitResult::kSuccess);
 }

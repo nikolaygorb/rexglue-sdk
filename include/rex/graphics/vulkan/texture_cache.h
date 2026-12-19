@@ -323,6 +323,7 @@ class VulkanTextureCache final : public TextureCache {
 
     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
     VkImageView GetOrCreate3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+    void Refresh3DAs2D();
 
     // Red and blue are stored the other way around than the guest memory has
     // them (copied from a render target for a resolve that swapped them,

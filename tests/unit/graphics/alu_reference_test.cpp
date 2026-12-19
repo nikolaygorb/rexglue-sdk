@@ -12,6 +12,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <bit>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -19,8 +20,57 @@
 #include <limits>
 
 #include <rex/graphics/pipeline/shader/interpreter.h>
+#include <rex/string/buffer.h>
+
+#include "../test_memory.h"
 
 using rex::graphics::ShaderInterpreter;
+
+TEST_CASE("Shader interpreter rejects out of range execs and jumps", "[graphics][shader]") {
+  using namespace rex::graphics;
+  RegisterFile regs;
+  auto& memory = rex::testing::GetTestMemory();
+  auto run = [&](const std::array<uint32_t, 6>& code) {
+    Shader shader(xenos::ShaderType::kVertex, 0, code.data(), code.size(), std::endian::native);
+    rex::string::StringBuffer disasm;
+    shader.AnalyzeUcode(disasm);
+    REQUIRE(ShaderInterpreter::CanInterpretShader(shader));
+    ShaderInterpreter interpreter(regs, memory);
+    interpreter.SetShader(shader);
+    std::fill_n(interpreter.temp_registers(), xenos::kMaxShaderTempRegisters * 4, 0.0f);
+    return interpreter.Execute();
+  };
+  uint32_t exec_end = uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12;
+  uint32_t retain = uint32_t(ucode::AluScalarOpcode::kRetainPrev) << 26;
+  CHECK(run({1u | (1u << 12), exec_end, 0u, retain, 0u, 0u}));
+  CHECK_FALSE(run({1u | (2u << 12), exec_end, 0u, retain, 0u, 0u}));
+  // An unconditional jump to CF instruction 10, with one control flow pair.
+  CHECK_FALSE(run({10u | (1u << 13),
+                   (uint32_t(ucode::ControlFlowOpcode::kCondJmp) << 12) |
+                       ((1u | (1u << 12)) << 16),
+                   exec_end << 16, retain, 0u, 0u}));
+}
+
+TEST_CASE("Interpreter retains a saturated scalar without a destination write",
+          "[graphics][shader]") {
+  using namespace rex::graphics;
+  const uint32_t code[] = {
+      1u | (3u << 12), uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12, 0,
+      uint32_t(ucode::AluScalarOpcode::kSetpClr) << 26, 0, 0,
+      (uint32_t(ucode::AluScalarOpcode::kRetainPrev) << 26) | (1u << 25), 0, 0,
+      (uint32_t(ucode::AluScalarOpcode::kRetainPrev) << 26) | (2u << 8) | (1u << 20), 0, 0,
+  };
+  Shader shader(xenos::ShaderType::kVertex, 0, code, std::size(code), std::endian::native);
+  rex::string::StringBuffer disasm;
+  shader.AnalyzeUcode(disasm);
+  RegisterFile regs;
+  ShaderInterpreter interpreter(regs, rex::testing::GetTestMemory());
+  REQUIRE(ShaderInterpreter::CanInterpretShader(shader));
+  interpreter.SetShader(shader);
+  std::fill_n(interpreter.temp_registers(), xenos::kMaxShaderTempRegisters * 4, 0.0f);
+  REQUIRE(interpreter.Execute());
+  CHECK(interpreter.temp_registers()[2 * 4] == 1.0f);
+}
 
 namespace {
 

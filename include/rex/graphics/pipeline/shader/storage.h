@@ -61,6 +61,14 @@ REXPACKEDSTRUCT(ShaderStoredHeader, {
 // File magic: 'XEPS'
 constexpr uint32_t kPipelineStorageMagic = 0x53504558;
 
+// Both versions increase independently. A change to either must invalidate
+// persisted descriptions, even when the other version is larger. The versions
+// use 0xYYYYMMDD dates, whose sum fits in a uint32_t.
+constexpr uint32_t CombinePipelineStorageVersions(uint32_t description_version,
+                                                  uint32_t modification_version) {
+  return description_version + modification_version;
+}
+
 // Storage directory structure:
 //   <cache_root>/shaders/
 //     shareable/           - Files shared between different machines/drivers
@@ -225,6 +233,7 @@ class ShaderStorageWriter {
                                std::vector<TPipelineStoredDescription>& pipeline_descriptions_out) {
     cache_root_ = cache_root;
     title_id_ = title_id;
+    pipeline_storage_invalidated_ = false;
 
     if (!EnsureShaderStorageDirectoriesExist(cache_root)) {
       return false;
@@ -246,6 +255,17 @@ class ShaderStorageWriter {
       seed_header.magic = kPipelineStorageMagic;
       seed_header.magic_api = pipeline_config.api_magic;
       seed_header.version_swapped = rex::byte_swap(pipeline_config.version);
+      // Check the player's version before a shipped cache can replace it.
+      // The local driver cache also belongs to the old descriptions.
+      if (FILE* previous = rex::filesystem::OpenFile(pipeline_storage_file_path, "rb")) {
+        PipelineStorageFileHeader previous_header;
+        pipeline_storage_invalidated_ =
+            fread(&previous_header, sizeof(previous_header), 1, previous) != 1 ||
+            previous_header.magic != seed_header.magic ||
+            previous_header.magic_api != seed_header.magic_api ||
+            previous_header.version_swapped != seed_header.version_swapped;
+        fclose(previous);
+      }
       SeedFromShippedShaderCache(
           pipeline_storage_file_path,
           {std::span(reinterpret_cast<const uint8_t*>(&seed_header), sizeof(seed_header)),
@@ -263,8 +283,11 @@ class ShaderStorageWriter {
     // Read pipeline descriptions.
     const uint32_t pipeline_storage_version_swapped = rex::byte_swap(pipeline_config.version);
     PipelineStorageFileHeader pipeline_header;
-    if (fread(&pipeline_header, sizeof(pipeline_header), 1, pipeline_storage_file_) &&
-        pipeline_header.magic == kPipelineStorageMagic &&
+    const bool pipeline_header_read =
+        fread(&pipeline_header, sizeof(pipeline_header), 1, pipeline_storage_file_) == 1;
+    // A header that is there but not this version's: the descriptions are
+    // dropped below, and the driver's cache built from them is stale too.
+    if (pipeline_header_read && pipeline_header.magic == kPipelineStorageMagic &&
         pipeline_header.magic_api == pipeline_config.api_magic &&
         pipeline_header.version_swapped == pipeline_storage_version_swapped) {
       // Valid header, read pipeline descriptions.
@@ -301,6 +324,7 @@ class ShaderStorageWriter {
       // before it is written to (the storage writer appends from now on).
       rex::filesystem::Seek(pipeline_storage_file_, 0, SEEK_END);
     } else {
+      pipeline_storage_invalidated_ |= pipeline_header_read;
       // Write new header.
       rex::filesystem::TruncateStdioFile(pipeline_storage_file_, 0);
       pipeline_header.magic = kPipelineStorageMagic;
@@ -427,6 +451,9 @@ class ShaderStorageWriter {
   }
 
   uint32_t storage_index() const { return storage_index_; }
+  // The last InitializeShaderStorage found pipeline descriptions of another
+  // version (or API) and dropped them; a new or empty file doesn't count.
+  bool pipeline_storage_invalidated() const { return pipeline_storage_invalidated_; }
   FILE* shader_storage_file() const { return shader_storage_file_; }
   FILE* pipeline_storage_file() const { return pipeline_storage_file_; }
   bool is_active() const { return shader_storage_file_ != nullptr; }
@@ -563,6 +590,7 @@ class ShaderStorageWriter {
   std::filesystem::path cache_root_;
   uint32_t title_id_ = 0;
   uint32_t storage_index_ = 0;
+  bool pipeline_storage_invalidated_ = false;
 
   FILE* shader_storage_file_ = nullptr;
   FILE* pipeline_storage_file_ = nullptr;

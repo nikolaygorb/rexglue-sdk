@@ -219,6 +219,22 @@ void TerminateHandler() {
 // abort() still ends the process when this returns.
 void AbortSignalHandler(int) { WriteCrashReport("abort() called", nullptr, nullptr); }
 
+#if REX_PLATFORM_MAC && REX_ARCH_ARM64
+// Whether size bytes at address can be read, without faulting: write(2) to a
+// pipe returns EFAULT instead (async-signal-safe; upstream rexglue 8b1933da).
+bool IsReadable(uintptr_t address, size_t size) {
+  int pipe_fds[2];
+  if (pipe(pipe_fds) != 0) {
+    return false;
+  }
+  const bool readable =
+      write(pipe_fds[1], reinterpret_cast<const void*>(address), size) == ssize_t(size);
+  close(pipe_fds[0]);
+  close(pipe_fds[1]);
+  return readable;
+}
+#endif
+
 }  // namespace
 
 bool signal_handlers_installed_ = false;
@@ -368,13 +384,22 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
       [[fallthrough]];
     case SIGSEGV: {
       Exception::AccessViolationOperation access_violation_operation;
+      uint64_t fault_address = reinterpret_cast<uint64_t>(signal_info->si_addr);
 #if REX_ARCH_AMD64
       // x86_pf_error_code::X86_PF_WRITE
       constexpr uint64_t kX86PageFaultErrorCodeWrite = UINT64_C(1) << 1;
 #if REX_PLATFORM_MAC
-      access_violation_operation = (uint64_t(mcontext->__es.__err) & kX86PageFaultErrorCodeWrite)
-                                       ? Exception::AccessViolationOperation::kWrite
-                                       : Exception::AccessViolationOperation::kRead;
+      // Only a page fault records the address in CR2 and an error code; a
+      // general protection fault (noncanonical address) has neither, si_addr 0.
+      constexpr uint32_t kX86TrapPageFault = 14;
+      if (mcontext->__es.__trapno == kX86TrapPageFault) {
+        fault_address = uint64_t(mcontext->__es.__faultvaddr);
+        access_violation_operation = (uint64_t(mcontext->__es.__err) & kX86PageFaultErrorCodeWrite)
+                                         ? Exception::AccessViolationOperation::kWrite
+                                         : Exception::AccessViolationOperation::kRead;
+      } else {
+        access_violation_operation = Exception::AccessViolationOperation::kUnknown;
+      }
 #else
       access_violation_operation = (uint64_t(mcontext.gregs[REG_ERR]) & kX86PageFaultErrorCodeWrite)
                                        ? Exception::AccessViolationOperation::kWrite
@@ -387,14 +412,23 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
       // memory location.
 #if REX_PLATFORM_MAC
       {
-        uint32_t mac_esr = mcontext->__es.__esr;
-        if (((mac_esr >> 26) & 0b111110) == 0b100100) {
+        // Darwin keeps the syndrome and fault address of the last exception in __es.
+        const uint32_t mac_esr = mcontext->__es.__esr;
+        const uint32_t mac_exception_class = mac_esr >> 26;
+        if ((mac_exception_class & 0b111110) == 0b100100) {
+          fault_address = uint64_t(mcontext->__es.__far);
           access_violation_operation = (mac_esr & (1U << 6))
                                            ? Exception::AccessViolationOperation::kWrite
                                            : Exception::AccessViolationOperation::kRead;
+        } else if ((mac_exception_class & 0b111110) == 0b100000 ||
+                   mac_exception_class == 0b010101 || !thread_context.pc) {
+          // An Instruction Abort faulted fetching pc itself; after a system call
+          // the instruction at pc raised nothing (the signal came from elsewhere).
+          access_violation_operation = Exception::AccessViolationOperation::kUnknown;
         } else {
           bool instruction_is_store;
-          if (IsArm64LoadPrefetchStore(*reinterpret_cast<const uint32_t*>(thread_context.pc),
+          if (IsReadable(uintptr_t(thread_context.pc), sizeof(uint32_t)) &&
+              IsArm64LoadPrefetchStore(*reinterpret_cast<const uint32_t*>(thread_context.pc),
                                        instruction_is_store)) {
             access_violation_operation = instruction_is_store
                                              ? Exception::AccessViolationOperation::kWrite
@@ -440,9 +474,7 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
 #else
       access_violation_operation = Exception::AccessViolationOperation::kUnknown;
 #endif  // REX_ARCH
-      ex.InitializeAccessViolation(&thread_context,
-                                   reinterpret_cast<uint64_t>(signal_info->si_addr),
-                                   access_violation_operation);
+      ex.InitializeAccessViolation(&thread_context, fault_address, access_violation_operation);
     } break;
     default:
       assert_unhandled_case(signal_number);

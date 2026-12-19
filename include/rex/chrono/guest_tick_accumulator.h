@@ -37,4 +37,38 @@ struct GuestTickAccumulator {
   }
 };
 
+// The same clock as a function of one host reading: the guest count at a base
+// host count plus the scaled host ticks since then. It equals the accumulator
+// for any sequence of newer readings, needs no shared write per reading and is
+// rebased when the ratio changes, so earlier time keeps its old ratio.
+struct GuestTickEpoch {
+  uint64_t host_base = 0;
+  uint64_t guest_base = 0;
+  uint64_t numerator = 1;
+  uint64_t denominator = 1;
+
+  uint64_t TicksAt(uint64_t host_ticks) const {
+    // A reading older than the base (taken before a rebase) stays at the base.
+    if (host_ticks <= host_base) {
+      return guest_base;
+    }
+    // Split so the product stays below denominator * numerator.
+    const uint64_t delta = host_ticks - host_base;
+    const uint64_t whole = delta / denominator;
+    const uint64_t part = (delta % denominator) * numerator;
+    return guest_base + whole * numerator + part / denominator;
+  }
+
+  // Continues from host_ticks with a new ratio. The fraction of a guest tick
+  // at that point is dropped, as the accumulator dropped its remainder.
+  void Rebase(uint64_t host_ticks, uint64_t new_numerator, uint64_t new_denominator) {
+    if (host_ticks > host_base) {
+      guest_base = TicksAt(host_ticks);
+      host_base = host_ticks;
+    }
+    numerator = new_numerator;
+    denominator = new_denominator;
+  }
+};
+
 }  // namespace rex::chrono

@@ -51,3 +51,18 @@ TEST_CASE("Critical section LockCount reads a guest-written count", "[kernel][rt
   CHECK(CriticalSectionAddLockCount(&lock_count, 1) == 5);
   CHECK(GuestBytes(lock_count) == 5u);
 }
+
+TEST_CASE("A spinning entry stops once threads wait for the section", "[kernel][rtl]") {
+  using rex::kernel::xboxkrnl::CriticalSectionSpinMayAcquire;
+  // Free, and owned once with no waiters.
+  CHECK(CriticalSectionSpinMayAcquire(-1, 0));
+  CHECK(CriticalSectionSpinMayAcquire(0, 1));
+  // Owned recursively: the owner's leaves free it.
+  CHECK(CriticalSectionSpinMayAcquire(2, 3));
+  // One and two waiters, also behind a recursive owner.
+  CHECK_FALSE(CriticalSectionSpinMayAcquire(1, 1));
+  CHECK_FALSE(CriticalSectionSpinMayAcquire(2, 1));
+  CHECK_FALSE(CriticalSectionSpinMayAcquire(3, 3));
+  // Released to a waiter that hasn't set RecursionCount yet.
+  CHECK_FALSE(CriticalSectionSpinMayAcquire(0, 0));
+}

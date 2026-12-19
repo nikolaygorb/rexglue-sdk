@@ -22,6 +22,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/pm4_packet_util.h>
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/stream.h>
@@ -343,35 +344,21 @@ void GraphicsSystem::WriteRegisterThunk(void* ppc_context, GraphicsSystem* gs, u
   gs->WriteRegister(addr, value);
 }
 
+std::optional<uint32_t> GraphicsSystem::ReadSpecialRegister(uint32_t index) {
+  return ReadSpecialGpuRegister(index, [] {
+    system::X_VIDEO_MODE video_mode;
+    kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+    return std::make_pair(uint32_t(video_mode.display_width), uint32_t(video_mode.display_height));
+  });
+}
+
 uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
   uint32_t r = (addr & 0xFFFF) / 4;
-
-  switch (r) {
-    case 0x0F00:  // RB_EDRAM_TIMING
-      return 0x08100748;
-    case 0x0F01:  // RB_BC_CONTROL
-      return 0x0000200E;
-    case 0x0F2D:  // RB_HSIO_INTERFACE_ALIGNER_VALUE
-      return 0x00BBBBBB;
-    case 0x194C: {  // R500_D1MODE_V_COUNTER
-      system::X_VIDEO_MODE video_mode;
-      kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
-      return std::min(uint32_t(video_mode.display_height), uint32_t(0x0FFF));
-    }
-    case 0x1951:    // interrupt status
-      return 1;     // vblank
-    case 0x1961: {  // AVIVO_D1MODE_VIEWPORT_SIZE
-      // Maximum [width(0x0FFF), height(0x0FFF)].
-      system::X_VIDEO_MODE video_mode;
-      kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
-      uint32_t viewport_width = std::min(uint32_t(video_mode.display_width), uint32_t(0x0FFF));
-      uint32_t viewport_height = std::min(uint32_t(video_mode.display_height), uint32_t(0x0FFF));
-      return (viewport_width << 16) | viewport_height;
-    }
-    default:
-      if (!register_file_.GetRegisterInfo(r)) {
-        REXGPU_DEBUG("GPU: Read from unknown register ({:04X})", r);
-      }
+  if (const auto value = ReadSpecialRegister(r)) {
+    return *value;
+  }
+  if (!register_file_.GetRegisterInfo(r)) {
+    REXGPU_DEBUG("GPU: Read from unknown register ({:04X})", r);
   }
 
   assert_true(r < RegisterFile::kRegisterCount);

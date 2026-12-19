@@ -282,6 +282,25 @@ TEST_CASE("ObjectTable first handle is slot 1 not 0", "[kernel][object_table]") 
   table.Reset();
 }
 
+TEST_CASE("ObjectTable hands out slots round-robin", "[kernel][object_table]") {
+  InitTestLogging();
+
+  ObjectTable table;
+  X_HANDLE h1 = 0, h2 = 0, h3 = 0, h4 = 0;
+  table.AddHandle(new TestObject(), &h1);
+  table.AddHandle(new TestObject(), &h2);
+  table.AddHandle(new TestObject(), &h3);
+  CHECK(h2 == h1 + 4);
+  CHECK(h3 == h2 + 4);
+
+  // A just-closed slot is not handed out again at once.
+  REQUIRE(table.ReleaseHandle(h1) == X_STATUS_SUCCESS);
+  table.AddHandle(new TestObject(), &h4);
+  CHECK(h4 == h3 + 4);
+
+  table.Reset();
+}
+
 TEST_CASE("ObjectTable multiple objects get unique handles", "[kernel][object_table]") {
   InitTestLogging();
 

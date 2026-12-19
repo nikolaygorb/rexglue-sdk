@@ -2437,6 +2437,7 @@ void VulkanCommandProcessor::ShutdownContext() {
                                          memexport_full_readback_memory_);
 
   resolve_downscale_buffer_size_ = 0;
+  resolve_downscale_last_submission_ = 0;
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, resolve_downscale_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          resolve_downscale_buffer_memory_);
@@ -2591,6 +2592,7 @@ void VulkanCommandProcessor::ShutdownContext() {
     dfn.vkDestroyBuffer(device, destroy_pair.second, nullptr);
   }
   destroy_buffers_.clear();
+  ReclaimReadbackAllocations(UINT64_MAX);
   for (const auto& destroy_pair : destroy_images_) {
     dfn.vkDestroyImage(device, destroy_pair.second, nullptr);
   }
@@ -4350,11 +4352,12 @@ VulkanCommandProcessor::ScratchBufferAcquisition VulkanCommandProcessor::Acquire
 
   VkDeviceMemory new_scratch_buffer_memory;
   VkBuffer new_scratch_buffer;
-  // VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT for
-  // texture loading.
+  // Texture loading uses the storage and transfer source usages. Memexport
+  // draws may also copy DMA indices into the scratch buffer and bind it.
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device, size,
-          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
           ui::vulkan::util::MemoryPurpose::kDeviceLocal, new_scratch_buffer,
           new_scratch_buffer_memory)) {
     REXGPU_ERROR("VulkanCommandProcessor: Failed to create a {} MB scratch GPU buffer", size >> 20);
@@ -5302,6 +5305,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
        pixel_shader ? pixel_shader->ucode_data_hash() : 0,
        primitive_processing_result.host_draw_vertex_count, false, breadcrumb_details}));
 
+  // Memexport readback can end the submission. Release the draw's scratch
+  // acquisition while its usage still belongs to this submission.
+  guest_dma_index_scratch_buffer = ScratchBufferAcquisition();
+
   // Invalidate textures in memexported memory and watch for changes.
   if (!memexport_ranges_.empty()) {
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
@@ -5486,62 +5493,18 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
   ReadbackBuffer& readback = memexport_readback_buffers_[readback_key];
   readback.last_used_frame = frame_current_;
 
-  auto ensure_readback_slot = [&](uint32_t index, uint32_t size) -> bool {
-    if (readback.buffers[index] != VK_NULL_HANDLE && readback.memories[index] != VK_NULL_HANDLE &&
-        readback.mapped_data[index] != nullptr && size <= readback.sizes[index]) {
-      return true;
-    }
-
-    VkBuffer new_buffer = VK_NULL_HANDLE;
-    VkDeviceMemory new_memory = VK_NULL_HANDLE;
-    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
-            vulkan_device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            ui::vulkan::util::MemoryPurpose::kReadback, new_buffer, new_memory)) {
-      return false;
-    }
-
-    void* new_mapping = nullptr;
-    if (dfn.vkMapMemory(device, new_memory, 0, VK_WHOLE_SIZE, 0, &new_mapping) != VK_SUCCESS) {
-      dfn.vkDestroyBuffer(device, new_buffer, nullptr);
-      dfn.vkFreeMemory(device, new_memory, nullptr);
-      return false;
-    }
-
-    if (readback.buffers[index] != VK_NULL_HANDLE || readback.memories[index] != VK_NULL_HANDLE) {
-      if (!AwaitAllQueueOperationsCompletion()) {
-        dfn.vkUnmapMemory(device, new_memory);
-        dfn.vkDestroyBuffer(device, new_buffer, nullptr);
-        dfn.vkFreeMemory(device, new_memory, nullptr);
-        return false;
-      }
-      if (readback.mapped_data[index] != nullptr && readback.memories[index] != VK_NULL_HANDLE) {
-        dfn.vkUnmapMemory(device, readback.memories[index]);
-      }
-      if (readback.buffers[index] != VK_NULL_HANDLE) {
-        dfn.vkDestroyBuffer(device, readback.buffers[index], nullptr);
-      }
-      if (readback.memories[index] != VK_NULL_HANDLE) {
-        dfn.vkFreeMemory(device, readback.memories[index], nullptr);
-      }
-    }
-
-    readback.buffers[index] = new_buffer;
-    readback.memories[index] = new_memory;
-    readback.mapped_data[index] = new_mapping;
-    readback.sizes[index] = size;
-    readback.submission_written[index] = 0;
-    readback.written_size[index] = 0;
-    return true;
-  };
-
   const uint32_t write_index = readback.current_index;
   const uint32_t read_index = 1 - write_index;
   const uint32_t readback_size = AlignReadbackBufferSize(total_size);
-  if (!ensure_readback_slot(write_index, readback_size)) {
+  if (!EnsureReadbackBufferSlot(readback, write_index, readback_size)) {
     return IssueDraw_MemexportReadbackFullPath(total_size);
+  }
+  if (!BeginSubmission(false)) {
+    return false;
   }
 
   shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  OrderReadbackSlotWrite(readback.buffers[write_index], readback.submission_written[write_index]);
   SubmitBarriers(true);
 
   uint32_t readback_offset = 0;
@@ -5561,22 +5524,20 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
   readback.written_size[write_index] = total_size;
 
   CheckSubmissionCompletionAndDeviceLoss(0);
-  bool previous_slot_ready =
+  bool previous_slot_usable =
       readback.buffers[read_index] != VK_NULL_HANDLE &&
       readback.memories[read_index] != VK_NULL_HANDLE &&
       readback.mapped_data[read_index] != nullptr && total_size <= readback.sizes[read_index] &&
-      total_size <= readback.written_size[read_index] && readback.submission_written[read_index] &&
-      readback.submission_written[read_index] <= GetCompletedSubmission();
-  uint32_t source_index = read_index;
-  if (!previous_slot_ready) {
-    // The copy into the write slot is already recorded: wait for it rather than
-    // copying the same ranges again through the full path.
-    if (!AwaitAllQueueOperationsCompletion()) {
+      total_size <= readback.written_size[read_index] && readback.submission_written[read_index];
+  const uint32_t source_index = previous_slot_usable ? read_index : write_index;
+  const uint64_t await_submission = readback.submission_written[source_index];
+  if (await_submission > GetCompletedSubmission()) {
+    CheckSubmissionCompletionAndDeviceLoss(await_submission);
+    if (await_submission > GetCompletedSubmission()) {
       REXGPU_ERROR("Failed to await completion of Vulkan memexport readback");
       readback.current_index = read_index;
       return true;
     }
-    source_index = write_index;
   }
 
   VkMappedMemoryRange readback_memory_range = {};
@@ -5584,10 +5545,9 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
   readback_memory_range.memory = readback.memories[source_index];
   readback_memory_range.offset = 0;
   readback_memory_range.size = VK_WHOLE_SIZE;
-  dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
-
-  ReadMemexportRanges(readback.mapped_data[source_index]);
-
+  if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range) == VK_SUCCESS) {
+    ReadMemexportRanges(readback.mapped_data[source_index]);
+  }
   readback.current_index = read_index;
   return true;
 }
@@ -5641,35 +5601,20 @@ bool VulkanCommandProcessor::EnsureReadbackBufferSlot(ReadbackBuffer& readback, 
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
           ui::vulkan::util::MemoryPurpose::kReadback, new_buffer, new_memory)) {
-    REXGPU_ERROR("Failed to create a {} MB Vulkan resolve readback buffer", size >> 20);
+    REXGPU_ERROR("Failed to create a {} MB Vulkan readback buffer", size >> 20);
     return false;
   }
 
   void* new_mapping = nullptr;
   if (dfn.vkMapMemory(device, new_memory, 0, VK_WHOLE_SIZE, 0, &new_mapping) != VK_SUCCESS) {
-    REXGPU_ERROR("Failed to map a Vulkan resolve readback buffer");
+    REXGPU_ERROR("Failed to map a Vulkan readback buffer");
     dfn.vkDestroyBuffer(device, new_buffer, nullptr);
     dfn.vkFreeMemory(device, new_memory, nullptr);
     return false;
   }
 
-  if (readback.buffers[index] != VK_NULL_HANDLE || readback.memories[index] != VK_NULL_HANDLE) {
-    if (!AwaitAllQueueOperationsCompletion()) {
-      dfn.vkUnmapMemory(device, new_memory);
-      dfn.vkDestroyBuffer(device, new_buffer, nullptr);
-      dfn.vkFreeMemory(device, new_memory, nullptr);
-      return false;
-    }
-    if (readback.mapped_data[index] != nullptr && readback.memories[index] != VK_NULL_HANDLE) {
-      dfn.vkUnmapMemory(device, readback.memories[index]);
-    }
-    if (readback.buffers[index] != VK_NULL_HANDLE) {
-      dfn.vkDestroyBuffer(device, readback.buffers[index], nullptr);
-    }
-    if (readback.memories[index] != VK_NULL_HANDLE) {
-      dfn.vkFreeMemory(device, readback.memories[index], nullptr);
-    }
-  }
+  // The replacement is ready; the old buffer may still be a transfer target.
+  RetireReadbackSlot(readback, index);
 
   readback.buffers[index] = new_buffer;
   readback.memories[index] = new_memory;
@@ -5677,12 +5622,76 @@ bool VulkanCommandProcessor::EnsureReadbackBufferSlot(ReadbackBuffer& readback, 
   readback.sizes[index] = size;
   readback.submission_written[index] = 0;
   readback.written_size[index] = 0;
+  readback.copy_id[index] = 0;
   readback.partial[index] = false;
   return true;
 }
 
+void VulkanCommandProcessor::RetireReadbackAllocation(VkBuffer buffer, VkDeviceMemory memory,
+                                                       bool mapped, uint64_t last_submission) {
+  if (buffer == VK_NULL_HANDLE && memory == VK_NULL_HANDLE) {
+    return;
+  }
+  const auto* device = GetVulkanDevice();
+  const auto& dfn = device->functions();
+  if (mapped && memory != VK_NULL_HANDLE) {
+    dfn.vkUnmapMemory(device->device(), memory);
+  }
+  // Keep the paired buffer and memory alive until the exact last referencing
+  // submission completes, including when an older slot is evicted later.
+  auto position = std::upper_bound(
+      retired_readback_allocations_.begin(), retired_readback_allocations_.end(), last_submission,
+      [](uint64_t submission, const RetiredReadbackAllocation& allocation) {
+        return submission < allocation.submission;
+      });
+  retired_readback_allocations_.insert(position, {last_submission, buffer, memory});
+  ReclaimReadbackAllocations(GetCompletedSubmission());
+}
+
+void VulkanCommandProcessor::RetireReadbackSlot(ReadbackBuffer& readback, uint32_t index) {
+  RetireReadbackAllocation(readback.buffers[index], readback.memories[index],
+                           readback.mapped_data[index] != nullptr,
+                           readback.submission_written[index]);
+  readback.buffers[index] = VK_NULL_HANDLE;
+  readback.memories[index] = VK_NULL_HANDLE;
+  readback.mapped_data[index] = nullptr;
+  readback.sizes[index] = 0;
+  readback.submission_written[index] = 0;
+  readback.written_size[index] = 0;
+  readback.copy_id[index] = 0;
+  readback.partial[index] = false;
+}
+
+void VulkanCommandProcessor::ReclaimReadbackAllocations(uint64_t completed_submission) {
+  const auto* device = GetVulkanDevice();
+  const auto& dfn = device->functions();
+  while (!retired_readback_allocations_.empty() &&
+         retired_readback_allocations_.front().submission <= completed_submission) {
+    const auto& allocation = retired_readback_allocations_.front();
+    if (allocation.buffer != VK_NULL_HANDLE) {
+      dfn.vkDestroyBuffer(device->device(), allocation.buffer, nullptr);
+    }
+    if (allocation.memory != VK_NULL_HANDLE) {
+      dfn.vkFreeMemory(device->device(), allocation.memory, nullptr);
+    }
+    retired_readback_allocations_.pop_front();
+  }
+}
+
+void VulkanCommandProcessor::OrderReadbackSlotWrite(VkBuffer buffer, uint64_t previous_write) {
+  if (previous_write) {
+    // Queue submission order alone does not provide a memory dependency
+    // between two transfers writing the same slot.
+    PushBufferMemoryBarrier(buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+                            VK_QUEUE_FAMILY_IGNORED, false);
+  }
+}
+
 bool VulkanCommandProcessor::RecordResolveReadbackCopy(
     uint32_t address, uint32_t length, uint32_t pixel_size_log2, bool is_scaled, VkBuffer target,
+    uint64_t previous_write,
     const std::vector<std::pair<uint32_t, uint32_t>>* pieces) {
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -5756,32 +5765,16 @@ bool VulkanCommandProcessor::RecordResolveReadbackCopy(
                      downscale_buffer_size >> 20);
         return false;
       }
-      if (resolve_downscale_buffer_ != VK_NULL_HANDLE ||
-          resolve_downscale_buffer_memory_ != VK_NULL_HANDLE) {
-        if (!AwaitAllQueueOperationsCompletion()) {
-          dfn.vkDestroyBuffer(device, new_buffer, nullptr);
-          dfn.vkFreeMemory(device, new_memory, nullptr);
-          return false;
-        }
-        if (resolve_downscale_buffer_ != VK_NULL_HANDLE) {
-          dfn.vkDestroyBuffer(device, resolve_downscale_buffer_, nullptr);
-        }
-        if (resolve_downscale_buffer_memory_ != VK_NULL_HANDLE) {
-          dfn.vkFreeMemory(device, resolve_downscale_buffer_memory_, nullptr);
-        }
-      }
+      RetireReadbackAllocation(resolve_downscale_buffer_, resolve_downscale_buffer_memory_, false,
+                               resolve_downscale_last_submission_);
       resolve_downscale_buffer_ = new_buffer;
       resolve_downscale_buffer_memory_ = new_memory;
       resolve_downscale_buffer_size_ = downscale_buffer_size;
+      resolve_downscale_last_submission_ = 0;
     }
     if (resolve_downscale_buffer_ == VK_NULL_HANDLE) {
       return false;
     }
-    // Awaiting the GPU above closes the submission.
-    if (!BeginSubmission(false)) {
-      return false;
-    }
-
     // The resolve wrote the scaled resolve buffer from a compute shader and
     // made it visible to compute shader reads. The downscale buffer was last
     // read by a transfer to the readback buffer.
@@ -5857,6 +5850,7 @@ bool VulkanCommandProcessor::RecordResolveReadbackCopy(
           downscale_descriptor_source,
           downscale_descriptor_dest,
       };
+      resolve_downscale_last_submission_ = GetCurrentSubmission();
       deferred_command_buffer_.CmdVkBindDescriptorSets(
           VK_PIPELINE_BIND_POINT_COMPUTE, resolve_downscale_pipeline_layout_, 0,
           uint32_t(rex::countof(downscale_descriptor_sets)), downscale_descriptor_sets, 0, nullptr);
@@ -5874,6 +5868,7 @@ bool VulkanCommandProcessor::RecordResolveReadbackCopy(
     PushBufferMemoryBarrier(resolve_downscale_buffer_, 0, VK_WHOLE_SIZE,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    OrderReadbackSlotWrite(target, previous_write);
     SubmitBarriers(true);
     VkBufferCopy readback_region = {};
     readback_region.srcOffset = 0;
@@ -5883,6 +5878,7 @@ bool VulkanCommandProcessor::RecordResolveReadbackCopy(
                                              &readback_region);
   } else {
     shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+    OrderReadbackSlotWrite(target, previous_write);
     SubmitBarriers(true);
 
     if (pieces) {
@@ -5985,67 +5981,70 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
   if (!RecordResolveReadbackCopy(written_address, readback_length, pixel_size_log2, is_scaled,
                                  readback.buffers[write_index],
+                                 readback.submission_written[write_index],
                                  all_pieces ? nullptr : &readback_pieces_)) {
     return true;
   }
   readback.partial[write_index] = !all_pieces;
+  readback.submission_written[write_index] = GetCurrentSubmission();
+  readback.written_size[write_index] = readback_length;
+  readback.copy_id[write_index] = ++next_resolve_copy_id_;
+  const uint32_t previous_index = 1 - write_index;
+  readback.current_index = previous_index;
 
   // readback_resolve_full_deferred: the guest gets this copy at its next
   // access to the destination (CompleteDeferredReadbacks waits for it then,
   // usually long done), so this thread doesn't wait for the GPU here.
   if (!use_delayed_sync &&
       DeferResolveReadback(written_address, readback_length, all_pieces, readback_pieces_)) {
-    readback.submission_written[write_index] = GetCurrentSubmission();
-    readback.written_size[write_index] = readback_length;
     deferred_readback_slots_[(uint64_t(written_address & 0x1FFFFFFF) << 32) | readback_length] = {
-        resolve_key, write_index};
-    readback.current_index = 1 - readback.current_index;
+        resolve_key, write_index, readback.copy_id[write_index]};
     return true;
   }
 
-  uint32_t read_index = write_index;
-  if (use_delayed_sync) {
-    read_index = 1 - write_index;
-  } else if (!AwaitAllQueueOperationsCompletion()) {
+  const ReadbackSlotView previous{
+      readback.buffers[previous_index] != VK_NULL_HANDLE && readback.mapped_data[previous_index],
+      readback.partial[previous_index], readback.sizes[previous_index],
+      readback.written_size[previous_index], readback.submission_written[previous_index]};
+  const auto source = PlanResolveReadback(readback_mode, previous, readback_length,
+                                          readback.guest_copied_size);
+  if (source == ResolveReadbackSource::kSkip) {
     return true;
   }
-
-  bool is_cache_miss = false;
-  if (use_delayed_sync && (readback.buffers[read_index] == VK_NULL_HANDLE ||
-                           readback_length > readback.sizes[read_index] ||
-                           readback.mapped_data[read_index] == nullptr ||
-                           readback.partial[read_index])) {
-    // Delayed sync, but the previous buffer doesn't exist (or holds only
-    // pieces) - use the current buffer with a sync as a fallback.
-    is_cache_miss = true;
-    read_index = write_index;
-    if (!AwaitAllQueueOperationsCompletion()) {
+  const uint32_t read_index = source == ResolveReadbackSource::kPrevious ? previous_index
+                                                                        : write_index;
+  const uint64_t await_submission = readback.submission_written[read_index];
+  if (await_submission > GetCompletedSubmission()) {
+    CheckSubmissionCompletionAndDeviceLoss(await_submission);
+    if (await_submission > GetCompletedSubmission()) {
       return true;
     }
   }
 
-  bool should_copy = (readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true;
-  if (should_copy && readback.buffers[read_index] != VK_NULL_HANDLE &&
-      readback_length <= readback.sizes[read_index] &&
+  if (readback.buffers[read_index] != VK_NULL_HANDLE &&
+      readback_length <= readback.written_size[read_index] &&
       readback.mapped_data[read_index] != nullptr) {
     VkMappedMemoryRange readback_memory_range = {};
     readback_memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     readback_memory_range.memory = readback.memories[read_index];
     readback_memory_range.offset = 0;
     readback_memory_range.size = VK_WHOLE_SIZE;
-    dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
+    if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range) != VK_SUCCESS) {
+      return true;
+    }
 
     // All of it, or the pieces the guest reads (readback_resolve_cpu_pages_only):
     // the ones copied from the GPU above for a full readback.
     const uint8_t* data = static_cast<const uint8_t*>(readback.mapped_data[read_index]);
     if (all_pieces) {
-      CopyResolveToGuest(written_address, readback_length, data);
+      if (CopyResolveToGuest(written_address, readback_length, data)) {
+        readback.guest_copied_size = std::max(readback.guest_copied_size, readback_length);
+      }
     } else {
       CopyResolvePiecesToGuest(written_address, readback_length, data, false, readback_pieces_);
     }
   }
 
-  readback.current_index = 1 - readback.current_index;
   return true;
 }
 
@@ -6069,10 +6068,14 @@ void VulkanCommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, si
       continue;
     }
     if (!RecordResolveReadbackCopy(fetch.address, fetch.length, fetch.pixel_size_log2,
-                                   fetch.scaled, readback.buffers[index])) {
+                                   fetch.scaled, readback.buffers[index],
+                                   readback.submission_written[index])) {
       continue;
     }
     readback.partial[index] = false;
+    readback.submission_written[index] = GetCurrentSubmission();
+    readback.written_size[index] = fetch.length;
+    readback.copy_id[index] = ++next_resolve_copy_id_;
     slots[i] = {&readback, index};
     any_recorded = true;
   }
@@ -6090,8 +6093,9 @@ void VulkanCommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, si
     readback_memory_range.memory = readback->memories[index];
     readback_memory_range.offset = 0;
     readback_memory_range.size = VK_WHOLE_SIZE;
-    dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
-    data_out[i] = static_cast<const uint8_t*>(readback->mapped_data[index]);
+    if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range) == VK_SUCCESS) {
+      data_out[i] = static_cast<const uint8_t*>(readback->mapped_data[index]);
+    }
   }
 }
 
@@ -6107,7 +6111,7 @@ void VulkanCommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetch
   for (size_t i = 0; i < count; ++i) {
     auto slot = deferred_readback_slots_.find((uint64_t(fetches[i].address) << 32) |
                                               uint64_t(fetches[i].length));
-    if (slot == deferred_readback_slots_.end()) {
+    if (slot == deferred_readback_slots_.end() || slot->second.buffer_key != fetches[i].buffer_key) {
       continue;
     }
     auto buffer = readback_buffers_.find(slot->second.buffer_key);
@@ -6116,7 +6120,8 @@ void VulkanCommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetch
     }
     const ReadbackBuffer& readback = buffer->second;
     const uint32_t index = slot->second.index;
-    if (readback.buffers[index] == VK_NULL_HANDLE || readback.mapped_data[index] == nullptr ||
+    if (readback.copy_id[index] != slot->second.copy_id ||
+        readback.buffers[index] == VK_NULL_HANDLE || readback.mapped_data[index] == nullptr ||
         !readback.submission_written[index] || readback.written_size[index] < fetches[i].length) {
       continue;
     }
@@ -6145,8 +6150,9 @@ void VulkanCommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetch
     readback_memory_range.memory = readback->memories[index];
     readback_memory_range.offset = 0;
     readback_memory_range.size = VK_WHOLE_SIZE;
-    dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
-    data_out[i] = static_cast<const uint8_t*>(readback->mapped_data[index]);
+    if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range) == VK_SUCCESS) {
+      data_out[i] = static_cast<const uint8_t*>(readback->mapped_data[index]);
+    }
   }
 }
 
@@ -6159,36 +6165,16 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
   const uint64_t eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
                                             ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
                                             : 0;
-  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
   for (auto it = buffer_map.begin(); it != buffer_map.end();) {
     ReadbackBuffer& readback = it->second;
     bool evict =
         buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
-    // A copy into the buffer may still be queued: destroying it now loses the device. The map
-    // may stay over the cap until the next frame.
-    if (!evict || readback.submission_written[0] > GetCompletedSubmission() ||
-        readback.submission_written[1] > GetCompletedSubmission()) {
+    if (!evict) {
       ++it;
       continue;
     }
     for (uint32_t i = 0; i < 2; ++i) {
-      if (readback.mapped_data[i] && readback.memories[i] != VK_NULL_HANDLE) {
-        dfn.vkUnmapMemory(device, readback.memories[i]);
-      }
-      if (readback.buffers[i] != VK_NULL_HANDLE) {
-        dfn.vkDestroyBuffer(device, readback.buffers[i], nullptr);
-      }
-      if (readback.memories[i] != VK_NULL_HANDLE) {
-        dfn.vkFreeMemory(device, readback.memories[i], nullptr);
-      }
-      readback.buffers[i] = VK_NULL_HANDLE;
-      readback.memories[i] = VK_NULL_HANDLE;
-      readback.mapped_data[i] = nullptr;
-      readback.sizes[i] = 0;
-      readback.submission_written[i] = 0;
-      readback.written_size[i] = 0;
+      RetireReadbackSlot(readback, i);
     }
     it = buffer_map.erase(it);
   }
@@ -6402,8 +6388,9 @@ CommandProcessor::QueryOpenResult VulkanCommandProcessor::OpenQuery(bool can_clo
     zpd_counter_index_force_update_ = true;
   }
 
-  host_query_pool_->BeginQuery(deferred_command_buffer_, active_query_index_,
-                               /*precise=*/active_segment_.report);
+  host_query_pool_->BeginQuery(
+      deferred_command_buffer_, active_query_index_,
+      /*precise=*/active_segment_.report && GetVulkanDevice()->properties().occlusionQueryPrecise);
   return QueryOpenResult::kOpened;
 }
 
@@ -6805,6 +6792,7 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(uint64_t awa
   // Destroy objects scheduled for destruction.
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  ReclaimReadbackAllocations(completed_submission);
   while (!destroy_framebuffers_.empty()) {
     const auto& destroy_pair = destroy_framebuffers_.front();
     if (destroy_pair.first > completed_submission) {
@@ -7389,6 +7377,7 @@ void VulkanCommandProcessor::ApplyDrawResolutionScaleRequest() {
   // needed; the readback buffers themselves hold unscaled data and are kept.
   if (new_scale_x <= 1 && new_scale_y <= 1) {
     resolve_downscale_buffer_size_ = 0;
+    resolve_downscale_last_submission_ = 0;
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, resolve_downscale_buffer_);
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                            resolve_downscale_buffer_memory_);
@@ -8116,12 +8105,15 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   if (shader_32bit_index_dma) {
     flags |= SpirvShaderTranslator::kSysFlag_VertexIndexLoad;
   }
-  if (primitive_processing_result.index_buffer_type ==
-          PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForDMA ||
-      primitive_processing_result.index_buffer_type ==
-          PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA ||
-      primitive_processing_result.index_buffer_type ==
-          PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted) {
+  // Indices generated for a draw without an index buffer are host-endian, and
+  // VGT_DMA_BASE / VGT_DMA_SIZE still hold the previous indexed draw's values.
+  if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA &&
+      (primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForDMA ||
+       primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA ||
+       primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted)) {
     flags |= SpirvShaderTranslator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad;
     if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32) {
       flags |= SpirvShaderTranslator ::kSysFlag_ComputeOrPrimitiveVertexIndexLoad32Bit;

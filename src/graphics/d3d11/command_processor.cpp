@@ -1354,6 +1354,9 @@ void D3D11CommandProcessor::ReadBackResolve(uint32_t written_address, uint32_t w
   }
   write_slot.written_size = readback_length;
   write_slot.partial = !all_pieces;
+  write_slot.copy_id = ++next_resolve_copy_id_;
+  const uint32_t previous_index = 1 - write_index;
+  rb.current_index = previous_index;
 
   // readback_resolve_full_deferred: the guest gets this copy at its next
   // access to the destination (CompleteDeferredReadbacks maps the slot then),
@@ -1361,33 +1364,31 @@ void D3D11CommandProcessor::ReadBackResolve(uint32_t written_address, uint32_t w
   if (!use_delayed_sync &&
       DeferResolveReadback(written_address, readback_length, all_pieces, readback_pieces_)) {
     deferred_readback_slots_[(uint64_t(written_address & 0x1FFFFFFF) << 32) | readback_length] = {
-        resolve_key, write_index};
-    rb.current_index = 1 - rb.current_index;
+        resolve_key, write_index, write_slot.copy_id};
     return;
   }
 
-  uint32_t read_index = write_index;
-  bool is_cache_miss = false;
-  if (use_delayed_sync) {
-    read_index = 1 - write_index;
-    const ReadbackSlot& read_slot = rb.slots[read_index];
-    if (!read_slot.buffer || read_slot.written_size < readback_length || read_slot.partial) {
-      // No previous copy of all of it: wait for this one.
-      is_cache_miss = true;
-      read_index = write_index;
-    }
-  }
-  bool should_copy = readback_mode != ReadbackResolveMode::kSome || is_cache_miss;
-  if (should_copy) {
+  const ReadbackSlot& previous_slot = rb.slots[previous_index];
+  // D3D11 maps (and waits for) the staging buffer when reading, without an
+  // explicit fence serial. Its copy ID identifies the written data.
+  const ReadbackSlotView previous{previous_slot.buffer != nullptr, previous_slot.partial,
+                                  previous_slot.size, previous_slot.written_size,
+                                  previous_slot.copy_id};
+  const auto source = PlanResolveReadback(readback_mode, previous, readback_length,
+                                          rb.guest_copied_size);
+  if (source != ResolveReadbackSource::kSkip) {
+    const uint32_t read_index = source == ResolveReadbackSource::kPrevious ? previous_index
+                                                                          : write_index;
     if (const uint8_t* data = MapReadbackSlot(rb.slots[read_index], true)) {
       if (all_pieces) {
-        CopyResolveToGuest(written_address, readback_length, data);
+        if (CopyResolveToGuest(written_address, readback_length, data)) {
+          rb.guest_copied_size = std::max(rb.guest_copied_size, readback_length);
+        }
       } else {
         CopyResolvePiecesToGuest(written_address, readback_length, data, false, readback_pieces_);
       }
     }
   }
-  rb.current_index = 1 - rb.current_index;
 }
 
 void D3D11CommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, size_t count,
@@ -1417,6 +1418,7 @@ void D3D11CommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, siz
     }
     slot.written_size = fetch.length;
     slot.partial = false;
+    slot.copy_id = ++next_resolve_copy_id_;
     slots[i] = &slot;
   }
   for (size_t i = 0; i < count; ++i) {
@@ -1434,7 +1436,8 @@ void D3D11CommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetche
   for (size_t i = 0; i < count; ++i) {
     auto slot_it = deferred_readback_slots_.find((uint64_t(fetches[i].address) << 32) |
                                                  uint64_t(fetches[i].length));
-    if (slot_it == deferred_readback_slots_.end()) {
+    if (slot_it == deferred_readback_slots_.end() ||
+        slot_it->second.buffer_key != fetches[i].buffer_key) {
       continue;
     }
     auto buffer_it = readback_buffers_.find(slot_it->second.buffer_key);
@@ -1442,7 +1445,8 @@ void D3D11CommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetche
       continue;
     }
     ReadbackSlot& slot = buffer_it->second.slots[slot_it->second.index];
-    if (!slot.buffer || slot.written_size < fetches[i].length) {
+    if (!slot.buffer || slot.copy_id != slot_it->second.copy_id ||
+        slot.written_size < fetches[i].length) {
       continue;
     }
     // Waits for the copy into this slot only.
@@ -1456,6 +1460,7 @@ bool D3D11CommandProcessor::PrepareReadbackSlotForCopy(ReadbackSlot& slot, uint3
     slot.mapping = nullptr;
   }
   slot.written_size = 0;
+  slot.copy_id = 0;
   slot.partial = false;
   if (slot.buffer && slot.size >= size) {
     return true;

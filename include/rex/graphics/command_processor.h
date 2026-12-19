@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <rex/graphics/frame_stats.h>
+#include <rex/graphics/readback_slot.h>
 #include <rex/graphics/register_draw.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/register_groups.h>
@@ -50,13 +51,6 @@ namespace rex::graphics {
 class GraphicsSystem;
 class Shader;
 class SharedMemory;
-
-enum class ReadbackResolveMode {
-  kDisabled,
-  kFast,
-  kSome,
-  kFull,
-};
 
 // Occlusion queries - ZPD report mode.
 enum class ZPDMode {
@@ -568,7 +562,7 @@ class CommandProcessor {
   bool ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
   bool ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader, uint32_t packet,
                                           uint32_t count);
-  bool ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_WAIT_REG(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
   bool ExecutePacketType3_REG_RMW(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
   bool ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
   bool ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
@@ -739,6 +733,9 @@ class CommandProcessor {
   FrameStats frame_stats_;
   uint64_t frame_stats_last_swap_tick_ = 0;
   bool frame_stats_enabled_ = false;
+  // frame_health_log_seconds: the same pacing line alone, while frame_stats_interval is off.
+  FrameStats frame_health_;
+  uint64_t frame_health_last_swap_tick_ = 0;
   // The current frame's host ticks in IssueDraw and its draws, while on; its
   // resolves (draws in the EDRAM copy mode) apart.
   uint64_t frame_stats_draw_ticks_ = 0;
@@ -821,6 +818,7 @@ class CommandProcessor {
   uint32_t viz_pending_resolves_ = 0;
 
   std::atomic<bool> worker_running_;
+  std::array<uint64_t, 2> unknown_pm4_opcodes_logged_{};
   system::object_ref<system::XHostThread> worker_thread_;
 
   std::mutex pending_fns_mutex_;

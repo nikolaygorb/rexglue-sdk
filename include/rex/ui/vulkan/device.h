@@ -49,6 +49,12 @@ class VulkanDevice {
   // an instance object"
   static constexpr uint32_t kHighestUsedApiMinorVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
 
+  // Whether image views of the 4:2:2 formats may have a component swizzle:
+  // MoltenVK fails to create them (rexglue d58046cd).
+  static constexpr bool AreSwizzled422ImageViewsSupported(VkDriverId driver_id) {
+    return driver_id != VK_DRIVER_ID_MOLTENVK;
+  }
+
   struct Properties {
     // Vulkan 1.0
     uint32_t apiVersion = VK_MAKE_API_VERSION(0, 1, 0, 0);

@@ -70,18 +70,19 @@ class ShaderInterpreter {
     if (shader.uses_texture_fetch_instruction_results()) {
       return false;
     }
-    return true;
-  }
-  void SetShader(xenos::ShaderType shader_type, const uint32_t* ucode) {
-    shader_type_ = shader_type;
-    ucode_ = ucode;
+    return shader.cf_pair_index_bound() != 0;
   }
   void SetShader(const Shader& shader) {
     assert_true(CanInterpretShader(shader));
-    SetShader(shader.type(), shader.ucode_dwords());
+    shader_type_ = shader.type();
+    ucode_ = shader.ucode_dwords();
+    ucode_instruction_count_ = shader.ucode_dword_count() / 3;
+    cf_pair_index_bound_ = shader.cf_pair_index_bound();
   }
 
-  void Execute();
+  // False means the caller must discard all output from this invocation and
+  // fall back to normal GPU rendering / a conservative extent.
+  [[nodiscard]] bool Execute();
 
  private:
   struct State {
@@ -145,6 +146,8 @@ class ShaderInterpreter {
 
   xenos::ShaderType shader_type_ = xenos::ShaderType::kVertex;
   const uint32_t* ucode_ = nullptr;
+  size_t ucode_instruction_count_ = 0;
+  uint32_t cf_pair_index_bound_ = 0;
 
   // For both inputs and locals.
   float temp_registers_[xenos::kMaxShaderTempRegisters][4];

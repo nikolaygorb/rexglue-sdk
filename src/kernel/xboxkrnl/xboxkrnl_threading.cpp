@@ -320,7 +320,7 @@ u32 KeQueryBasePriorityThread_entry(mapped_void thread_ptr) {
 
   auto thread = XObject::GetNativeObject<XThread>(REX_KERNEL_STATE(), thread_ptr);
   if (thread) {
-    priority = thread->QueryPriority();
+    priority = thread->QueryBasePriority();
   }
 
   REXKRNL_IMPORT_RESULT("KeQueryBasePriorityThread", "{}", priority);
@@ -334,8 +334,9 @@ u32 KeSetBasePriorityThread_entry(mapped_void thread_ptr, u32 increment) {
   auto thread = XObject::GetNativeObject<XThread>(REX_KERNEL_STATE(), thread_ptr);
 
   if (thread) {
-    prev_priority = thread->QueryPriority();
+    prev_priority = thread->QueryBasePriority();
     thread->SetPriority(increment);
+    thread->ApplyTimeCriticalPriority(static_cast<int32_t>(increment));
   }
   REXKRNL_IMPORT_RESULT("KeSetBasePriorityThread", "prev_priority={}", prev_priority);
 

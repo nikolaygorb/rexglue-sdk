@@ -4856,6 +4856,7 @@ bool D3D12RenderTargetCache::PerformTransfersAndResolveClears(
             dest_d3d12_rt.resource(),
             dest_d3d12_rt.SetResourceState(D3D12_RESOURCE_STATE_RENDER_TARGET),
             D3D12_RESOURCE_STATE_RENDER_TARGET);
+        command_processor_.SubmitBarriers();
         if (clear_via_drawing) {
           command_processor_.UpdateSamplePositions(dest_rt_key.msaa_samples);
           D3D12_CPU_DESCRIPTOR_HANDLE clear_rtv_handle =
@@ -4863,7 +4864,7 @@ bool D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                   ? dest_d3d12_rt.descriptor_load_separate().GetHandle()
                   : dest_d3d12_rt.descriptor_draw().GetHandle();
           command_list.D3DOMSetRenderTargets(1, &clear_rtv_handle, FALSE, nullptr);
-          are_current_command_list_render_targets_valid_ = true;
+          are_current_command_list_render_targets_valid_ = false;
           D3D12_VIEWPORT clear_viewport;
           clear_viewport.TopLeftX = float(clear_rect.left);
           clear_viewport.TopLeftY = float(clear_rect.top);
@@ -4883,7 +4884,6 @@ bool D3D12RenderTargetCache::PerformTransfersAndResolveClears(
           command_processor_.SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
           command_list.D3DDrawInstanced(3, 1, 0, 0);
         } else {
-          command_processor_.SubmitBarriers();
           command_list.D3DClearRenderTargetView(
               dest_d3d12_rt.descriptor_load_separate().IsValid()
                   ? dest_d3d12_rt.descriptor_load_separate().GetHandle()

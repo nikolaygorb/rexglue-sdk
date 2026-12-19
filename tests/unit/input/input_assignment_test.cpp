@@ -76,7 +76,12 @@ class FakeDriver final : public InputDriver {
     keystrokes_[static_cast<DeviceId>(id)] = ks;
   }
 
-  void EnumerateDevices(std::vector<DeviceInfo>& out) override { out = devices_; }
+  void EnumerateDevices(std::vector<DeviceInfo>& out) override {
+    ++enumerations_;
+    out = devices_;
+  }
+
+  size_t enumerations() const { return enumerations_; }
 
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override {
     auto it = states_.find(id);
@@ -115,6 +120,7 @@ class FakeDriver final : public InputDriver {
 
  private:
   std::vector<DeviceInfo> devices_;
+  size_t enumerations_ = 0;
   std::map<DeviceId, X_INPUT_STATE> states_;
   std::map<DeviceId, X_INPUT_KEYSTROKE> keystrokes_;
 };
@@ -176,6 +182,28 @@ TEST_CASE("Unplugging one controller leaves the other working", "[input]") {
   REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
 }
 
+TEST_CASE("An unchanged device list still polls live state and hotplug",
+          "[input]") {
+  FakeDriver* driver = nullptr;
+  auto system = SharedSystem(&driver);
+  driver->Add(1);
+  X_INPUT_STATE state = {};
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  driver->SetButtons(1, X_INPUT_GAMEPAD_A);
+  REQUIRE(system->GetStateForUI(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_A);
+  driver->SetButtons(1, X_INPUT_GAMEPAD_B);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
+  CHECK(driver->enumerations() == 3);
+  driver->Remove(1);
+  CHECK(system->GetState(0, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
+  driver->Add(2);
+  driver->SetButtons(2, X_INPUT_GAMEPAD_A);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_A);
+}
+
 TEST_CASE("Capabilities follow the controller in hand", "[input]") {
   FakeDriver* driver = nullptr;
   auto system = SharedSystem(&driver);
@@ -201,6 +229,40 @@ TEST_CASE("A keystroke from the second controller reaches the guest", "[input]")
   X_INPUT_KEYSTROKE ks = {};
   REQUIRE(system->GetKeystroke(0, 0, &ks) == X_ERROR_SUCCESS);
   REQUIRE(static_cast<uint16_t>(ks.virtual_key) == 0x5800);
+}
+
+TEST_CASE("Pads enumerated out of ordinal order keep their guest users", "[input]") {
+  auto owned = std::make_unique<FakeDriver>();
+  FakeDriver* driver = owned.get();
+  auto system = std::make_unique<InputSystem>(nullptr);
+  system->AddDriver(std::move(owned));
+  system->SetDeviceAssignment(std::make_unique<SlotAssignment>());
+
+  // A synthetic stand-in, then two pads; the first is replugged as pad 3, which
+  // takes the free ordinal 0 but enumerates after pad 2 (ordinal 1). The
+  // unchanged list is then kept across polls (matched by id, not position).
+  driver->Add(9, true);
+  driver->Add(1);
+  X_INPUT_STATE state = {};
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  driver->Add(2);
+  REQUIRE(system->GetState(1, &state) == X_ERROR_SUCCESS);
+  driver->Remove(1);
+  driver->Add(3);
+  for (int poll = 0; poll < 3; ++poll) {
+    driver->SetButtons(3, poll & 1 ? X_INPUT_GAMEPAD_B : X_INPUT_GAMEPAD_A);
+    driver->SetButtons(2, poll & 1 ? X_INPUT_GAMEPAD_A : X_INPUT_GAMEPAD_B);
+    REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+    CHECK(uint16_t(state.gamepad.buttons) == (poll & 1 ? X_INPUT_GAMEPAD_B : X_INPUT_GAMEPAD_A));
+    REQUIRE(system->GetState(1, &state) == X_ERROR_SUCCESS);
+    CHECK(uint16_t(state.gamepad.buttons) == (poll & 1 ? X_INPUT_GAMEPAD_A : X_INPUT_GAMEPAD_B));
+  }
+
+  // A later unplug is still seen, and the survivor keeps its user.
+  driver->Remove(2);
+  CHECK(system->GetState(1, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_A);
 }
 
 TEST_CASE("A reconnected pad comes back to guest user 0", "[input]") {

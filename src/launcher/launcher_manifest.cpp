@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 
 #include <rex/filesystem.h>
+#include <rex/string/numeric.h>
 
 namespace rex::launcher {
 
@@ -83,7 +84,13 @@ std::optional<double> ValueNumber(const ValueText& value) {
   if (*begin == '+') {
     ++begin;
   }
+#if REX_PLATFORM_MAC
+  // libc++ marks floating-point std::from_chars available from macOS 26 only, the mac
+  // presets target 13.3.
+  auto [ptr, ec] = rex::string::detail::portable_float_from_chars(begin, end, number);
+#else
   auto [ptr, ec] = std::from_chars(begin, end, number);
+#endif
   if (ec != std::errc() || ptr != end) {
     return std::nullopt;
   }

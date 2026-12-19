@@ -27,6 +27,7 @@
 #include <rex/graphics/draw_resolution_scale_request.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/pm4_packet_util.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -61,6 +62,13 @@ REXCVAR_DEFINE_INT32(frame_stats_interval, 0, "GPU",
                      "renderer's draw and graphics card times and the uploads every this many "
                      "seconds, and let the renderers' periodic diagnostic lines through; 0 = off "
                      "(only their first occurrences)")
+    .range(0, 3600);
+
+REXCVAR_DEFINE_INT32(frame_health_log_seconds, 30, "GPU",
+                     "Log the guest frame rate and frame time percentiles (the frame pacing line "
+                     "of frame_stats_interval, alone) every this many seconds of frames, so "
+                     "every log tells how the game ran; 0 = off. Not while frame_stats_interval "
+                     "is on, whose own line has the same figures")
     .range(0, 3600);
 
 REXCVAR_DEFINE_BOOL(gpu_indirect_buffer_survey, false, "GPU",
@@ -156,8 +164,8 @@ REXCVAR_DEFINE_INT32(occlusion_query_log, 0, "GPU",
 REXCVAR_DEFINE_STRING(readback_resolve, "none", "GPU",
                       "Controls CPU readback of render-to-texture resolve results.\n"
                       " none: Disable readback (default)\n"
-                      " fast: Read previous frame (delayed, copy every frame)\n"
-                      " some: Read previous frame (delayed, copy on cache miss)\n"
+                      " fast: Read the previous complete copy, waiting for it if necessary\n"
+                      " some: Copy on cache miss (including the first successful guest copy)\n"
                       " full: Immediate sync readback (accurate but stalls)")
     .allowed({"none", "fast", "some", "full"})
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -269,7 +277,7 @@ void StoreCompletionRelease(void* host, uint32_t value) {
   std::atomic_ref<uint32_t>(*static_cast<uint32_t*>(host)).store(value, std::memory_order_release);
 }
 uint32_t LoadCompletionAcquire(const void* host) {
-  return std::atomic_ref<const uint32_t>(*static_cast<const uint32_t*>(host))
+  return std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(static_cast<const uint32_t*>(host)))
       .load(std::memory_order_acquire);
 }
 }  // namespace
@@ -736,6 +744,9 @@ void CommandProcessor::UpdateWritePointer(uint32_t value) {
 }
 
 uint32_t CommandProcessor::ReadRegisterValue(uint32_t index) const {
+  if (const auto value = GraphicsSystem::ReadSpecialRegister(index)) {
+    return *value;
+  }
   if (index < RegisterFile::kRegisterCount) {
     return register_file_->values[index];
   }
@@ -1728,6 +1739,9 @@ void CommandProcessor::ReturnFromWait() {}
 
 uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t write_index) {
   SCOPE_profile_cpu_f("gpu");
+  if (!worker_running_.load(std::memory_order_relaxed)) {
+    return read_index;
+  }
 
   // Execute commands!
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
@@ -1770,15 +1784,21 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
       }
       remaining_at_writeback = remaining;
     }
-  } while (remaining);
+  } while (remaining && worker_running_.load(std::memory_order_relaxed));
 
   OnPrimaryBufferEnd();
 
-  return write_index;
+  // During shutdown, report only the packets we actually consumed.
+  return worker_running_.load(std::memory_order_relaxed)
+             ? write_index
+             : uint32_t(reader.read_offset() / sizeof(uint32_t));
 }
 
 void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
+  if (!count || !worker_running_.load(std::memory_order_relaxed)) {
+    return;
+  }
 
   uint8_t* const data = memory_->TranslatePhysical(ptr);
 
@@ -1808,7 +1828,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       assert_always();
       break;
     }
-  } while (reader.read_count());
+  } while (reader.read_count() && worker_running_.load(std::memory_order_relaxed));
 
   if (survey) {
     const uint64_t ticks = rex::chrono::Clock::QueryHostTickCount() - survey_start_tick;
@@ -1818,6 +1838,9 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
 }
 
 void CommandProcessor::ExecutePacket(const void* data, uint32_t count) {
+  if (!count || !worker_running_.load(std::memory_order_relaxed)) {
+    return;
+  }
   // The ring buffer only reads, but takes a non-const pointer.
   memory::RingBuffer reader(const_cast<uint8_t*>(static_cast<const uint8_t*>(data)),
                             count * sizeof(uint32_t));
@@ -1828,7 +1851,7 @@ void CommandProcessor::ExecutePacket(const void* data, uint32_t count) {
       assert_always();
       break;
     }
-  } while (reader.read_count());
+  } while (reader.read_count() && worker_running_.load(std::memory_order_relaxed));
 }
 
 void CommandProcessor::RequestFrameTrace(const std::filesystem::path& root_path) {
@@ -2136,7 +2159,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       result = ExecutePacketType3_INDIRECT_BUFFER(reader, packet, count);
       break;
     case PM4_WAIT_REG_MEM:
-      result = ExecutePacketType3_WAIT_REG_MEM(reader, packet, count);
+    case PM4_WAIT_REG_EQ:
+    case PM4_WAIT_REG_GTE:
+      result = ExecutePacketType3_WAIT_REG(reader, packet, count);
       break;
     case PM4_REG_RMW:
       result = ExecutePacketType3_REG_RMW(reader, packet, count);
@@ -2254,15 +2279,28 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       break;
     }
 
-    default:
-      REXGPU_INFO("Unimplemented GPU OPCODE: 0x{:02X}\t\tCOUNT: {}\n", opcode, count);
-      assert_always();
-      reader->AdvanceRead(count * sizeof(uint32_t));
+    default: {
+      // The payload has been checked against the available packet data.
+      // Resume at the next packet, reporting this unsupported opcode once.
+      uint64_t& logged = unknown_pm4_opcodes_logged_[opcode >> 6];
+      const uint64_t bit = uint64_t(1) << (opcode & 63);
+      if (!(logged & bit)) {
+        logged |= bit;
+        REXGPU_WARN("Skipping unimplemented GPU opcode 0x{:02X} with count {}", opcode, count);
+      }
+      result = SkipPm4Payload(*reader, count);
       break;
+    }
   }
 
   switch (opcode) {
     case PM4_WAIT_REG_MEM:
+    case PM4_WAIT_REG_EQ:
+    case PM4_WAIT_REG_GTE:
+      if (!result || !worker_running_.load(std::memory_order_relaxed)) {
+        break;
+      }
+      [[fallthrough]];
     case PM4_REG_TO_MEM:
     case PM4_MEM_WRITE:
     case PM4_COND_WRITE:
@@ -2536,6 +2574,25 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     }
   }
 
+  // frame_health_log_seconds: one swap tick a frame and a line every window, for the
+  // frame rate in user logs (the renderers' periodic lines need frame_stats_interval).
+  if (const int32_t health_seconds = REXCVAR_GET(frame_health_log_seconds);
+      health_seconds > 0 && !frame_stats_enabled_) {
+    const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+    if (frame_health_last_swap_tick_) {
+      const double freq = double(rex::chrono::Clock::QueryHostTickFrequency());
+      frame_health_.Add(double(now - frame_health_last_swap_tick_) * 1000.0 / freq);
+      if (frame_health_.window_seconds() >= double(health_seconds)) {
+        REXGPU_INFO("Frame health: {}", FrameStats::Format(frame_health_.Take()));
+      }
+    }
+    frame_health_last_swap_tick_ = now;
+  } else if (frame_health_last_swap_tick_) {
+    // Off, or frame_stats_interval took over: no frame spans the gap, no window carries over.
+    frame_health_last_swap_tick_ = 0;
+    frame_health_.Take();
+  }
+
   // Xenia-specific VdSwap hook.
   // VdSwap will post this to tell us we need to swap the screen/fire an
   // interrupt.
@@ -2564,27 +2621,39 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
 bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
                                                           uint32_t packet, uint32_t count) {
   // indirect buffer dispatch
+  if (count != 2) {
+    reader->AdvanceRead(count * sizeof(uint32_t));
+    REXGPU_ERROR("Invalid indirect buffer packet size: {}", count);
+    return false;
+  }
   uint32_t list_ptr = CpuToGpu(reader->ReadAndSwap<uint32_t>());
   uint32_t list_length = reader->ReadAndSwap<uint32_t>();
   assert_zero(list_length & ~0xFFFFF);
   list_length &= 0xFFFFF;
+  if (!IsValidIndirectBufferRange(list_ptr, list_length)) {
+    REXGPU_ERROR("Indirect buffer out of physical memory: {:08X}, {} dwords",
+                 list_ptr, list_length);
+    return false;
+  }
   ExecuteIndirectBuffer(GpuToCpu(list_ptr), list_length);
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader, uint32_t packet,
-                                                       uint32_t count) {
+bool CommandProcessor::ExecutePacketType3_WAIT_REG(memory::RingBuffer* reader, uint32_t packet,
+                                                   uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
   // wait until a register or memory location is a specific value
 
-  uint32_t wait_info = reader->ReadAndSwap<uint32_t>();
-  uint32_t poll_reg_addr = reader->ReadAndSwap<uint32_t>();
-  uint32_t ref = reader->ReadAndSwap<uint32_t>();
-  uint32_t mask = reader->ReadAndSwap<uint32_t>();
-  uint32_t wait = reader->ReadAndSwap<uint32_t>();
-
-  bool is_memory = (wait_info & 0x10) != 0;
+  const auto params = DecodePm4Wait(*reader, (packet >> 8) & 0x7F, count);
+  if (!params) {
+    reader->AdvanceRead(count * sizeof(uint32_t));
+    REXGPU_ERROR("Invalid register wait packet size: {}", count);
+    return false;
+  }
+  const uint32_t poll_reg_addr = params->address;
+  const uint32_t wait = params->interval;
+  const bool is_memory = params->is_memory;
 
   // frame_stats_interval: the time until the value matched (0 when it did at once).
   const uint64_t wait_start_tick =
@@ -2602,32 +2671,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         value = ReadRegisterValue(poll_reg_addr);
       }
     }
-    switch (wait_info & 0x7) {
-      case 0x0:  // Never.
-        matched = false;
-        break;
-      case 0x1:  // Less than reference.
-        matched = (value & mask) < ref;
-        break;
-      case 0x2:  // Less than or equal to reference.
-        matched = (value & mask) <= ref;
-        break;
-      case 0x3:  // Equal to reference.
-        matched = (value & mask) == ref;
-        break;
-      case 0x4:  // Not equal to reference.
-        matched = (value & mask) != ref;
-        break;
-      case 0x5:  // Greater than or equal to reference.
-        matched = (value & mask) >= ref;
-        break;
-      case 0x6:  // Greater than reference.
-        matched = (value & mask) > ref;
-        break;
-      case 0x7:  // Always
-        matched = true;
-        break;
-    }
+    matched = params->Matches(value);
     if (!matched && trace_playback_) {
       break;
     }
@@ -2657,7 +2701,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       // spins): a title spinning on one must not hold up shutdown or an
       // in-process relaunch (edge 811732525).
       if (!worker_running_) {
-        return false;
+        // Shutdown cancelled the wait. The enclosing primary and indirect
+        // packet loops stop without interpreting this as a malformed packet.
+        return true;
       }
     }
   } while (!matched);
@@ -2668,7 +2714,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     if (wait_ticks && frame_stats_wait_targets_.size() < 64) {
       auto& target = frame_stats_wait_targets_[uint64_t(is_memory) << 32 | poll_reg_addr];
       target.ticks += wait_ticks; ++target.waits;
-      target.ref = ref; target.mask = mask; target.function = wait_info & 7;
+      target.ref = params->reference;
+      target.mask = params->mask;
+      target.function = params->function;
     }
   }
 
@@ -2855,14 +2903,12 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
   uint32_t address = reader->ReadAndSwap<uint32_t>();
   // Writeback initiator.
   WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
-  auto endianness = static_cast<xenos::Endian>(address & 0x3);
-  address &= ~0x3;
 
   // Let us hope we can fake this.
   // This callback tells the driver the xy coordinates affected by a previous
   // drawcall.
   // https://www.google.com/patents/US20060055701
-  uint16_t extents[] = {
+  const std::array<uint16_t, 6> extents = {
       0 >> 3,                                    // min x
       xenos::kTexture2DCubeMaxWidthHeight >> 3,  // max x
       0 >> 3,                                    // min y
@@ -2870,9 +2916,12 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
       0,                                         // min z
       1,                                         // max z
   };
-  assert_true(endianness == xenos::Endian::k8in16);
-  memory::copy_and_swap_16_unaligned(memory_->TranslatePhysical(address), extents,
-                                     rex::countof(extents));
+  if (const auto report = EncodeEventWriteExt(address, extents)) {
+    for (size_t i = 0; i < report->words.size(); ++i) {
+      StoreCompletionRelease(memory_->TranslatePhysical(report->address + uint32_t(i * 4)),
+                             report->words[i]);
+    }
+  }
   return true;
 }
 

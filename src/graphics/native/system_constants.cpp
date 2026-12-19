@@ -44,9 +44,14 @@ void FillSystemConstants(const RegisterFile& regs, const SystemConstantsInput& i
   if (input.shader_32bit_index_dma) {
     flags |= Translator::kSysFlag_VertexIndexLoad;
   }
-  if (primitive.index_buffer_type == PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForDMA ||
-      primitive.index_buffer_type == PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA ||
-      primitive.index_buffer_type == PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted) {
+  // Indices generated for a draw without an index buffer are host-endian, and
+  // VGT_DMA_BASE / VGT_DMA_SIZE still hold the previous indexed draw's values.
+  if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA &&
+      (primitive.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForDMA ||
+       primitive.index_buffer_type == PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA ||
+       primitive.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted)) {
     flags |= Translator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad;
     if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32) {
       flags |= Translator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad32Bit;

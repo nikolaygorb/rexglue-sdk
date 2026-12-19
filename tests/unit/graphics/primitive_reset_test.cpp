@@ -63,6 +63,8 @@ class TestPrimitiveProcessor final : public PrimitiveProcessor {
     ClearPerFrameCache();
   }
 
+  std::function<void()> on_convert;
+
   // The indices of the only converted index buffer of the draw.
   template <typename Index>
   std::vector<uint32_t> Converted(uint32_t count) const {
@@ -101,6 +103,9 @@ class TestPrimitiveProcessor final : public PrimitiveProcessor {
     }
     backend_handle_out = converted_.size();
     converted_.push_back(buffer);
+    if (on_convert) {
+      on_convert();
+    }
     return buffer.mapping;
   }
 
@@ -303,6 +308,46 @@ TEST_CASE("The list of a converted line loop is cached with its type", "[graphic
   REQUIRE(host.processor.Process(result));
   CHECK(result.host_primitive_type == xenos::PrimitiveType::kLineList);
   CHECK(result.host_draw_vertex_count == 10);
+}
+
+TEST_CASE("Inexact writes only unwatch their index cache buckets", "[graphics][primitive]") {
+  Host host(false);
+  constexpr uint32_t kBucketSize = 1u << 18;
+  const uint32_t physical = host.memory.GetPhysicalAddress(host.indices_address);
+  const uint32_t bucket = physical & ~(kBucketSize - 1);
+  const uint32_t neighbor = bucket ^ kBucketSize;
+  const auto neighbor_range = std::make_pair(neighbor, kBucketSize);
+  const auto unrestricted = std::make_pair(uint32_t(0), UINT32_MAX);
+
+  // The callback can run while a conversion is filling its output. Even if
+  // there is no completed conversion to evict, an adjacent fault must not
+  // allow the memory system to unwatch the conversion's pages.
+  bool converted = false;
+  host.processor.on_convert = [&] {
+    converted = true;
+    CHECK(host.processor.MemoryInvalidationCallback(neighbor + 4, 1, false) ==
+          neighbor_range);
+  };
+  host.Draw<uint16_t>(xenos::PrimitiveType::kLineLoop,
+                      Indices16{1, 2, 3, 0xFFFF, 7, 8}, 0xFFFF);
+  REQUIRE(converted);
+  host.processor.on_convert = {};
+  CHECK(host.processor.MemoryInvalidationCallback(neighbor + 4, 1, false) ==
+        neighbor_range);
+  CHECK(host.processor.MemoryInvalidationCallback(neighbor + 4, 1, true) ==
+        unrestricted);
+  // No additional conversion after a write outside the cached range.
+  host.DrawAgain(0xFFFF);
+  CHECK(host.processor.Converted<uint16_t>(10) == Expected{1, 2, 2, 3, 3, 1, 7, 8, 8, 7});
+
+  // An intersecting write does invalidate the cache and requires a new copy.
+  CHECK(host.processor.MemoryInvalidationCallback(physical, 2, false) ==
+        std::make_pair(bucket, kBucketSize));
+  const uint16_t replacement = 5;
+  std::memcpy(host.memory.TranslatePhysical(physical), &replacement, sizeof(replacement));
+  host.DrawAgain(0xFFFF);
+  CHECK(host.processor.LastConverted<uint16_t>(10) ==
+        Expected{5, 2, 2, 3, 3, 5, 7, 8, 8, 7});
 }
 
 TEST_CASE("Draws of one buffer with different reset indices don't share a conversion",

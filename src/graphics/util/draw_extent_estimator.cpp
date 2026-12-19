@@ -196,7 +196,10 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader,
     position_y_export_sink.Reset();
 
     shader_interpreter_.temp_registers()[0] = float(vertex_index);
-    shader_interpreter_.Execute();
+    if (!shader_interpreter_.Execute()) {
+      shader_interpreter_.SetExportSink(nullptr);
+      return xenos::kTexture2DCubeMaxWidthHeight;
+    }
 
     if (position_y_export_sink.vertex_kill().has_value() &&
         (position_y_export_sink.vertex_kill().value() & ~(UINT32_C(1) << 31))) {

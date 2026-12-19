@@ -21,6 +21,7 @@
 #include <rex/graphics/native/draw_state.h>
 #include <rex/graphics/native/pipelines.h>
 #include <rex/graphics/pipeline/shader/storage.h>
+#include <rex/graphics/vulkan/pipeline_cache_file.h>
 
 namespace rex::graphics {
 class Shader;
@@ -86,14 +87,23 @@ class PipelineStorage {
   // A pipeline a draw has just requested for the first time.
   void StorePipeline(const NativePipelineDescription& description);
 
-  // Flush shader and pipeline descriptions periodically. While the pipeline
-  // workers are idle, snapshot a bounded driver cache for background writing.
+  // Flush shader and pipeline descriptions periodically. After new pipelines,
+  // while the pipeline workers are idle, save a bounded driver cache in the
+  // background.
   void OnFrameEnd();
 
  private:
-  // Through a temporary file renamed over the old one, so an exit while
-  // writing leaves the previous cache.
-  static bool WriteCacheFile(const std::filesystem::path& path, const std::vector<uint8_t>& data);
+  struct SaveResult {
+    // Written, or the same bytes as the file already holds.
+    bool saved = false;
+    vulkan::PipelineCacheFileStamp stamp;
+    // The driver's cache size, also when it was over the limit.
+    size_t cache_size = 0;
+  };
+  // Snapshots the driver's cache (any thread: Vulkan synchronizes it; not while
+  // it is replaced) and writes it unless it is the file's bytes (`last`).
+  static SaveResult SaveDriverCache(Pipelines& pipelines, const std::filesystem::path& path,
+                                    size_t max_size, const vulkan::PipelineCacheFileStamp& last);
   void FlushDriverCache();
   void FinishSave();
 
@@ -105,11 +115,14 @@ class PipelineStorage {
   std::chrono::steady_clock::time_point last_description_flush_;
   uint32_t saved_pipeline_count_ = 0;
   uint32_t saving_pipeline_count_ = 0;
+  // The bytes of the driver cache file, as loaded or last written: the warm-up
+  // recreates every stored pipeline, which alone changes nothing to save.
+  vulkan::PipelineCacheFileStamp saved_cache_stamp_;
   bool logged_large_cache_ = false;
   // The stored pipelines queued at Load, logged once all are created.
   uint32_t warmup_count_ = 0;
   std::chrono::steady_clock::time_point warmup_start_;
-  std::future<bool> saver_;
+  std::future<SaveResult> saver_;
 };
 
 }  // namespace rex::graphics::native

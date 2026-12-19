@@ -3693,14 +3693,13 @@ spv::Id SpirvShaderTranslator::FSI_ApplyAlphaBlendFactor(spv::Id value, spv::Id 
   one_minus_alpha_factor_blocks[1] = &builder_->makeNewBlock();
   alpha_factor_blocks[2] = &builder_->makeNewBlock();
   one_minus_alpha_factor_blocks[2] = &builder_->makeNewBlock();
-  spv::Block& block_factor_source_alpha_saturate = builder_->makeNewBlock();
   spv::Block& block_factor_merge = builder_->makeNewBlock();
   builder_->createSelectionMerge(&block_factor_merge, spv::SelectionControlDontFlattenMask);
   {
     std::unique_ptr<spv::Instruction> factor_switch_op =
         std::make_unique<spv::Instruction>(spv::OpSwitch);
     factor_switch_op->addIdOperand(factor);
-    // Make one the default factor.
+    // The alpha factor of kSrcAlphaSaturate is also one.
     factor_switch_op->addIdOperand(block_factor_one.getId());
     factor_switch_op->addImmediateOperand(int32_t(xenos::BlendFactor::kSrcColor));
     factor_switch_op->addIdOperand(alpha_factor_blocks[0]->getId());
@@ -3726,8 +3725,6 @@ spv::Id SpirvShaderTranslator::FSI_ApplyAlphaBlendFactor(spv::Id value, spv::Id 
     factor_switch_op->addIdOperand(alpha_factor_blocks[2]->getId());
     factor_switch_op->addImmediateOperand(int32_t(xenos::BlendFactor::kOneMinusConstantAlpha));
     factor_switch_op->addIdOperand(one_minus_alpha_factor_blocks[2]->getId());
-    factor_switch_op->addImmediateOperand(int32_t(xenos::BlendFactor::kSrcAlphaSaturate));
-    factor_switch_op->addIdOperand(block_factor_source_alpha_saturate.getId());
     builder_->getBuildPoint()->addInstruction(std::move(factor_switch_op));
   }
   block_factor_one.addPredecessor(&block_factor_head);
@@ -3735,7 +3732,6 @@ spv::Id SpirvShaderTranslator::FSI_ApplyAlphaBlendFactor(spv::Id value, spv::Id 
     alpha_factor_blocks[i]->addPredecessor(&block_factor_head);
     one_minus_alpha_factor_blocks[i]->addPredecessor(&block_factor_head);
   }
-  block_factor_source_alpha_saturate.addPredecessor(&block_factor_head);
 
   // kOne
   builder_->setBuildPoint(&block_factor_one);
@@ -3772,23 +3768,10 @@ spv::Id SpirvShaderTranslator::FSI_ApplyAlphaBlendFactor(spv::Id value, spv::Id 
     }
   }
 
-  // kSrcAlphaSaturate
-  spv::Id result_source_alpha_saturate;
-  {
-    builder_->setBuildPoint(&block_factor_source_alpha_saturate);
-    result_source_alpha_saturate = builder_->createNoContractionBinOp(
-        spv::OpFMul, type_float_, value,
-        builder_->createBinBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450NMin,
-                                       source_alpha,
-                                       builder_->createNoContractionBinOp(
-                                           spv::OpFSub, type_float_, const_float_1_, dest_alpha)));
-    builder_->createBranch(&block_factor_merge);
-  }
-
   // Select the term for the non-zero factor.
   builder_->setBuildPoint(&block_factor_merge);
   id_vector_temp_.clear();
-  id_vector_temp_.reserve(2 * 8);
+  id_vector_temp_.reserve(2 * 7);
   id_vector_temp_.push_back(value);
   id_vector_temp_.push_back(block_factor_one.getId());
   for (uint32_t i = 0; i < 3; ++i) {
@@ -3797,8 +3780,6 @@ spv::Id SpirvShaderTranslator::FSI_ApplyAlphaBlendFactor(spv::Id value, spv::Id 
     id_vector_temp_.push_back(one_minus_alpha_factor_results[i]);
     id_vector_temp_.push_back(one_minus_alpha_factor_blocks[i]->getId());
   }
-  id_vector_temp_.push_back(result_source_alpha_saturate);
-  id_vector_temp_.push_back(block_factor_source_alpha_saturate.getId());
   spv::Id result_unclamped = builder_->createOp(spv::OpPhi, type_float_, id_vector_temp_);
   spv::Id result = FSI_FlushNaNClampAndInBlending(result_unclamped, is_fixed_point, clamp_min_value,
                                                   clamp_max_value);

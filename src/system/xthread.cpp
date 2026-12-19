@@ -48,6 +48,13 @@ REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
 
+REXCVAR_DEFINE_BOOL(kernel_time_critical_threads, false, "Kernel",
+                    "Runs guest threads the game makes time critical (KeSetBasePriorityThread at "
+                    "+16, THREAD_PRIORITY_TIME_CRITICAL on the console, such as audio mixing "
+                    "threads) at host priority above normal, also with ignore_thread_priorities. "
+                    "At normal priority their wake-ups can wait a scheduler quantum (about 15 ms "
+                    "on Windows) behind busy game threads. The log names each thread raised");
+
 REXCVAR_DEFINE_INT32(kernel_zero_delay_pause_spins, 0, "Kernel",
                      "A guest delay of zero (Sleep(0): a non-alertable KeDelayExecutionThread "
                      "with a zero interval) yields the host thread to the scheduler, which can "
@@ -824,6 +831,12 @@ bool XThread::HasDeliverableKernelApc() {
   if (kthread->apc_disable_count || kthread->executing_kernel_apc) {
     return false;
   }
+  // The overwhelmingly common empty list links back to its own guest
+  // address. Avoid translating the PCR and the link just to establish that.
+  if (uint32_t(kthread->apc_lists[0].flink_ptr) ==
+      guest_object() + offsetof(X_KTHREAD, apc_lists)) {
+    return false;
+  }
   if (memory()->TranslateVirtual<X_KPCR*>(pcr_address_)->current_irql >= 1) {
     return false;
   }
@@ -984,6 +997,41 @@ void XThread::SetPriority(int32_t increment) {
   if (!REXCVAR_GET(ignore_thread_priorities)) {
     thread_->set_priority(target_priority);
   }
+}
+
+void XThread::ApplyTimeCriticalPriority(int32_t base_increment) {
+  // Base priority increments saturate at +-16 on the console (NT semantics): +16 is
+  // THREAD_PRIORITY_TIME_CRITICAL, given to threads that must run the moment they wake.
+  constexpr int32_t kTimeCriticalIncrement = 16;
+  base_priority_increment_ =
+      std::clamp(base_increment, -kTimeCriticalIncrement, kTimeCriticalIncrement);
+  const bool time_critical =
+      REXCVAR_GET(kernel_time_critical_threads) && base_increment >= kTimeCriticalIncrement;
+  if (time_critical == time_critical_host_priority_ || !thread_) {
+    return;
+  }
+  time_critical_host_priority_ = time_critical;
+  if (time_critical) {
+    // Above normal, not highest: a time critical thread that spins keeps one core from the
+    // game's other threads at most.
+    thread_->set_priority(rex::thread::ThreadPriority::kAboveNormal);
+    REXSYS_INFO("Guest thread {} is time critical: host priority above normal "
+                "(kernel_time_critical_threads)",
+                thread_name());
+  } else if (REXCVAR_GET(ignore_thread_priorities)) {
+    // A temporary raise ended (games raise a thread around a critical step and restore
+    // it): back to the priority it was created with (creation flag 0x20: above normal).
+    // Otherwise SetPriority has just applied the guest's value.
+    thread_->set_priority((creation_params_.creation_flags & 0x20)
+                              ? rex::thread::ThreadPriority::kAboveNormal
+                              : rex::thread::ThreadPriority::kNormal);
+  }
+}
+
+int32_t XThread::QueryBasePriority() {
+  // The host priority would read back as 1 once raised, and a game that saves its
+  // priority, raises it and restores the saved value would drop the raise.
+  return REXCVAR_GET(kernel_time_critical_threads) ? base_priority_increment_ : QueryPriority();
 }
 
 bool XThread::SetAffinity(uint32_t affinity) {

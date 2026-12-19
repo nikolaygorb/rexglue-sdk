@@ -75,6 +75,27 @@ TEST_CASE("A vertex fetch of an unnamed data format disassembles", "[graphics][s
   CHECK(disassembly.find("DataFormat=1") != std::string::npos);
 }
 
+TEST_CASE("The ucode disassembly is formatted on request, once", "[graphics][shader]") {
+  const uint32_t ucode[] = {
+      1 | (1 << 12) | (0b01 << 16),
+      uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+      0,
+      1 << 19,
+      1 << 16,
+      0,
+  };
+  DxbcShader shader(xenos::ShaderType::kVertex, 0, ucode, std::size(ucode), std::endian::native);
+  CHECK(shader.ucode_disassembly().empty());
+  rex::string::StringBuffer ucode_disasm_buffer;
+  shader.AnalyzeUcode(ucode_disasm_buffer);
+  // The analysis leaves the caller's buffer alone.
+  CHECK(ucode_disasm_buffer.length() == 0);
+  const std::string& first = shader.ucode_disassembly();
+  CHECK(first.find("exece") != std::string::npos);
+  CHECK(first.find("DataFormat=1") != std::string::npos);
+  CHECK(&shader.ucode_disassembly() == &first);
+}
+
 // Found by shader_dxbc_fuzzer: the memory export analysis followed control
 // flow past the last control flow instruction.
 TEST_CASE("Memory export analysis stops at the end of the control flow", "[graphics][shader]") {

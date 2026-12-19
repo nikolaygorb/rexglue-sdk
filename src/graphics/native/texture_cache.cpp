@@ -880,11 +880,15 @@ bool NativeTextureCache::Initialize() {
     host_format.format_unsigned.block_compressed = false;
     host_format.unsigned_signed_compatible = false;
   };
-  if (!filterable(VK_FORMAT_G8B8G8R8_422_UNORM)) {
+  // MoltenVK can't create swizzled views of the 4:2:2 formats.
+  const bool swizzled_422_views_supported =
+      ui::vulkan::VulkanDevice::AreSwizzled422ImageViewsSupported(
+          vulkan_device->properties().driverID);
+  if (!swizzled_422_views_supported || !filterable(VK_FORMAT_G8B8G8R8_422_UNORM)) {
     fall_back(xenos::TextureFormat::k_Cr_Y1_Cb_Y0_REP, kLoadShaderIndexGBGR8ToRGB8,
               VK_FORMAT_R8G8B8A8_UNORM);
   }
-  if (!filterable(VK_FORMAT_B8G8R8G8_422_UNORM)) {
+  if (!swizzled_422_views_supported || !filterable(VK_FORMAT_B8G8R8G8_422_UNORM)) {
     fall_back(xenos::TextureFormat::k_Y1_Cr_Y0_Cb_REP, kLoadShaderIndexBGRG8ToRGB8,
               VK_FORMAT_R8G8B8A8_UNORM);
   }
@@ -2882,8 +2886,12 @@ VkSampler NativeTextureCache::UseSampler(SamplerParameters parameters) {
         uint32_t(1) << (uint32_t(parameters.aniso_filter) - uint32_t(xenos::AnisoFilter::kMax_1_1)));
   }
   sampler_info.minLod = float(parameters.mip_min_level);
-  sampler_info.maxLod =
-      parameters.mip_base_map ? sampler_info.minLod + 0.25f : VK_LOD_CLAMP_NONE;
+  // Base map: 0.25 tells minification from magnification, but anisotropic
+  // filtering is linear between mips, so it stays on one level (as D3D12).
+  sampler_info.maxLod = !parameters.mip_base_map ? VK_LOD_CLAMP_NONE
+                        : parameters.aniso_filter == xenos::AnisoFilter::kDisabled
+                            ? sampler_info.minLod + 0.25f
+                            : sampler_info.minLod;
   VkSamplerCustomBorderColorCreateInfoEXT custom_border_color_info = {};
   bool uses_custom_border_color = false;
   switch (parameters.border_color) {

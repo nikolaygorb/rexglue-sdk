@@ -63,6 +63,7 @@ set(REXGPU_XENOS_VULKAN_SOURCES
     vulkan/glsl_compile.cpp
     vulkan/command_processor.cpp
     vulkan/pipeline_cache.cpp
+    vulkan/pipeline_cache_file.cpp
     vulkan/primitive_processor.cpp
     vulkan/query_pool.cpp
     vulkan/render_target_cache.cpp

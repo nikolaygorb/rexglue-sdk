@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -25,6 +26,8 @@
 #include <rex/graphics/format/ucode.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
+#include <rex/graphics/vulkan/geometry_shader_distances.h>
+#include <rex/graphics/vulkan/transfer_component16.h>
 #include <rex/graphics/xenos.h>
 #include <rex/string/buffer.h>
 
@@ -33,6 +36,101 @@ REXCVAR_DECLARE(bool, spirv_fast_zero_products);
 REXCVAR_DECLARE(bool, spirv_signed_zero_inf_nan_preserve);
 
 using namespace rex::graphics;
+
+TEST_CASE("Stored vertex modifications require the corresponding distance features",
+          "[graphics][spirv]") {
+  for (bool clip : {false, true}) {
+    for (bool cull : {false, true}) {
+      SpirvShaderTranslator::Features features(true);
+      features.clip_distance = clip;
+      features.cull_distance = cull;
+      SpirvShaderTranslator translator(features, false, false, false);
+      SpirvShaderTranslator::Modification modification;
+      CHECK(translator.SupportsVertexDistances(modification));
+      modification.vertex.user_clip_plane_count = 2;
+      CHECK(translator.SupportsVertexDistances(modification) == clip);
+      modification.vertex.user_clip_plane_cull = 1;
+      CHECK(translator.SupportsVertexDistances(modification) == cull);
+      modification.vertex.user_clip_plane_cull = 0;
+      modification.vertex.vertex_kill_and = 1;
+      CHECK(translator.SupportsVertexDistances(modification) == (clip && cull));
+      modification.vertex.user_clip_plane_count = 0;
+      CHECK(translator.SupportsVertexDistances(modification) == cull);
+    }
+  }
+}
+
+TEST_CASE("Geometry culling requires all vertices outside any one plane", "[graphics][spirv]") {
+  class EvaluatingBuilder : public SpirvBuilder {
+   public:
+    EvaluatingBuilder() : SpirvBuilder(spv::Spv_1_0, 0, nullptr) { makeEntryPoint("main"); }
+    bool Evaluate(spv::Id id) const {
+      const auto& instruction = *module.getInstruction(id);
+      switch (instruction.getOpCode()) {
+        case spv::OpConstantTrue:
+          return true;
+        case spv::OpConstantFalse:
+          return false;
+        case spv::OpLogicalAnd:
+          return Evaluate(instruction.getIdOperand(0)) && Evaluate(instruction.getIdOperand(1));
+        case spv::OpLogicalOr:
+          return Evaluate(instruction.getIdOperand(0)) || Evaluate(instruction.getIdOperand(1));
+        default:
+          FAIL("Unexpected cull opcode");
+          return false;
+      }
+    }
+  };
+  auto culled = [](const std::vector<std::vector<bool>>& negative, uint32_t first = 0) {
+    EvaluatingBuilder builder;
+    const spv::Id result = BuildPrimitiveCullCondition(
+        builder, first, uint32_t(negative.size()), uint32_t(negative.front().size()),
+        [&](uint32_t plane, uint32_t vertex) {
+          return builder.makeBoolConstant(negative[plane][vertex]);
+        });
+    return builder.Evaluate(result);
+  };
+  CHECK(culled({{true, true, true}, {false, false, false}}));
+  CHECK(culled({{false, false, false}, {true, true, true}}));
+  CHECK_FALSE(culled({{true, true, false}, {false, true, true}}));
+  CHECK_FALSE(culled({{true, true, true}, {false, true, true}}, 1));
+}
+
+TEST_CASE("Render target SNORM16 transfer uses a signed bit field base",
+          "[graphics][spirv]") {
+  SpirvBuilder builder(spv::Spv_1_0, 0, nullptr);
+  spv::Id glsl = builder.import("GLSL.std.450");
+  builder.addCapability(spv::CapabilityShader);
+  builder.setMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+  auto* entry = builder.makeEntryPoint("main");
+  auto packed = builder.makeUintConstant(0x8001FFFF);
+  for (uint32_t component = 0; component < 2; ++component) {
+    UnpackTransferDest16Component(builder, glsl, packed, component, false, false);
+  }
+  builder.leaveFunction();
+  builder.addExecutionMode(entry, spv::ExecutionModeOriginUpperLeft);
+  builder.addEntryPoint(spv::ExecutionModelFragment, entry, "main");
+  std::vector<uint32_t> words;
+  builder.dump(words);
+  std::map<uint32_t, uint32_t> types;
+  uint32_t extracts = 0;
+  for (size_t i = 5; i < words.size();) {
+    uint32_t count = words[i] >> 16;
+    REQUIRE(count != 0);
+    REQUIRE(i + count <= words.size());
+    uint32_t op = words[i] & 0xFFFF;
+    if (op == spv::OpConstant || op == spv::OpBitcast) {
+      types[words[i + 2]] = words[i + 1];
+    }
+    if (op == spv::OpBitFieldSExtract) {
+      ++extracts;
+      REQUIRE(types.contains(words[i + 3]));
+      CHECK(types.at(words[i + 3]) == words[i + 1]);
+    }
+    i += count;
+  }
+  CHECK(extracts == 2);
+}
 
 namespace {
 
@@ -70,6 +168,32 @@ std::vector<uint32_t> Program(std::vector<Cf> cf, const std::vector<uint32_t>& i
   }
   ucode.insert(ucode.end(), instructions.begin(), instructions.end());
   return ucode;
+}
+
+TEST_CASE("Earlier memory exports reach every control flow branch", "[graphics][shader]") {
+  std::vector<Cf> cf(10, {0, 0});
+  cf[0] = Exec(5, 1, 0, false);
+  cf[1] = CondJmp(8, 0, true);
+  cf[2] = CondJmp(6, 1, true);
+  cf[3] = {6u | (1u << 13), uint32_t(ucode::ControlFlowOpcode::kCondJmp) << 12};
+  cf[6] = Exec(6, 1, 0, true);
+  cf[8] = Exec(5, 1, 0, false);
+  cf[9] = Exec(6, 1, 0, true);
+  const auto program = Program(cf, {33u | (1u << 15) | (0b1111u << 16), 0u, 0u,
+                                    uint32_t(ucode::ExportRegister::kVSPosition) |
+                                        (1u << 15) | (0b1111u << 16),
+                                    0u, 0u});
+  Shader shader(xenos::ShaderType::kVertex, 0, program.data(), program.size(),
+                std::endian::native);
+  rex::string::StringBuffer disasm;
+  shader.AnalyzeUcode(disasm);
+  const auto& states = shader.cf_memexport_info();
+  REQUIRE(states.size() == 10);
+  CHECK(states[0].eM_potentially_written_before == 0);
+  CHECK(states[4].eM_potentially_written_before == 0);
+  CHECK(states[6].eM_potentially_written_before == 1);
+  CHECK(states[8].eM_potentially_written_before == 1);
+  CHECK(states[9].eM_potentially_written_before == 1);
 }
 
 // Translates a pixel shader; empty if the translation is not valid.
@@ -485,6 +609,35 @@ std::vector<uint32_t> AluProgram(const std::vector<uint32_t>& alu) {
 
 }  // namespace
 
+TEST_CASE("SPIR-V rechecks predication after setp_clr", "[graphics][shader][spirv]") {
+  auto program = [](ucode::AluScalarOpcode first) {
+    auto alu = Alu(ucode::AluVectorOpcode::kMax, 1, first);
+    alu[1] |= (1u << 27) | (1u << 28);
+    auto second = Alu(ucode::AluVectorOpcode::kMax, 1, ucode::AluScalarOpcode::kRetainPrev);
+    second[1] |= (1u << 27) | (1u << 28);
+    alu.insert(alu.end(), second.begin(), second.end());
+    return Program({Exec(1, 2, 0, true)}, alu);
+  };
+  auto unchanged = TranslatePixelShader(program(ucode::AluScalarOpcode::kRetainPrev));
+  auto cleared = TranslatePixelShader(program(ucode::AluScalarOpcode::kSetpClr));
+  REQUIRE_FALSE(unchanged.empty());
+  REQUIRE_FALSE(cleared.empty());
+  CHECK(CountSpirvOps(cleared, spv::OpBranchConditional) >
+        CountSpirvOps(unchanged, spv::OpBranchConditional));
+}
+
+TEST_CASE("A saturated retain_prev is emitted even without a destination", "[graphics][shader][spirv]") {
+  auto alu = Alu(ucode::AluVectorOpcode::kMax, 0, ucode::AluScalarOpcode::kRetainPrev);
+  alu[0] &= ~(0xFu << 20);  // No scalar destination write.
+  auto unchanged = TranslatePixelShader(AluProgram(alu));
+  alu[0] |= 1u << 25;  // Saturate ps.
+  auto clamped = TranslatePixelShader(AluProgram(alu));
+  REQUIRE_FALSE(unchanged.empty());
+  REQUIRE_FALSE(clamped.empty());
+  CHECK(CountGlslExtInst(clamped, GLSLstd450NClamp) >
+        CountGlslExtInst(unchanged, GLSLstd450NClamp));
+}
+
 // edge cc7d8c583, 8adec000a: max4 compares the lanes from W down (no NMax),
 // cube doubles the major axis like mul, muls_prev2 takes its new condition.
 // The semantics are checked on ShaderInterpreter (alu_reference_test.cpp);
@@ -605,6 +758,50 @@ std::vector<uint8_t> TranslateVertexShader(const std::vector<uint32_t>& ucode) {
 
 }  // namespace
 
+TEST_CASE("Rectangle shader function arrays have no ArrayStride decoration",
+          "[graphics][shader][spirv]") {
+  const auto ucode = Program(
+      {Exec(1, 1, 0, true)},
+      {uint32_t(ucode::ExportRegister::kVSPosition) | (1u << 15) | (0b1111u << 16), 0u,
+       (uint32_t(ucode::AluVectorOpcode::kMax) << 24) | (0b111u << 29)});
+  for (bool cull : {false, true}) {
+    SpirvShader shader(xenos::ShaderType::kVertex, 0, ucode.data(), ucode.size(),
+                       std::endian::native);
+    rex::string::StringBuffer disasm;
+    shader.AnalyzeUcode(disasm);
+    SpirvShaderTranslator translator(SpirvShaderTranslator::Features(true), false, false, false);
+    SpirvShaderTranslator::Modification modification(translator.GetDefaultVertexShaderModification(
+        shader.GetDynamicAddressableRegisterCount(0),
+        Shader::HostVertexShaderType::kRectangleListAsTriangleStrip));
+    modification.vertex.user_clip_plane_count = 3;
+    modification.vertex.user_clip_plane_cull = cull;
+    Shader::Translation* translation = shader.GetOrCreateTranslation(modification.value);
+    REQUIRE(translator.TranslateAnalyzedShader(*translation));
+    REQUIRE(translation->is_valid());
+    const auto& binary = translation->translated_binary();
+    std::vector<uint32_t> words(binary.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), binary.data(), binary.size());
+    std::set<uint32_t> strided, local_types;
+    for (size_t i = 5; i < words.size();) {
+      uint32_t count = words[i] >> 16;
+      REQUIRE(count != 0);
+      REQUIRE(i + count <= words.size());
+      if ((words[i] & 0xFFFF) == spv::OpDecorate && count >= 3 &&
+          words[i + 2] == spv::DecorationArrayStride) {
+        strided.insert(words[i + 1]);
+      }
+      if ((words[i] & 0xFFFF) == spv::OpTypePointer && count == 4 &&
+          words[i + 2] == spv::StorageClassFunction) {
+        local_types.insert(words[i + 3]);
+      }
+      i += count;
+    }
+    for (uint32_t type : local_types) {
+      CHECK_FALSE(strided.contains(type));
+    }
+  }
+}
+
 // edge 10e2b9646: a vertex shader's computed LOD without register gradients is
 // that of zero gradients, which the register LOD doesn't bias, so the
 // register LOD bit changes nothing there. In a pixel shader it still biases.
@@ -639,7 +836,8 @@ constexpr uint32_t kOpUDiv = 134;
 // translated as the native renderer translates it at the draw resolution
 // scale scale4 (in quarters), with the draw drawn at native resolution if
 // `native_draw`.
-std::vector<uint8_t> TranslateColorExport(uint32_t scale4, bool native_draw) {
+std::vector<uint8_t> TranslateColorExport(uint32_t scale4, bool native_draw,
+                                          bool interlock = false) {
   // max oC0, r0, r0: export (bit 15) to color 0, all components.
   const std::vector<uint32_t> ucode = Program(
       {Exec(1, 1, 0, true)}, {(1u << 15) | (0b1111u << 16), 0u,
@@ -648,7 +846,7 @@ std::vector<uint8_t> TranslateColorExport(uint32_t scale4, bool native_draw) {
   rex::string::StringBuffer ucode_disasm_buffer;
   shader.AnalyzeUcode(ucode_disasm_buffer);
   uint32_t whole_scale = (scale4 + 3) / 4;
-  SpirvShaderTranslator translator(SpirvShaderTranslator::Features(true), true, true, false,
+  SpirvShaderTranslator translator(SpirvShaderTranslator::Features(true), true, true, interlock,
                                    whole_scale, whole_scale);
   translator.SetDrawResolutionScale4(scale4, scale4);
   SpirvShaderTranslator::Modification modification(
@@ -662,6 +860,50 @@ std::vector<uint8_t> TranslateColorExport(uint32_t scale4, bool native_draw) {
 }
 
 }  // namespace
+
+TEST_CASE("Interlock source alpha saturate applies only to color",
+          "[graphics][shader][spirv]") {
+  const auto binary = TranslateColorExport(4, false, true);
+  REQUIRE_FALSE(binary.empty());
+  REQUIRE(binary.size() % sizeof(uint32_t) == 0);
+  std::vector<uint32_t> words(binary.size() / sizeof(uint32_t));
+  std::memcpy(words.data(), binary.data(), binary.size());
+  const uint32_t first = uint32_t(xenos::BlendFactor::kSrcColor);
+  const uint32_t last = uint32_t(xenos::BlendFactor::kOneMinusConstantAlpha);
+  const uint32_t saturate = uint32_t(xenos::BlendFactor::kSrcAlphaSaturate);
+  size_t color_switches = 0;
+  size_t alpha_switches = 0;
+  for (size_t i = 5; i < words.size();) {
+    const uint32_t count = words[i] >> 16;
+    REQUIRE(count != 0);
+    REQUIRE(i + count <= words.size());
+    if ((words[i] & 0xFFFF) == spv::OpSwitch && count >= 3) {
+      std::set<uint32_t> cases;
+      for (size_t operand = i + 3; operand + 1 < i + count; operand += 2) {
+        cases.insert(words[operand]);
+      }
+      bool blend = true;
+      for (uint32_t factor = first; factor <= last; ++factor) {
+        blend &= cases.contains(factor);
+      }
+      if (blend) {
+        // RGB has its own saturating factor, while alpha uses the default
+        // branch (one). Both source and destination terms are generated.
+        if (cases.contains(saturate)) {
+          ++color_switches;
+        } else {
+          ++alpha_switches;
+        }
+      }
+    }
+    i += count;
+  }
+  // The interlock shader emits source and destination factor switches for
+  // each of the four possible EDRAM samples.
+  CHECK(color_switches == 8);
+  CHECK(alpha_switches == 8);
+  CHECK(PhiParentsAreLabels(binary));
+}
 
 // edge c34878339: with resolution scaling, every host pixel of a guest pixel
 // takes that guest pixel's alpha to mask dither offset: the position is

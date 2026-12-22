@@ -60,6 +60,88 @@ TEST_CASE("Native EDRAM tile sizes follow MSAA and 64bpp", "[graphics][native][e
   CHECK(TileHeightPixels(Surface(0, 1280, 1280, 720, xenos::MsaaSamples::k4X)) == 8);
 }
 
+TEST_CASE("Native 1x and 4x alias layouts admit direct global sample addressing",
+          "[graphics][native][edram]") {
+  const EdramSurface single = Surface(782, 1360, 1360, 1184);
+  const EdramSurface multi = Surface(782, 680, 680, 592, xenos::MsaaSamples::k4X);
+  CHECK(HasEquivalentMsaaAliasLayout(single, multi, kTiles));
+  CHECK_FALSE(HasEquivalentMsaaAliasLayout(single, multi, 2039));
+
+  EdramSurface mismatch = multi;
+  ++mismatch.base_tiles;
+  CHECK_FALSE(HasEquivalentMsaaAliasLayout(single, mismatch, xenos::kEdramTileCountMax));
+  mismatch = multi;
+  --mismatch.pitch_pixels;
+  CHECK_FALSE(HasEquivalentMsaaAliasLayout(single, mismatch, xenos::kEdramTileCountMax));
+  mismatch = multi;
+  --mismatch.height;
+  CHECK_FALSE(HasEquivalentMsaaAliasLayout(single, mismatch, xenos::kEdramTileCountMax));
+  mismatch = multi;
+  mismatch.msaa = xenos::MsaaSamples::k2X;
+  CHECK_FALSE(HasEquivalentMsaaAliasLayout(single, mismatch, xenos::kEdramTileCountMax));
+  mismatch = multi;
+  mismatch.is_64bpp = true;
+  CHECK_FALSE(HasEquivalentMsaaAliasLayout(single, mismatch, xenos::kEdramTileCountMax));
+  // An invalid pitch must not wrap the pitch-in-tiles calculation to zero.
+  CHECK_FALSE(HasEquivalentMsaaAliasLayout(
+      Surface(0, 4294967280u, 4294967280u, 16),
+      Surface(0, 2147483640u, 2147483640u, 8, xenos::MsaaSamples::k4X), kTiles));
+
+  for (uint32_t x = 0; x < multi.width; ++x) {
+    for (uint32_t y : {0u, 1u, 7u, 8u, 9u, multi.height - 1}) {
+      for (uint32_t sample = 0; sample < 4; ++sample) {
+        const uint32_t sx = ((x & ~1u) << 1) | (x & 1u) | ((sample & 1u) << 1);
+        const uint32_t sy = ((y & ~1u) << 1) | (y & 1u) | (sample & 2u);
+        CHECK(TileAt(single, sy / 16, sx / 80, xenos::kEdramTileCountMax) ==
+              TileAt(multi, y / 8, x / 40, xenos::kEdramTileCountMax));
+        CHECK((((sx >> 2) << 1) | (sx & 1u)) == x);
+        CHECK((((sy >> 2) << 1) | (sy & 1u)) == y);
+        CHECK((((sx >> 1) & 1u) | (sy & 2u)) == sample);
+      }
+    }
+  }
+}
+
+TEST_CASE("Native MSAA alias sample addressing preserves scaled subpixels at surface edges",
+          "[graphics][native][edram]") {
+  // Two tile columns and rows, with a nonzero base. Compare the direct global
+  // permutation to the general tile-relative transfer at every host pixel.
+  const EdramSurface single = Surface(2044, 160, 160, 32);
+  const EdramSurface multi = Surface(2044, 80, 80, 16, xenos::MsaaSamples::k4X);
+  REQUIRE(HasEquivalentMsaaAliasLayout(single, multi, kTiles));
+  for (uint32_t scale = 1; scale <= 4; ++scale) {
+    for (uint32_t y = 0; y < multi.height * scale; ++y) {
+      for (uint32_t x = 0; x < multi.width * scale; ++x) {
+        const uint32_t gx = x / scale, gy = y / scale;
+        const uint32_t tile_x = gx / 40, tile_y = gy / 8;
+        for (uint32_t sample = 0; sample < 4; ++sample) {
+          // General tile-relative addressing, then reapply the subpixel.
+          const uint32_t local_x = gx % 40, local_y = gy % 8;
+          const uint32_t relative = TileAt(multi, tile_y, tile_x, kTiles) - single.base_tiles;
+          const uint32_t expected_x =
+              ((relative % PitchTiles(single)) * 80 + (local_x / 2) * 4 +
+               (local_x % 2) + (sample % 2) * 2) * scale + x % scale;
+          const uint32_t expected_y =
+              ((relative / PitchTiles(single)) * 16 + (local_y / 2) * 4 +
+               (local_y % 2) + (sample / 2) * 2) * scale + y % scale;
+          const uint32_t sx = (((gx & ~1u) << 1) | (gx & 1u) | ((sample & 1u) << 1)) *
+                                  scale + x % scale;
+          const uint32_t sy = (((gy & ~1u) << 1) | (gy & 1u) | (sample & 2u)) *
+                                  scale + y % scale;
+          CHECK(sx == expected_x);
+          CHECK(sy == expected_y);
+          CHECK(sx < single.width * scale);
+          CHECK(sy < single.height * scale);
+          // The reverse direction recovers the exact host pixel and sample.
+          CHECK((((sx / scale >> 2) << 1) | (sx / scale & 1u)) * scale + sx % scale == x);
+          CHECK((((sy / scale >> 2) << 1) | (sy / scale & 1u)) * scale + sy % scale == y);
+          CHECK(((sx / scale >> 1) & 1u) + (sy / scale & 2u) == sample);
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("Native ForEachTile covers the touched tiles and wraps", "[graphics][native][edram]") {
   const EdramSurface s = Surface(10, 1280, 1280, 720);
   CHECK(Touched(s, {0, 0, 80, 16}) == std::vector<uint32_t>{10});

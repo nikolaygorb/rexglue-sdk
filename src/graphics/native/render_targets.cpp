@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 
 #include <rex/cvar.h>
 #include <rex/graphics/native/edram_transfer.h>
@@ -35,6 +36,10 @@ REXCVAR_DEFINE_BOOL(native_edram_valid_copies, true, "GPU",
                     "(the surface that had them only read them) skips the transfer; off: every "
                     "change of hands transfers")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_mutable_edram_color32, true, "GPU",
+                    "Share an image across compatible single-sample 32-bit EDRAM color "
+                    "formats with the same base, pitch and scale. Restart required.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // Also read by edram_transfer.cpp.
 REXCVAR_DEFINE_BOOL(native_pass_area_bounds, true, "GPU",
                     "Native renderer: the render passes of EDRAM transfers and clears cover only "
@@ -52,6 +57,18 @@ namespace rex::graphics::native {
 
 namespace util = ui::vulkan::util;
 using xenos::ColorRenderTargetFormat;
+
+namespace {
+
+constexpr VkFormat kMutableColorFormats[] = {
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R32_SFLOAT};
+
+bool IsMutableColorFormat(VkFormat format) {
+  return std::find(std::begin(kMutableColorFormats), std::end(kMutableColorFormats), format) !=
+         std::end(kMutableColorFormats);
+}
+
+}  // namespace
 
 xenos::ColorRenderTargetFormat KeyColorFormat(xenos::ColorRenderTargetFormat format) {
   switch (format) {
@@ -91,7 +108,8 @@ VkFormatFeatureFlags RenderTargets::OptimalTilingFeatures(VkFormat format) const
   return properties.optimalTilingFeatures;
 }
 
-bool RenderTargets::Initialize(Submitter& submitter, uint32_t tile_count, uint32_t scale4) {
+bool RenderTargets::Initialize(Submitter& submitter, uint32_t tile_count, uint32_t scale4,
+                               bool allow_mutable_color) {
   profile_transfers_ = REXCVAR_GET(native_profile_transfers);
   claim_stats_ = {};
   submitter_ = &submitter;
@@ -132,6 +150,19 @@ bool RenderTargets::Initialize(Submitter& submitter, uint32_t tile_count, uint32
   set_color(ColorRenderTargetFormat::k_16_16_16_16_FLOAT, {VK_FORMAT_R16G16B16A16_SFLOAT});
   set_color(ColorRenderTargetFormat::k_32_FLOAT, {VK_FORMAT_R32_SFLOAT});
   set_color(ColorRenderTargetFormat::k_32_32_FLOAT, {VK_FORMAT_R32G32_SFLOAT});
+  const auto* device = submitter.vulkan_device();
+  mutable_color_enabled_ = allow_mutable_color && REXCVAR_GET(native_mutable_edram_color32) &&
+      !REXCVAR_GET(native_poison_new_images) && REXCVAR_GET(native_edram_transfers) &&
+      device->extensions().ext_1_2_KHR_image_format_list &&
+      device->properties().imageViewFormatReinterpretation &&
+      std::all_of(std::begin(kMutableColorFormats), std::end(kMutableColorFormats),
+                  [&](VkFormat format) {
+                    return (OptimalTilingFeatures(format) & kColorFeatures) == kColorFeatures;
+                  });
+  mutable_color_transfers_skipped_ = 0;
+  if (REXCVAR_GET(native_mutable_edram_color32)) {
+    REXGPU_INFO("Native renderer: mutable EDRAM color32 {}", mutable_color_enabled_);
+  }
   // 20e4 needs more than unorm24; AMD has no D24S8 attachments.
   depth_formats_[uint32_t(xenos::DepthRenderTargetFormat::kD24S8)] = pick(
       {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}, kDepthFeatures);
@@ -172,9 +203,16 @@ void RenderTargets::Shutdown() {
     }
   }
   draw_framebuffers_.clear();
+  // Destroy every alias view before destroying the image it refers to.
+  for (auto& [key, target] : targets_) {
+    if (target->image_owner) {
+      DestroyTarget(*target);
+    }
+  }
   for (auto& [key, target] : targets_) {
     DestroyTarget(*target);
   }
+  mutable_color_images_.clear();
   targets_.clear();
   if (vulkan_device) {
     for (auto& [key, render_pass] : clear_render_passes_) {
@@ -217,8 +255,13 @@ RenderTarget* RenderTargets::Instance(const RenderTarget& target, uint32_t scale
              scale4 ? scale4 : scale4_);
 }
 
+RenderTarget* RenderTargets::IndependentColor(const RenderTarget& target) {
+  return Get(target.base_tiles, target.format, false, target.pitch, target.msaa, target.scale4,
+             true);
+}
+
 RenderTarget* RenderTargets::Get(uint32_t base_tiles, uint32_t format, bool depth, uint32_t pitch,
-                                 xenos::MsaaSamples msaa, uint32_t scale4) {
+                                 xenos::MsaaSamples msaa, uint32_t scale4, bool independent) {
   if (!pitch || msaa > xenos::MsaaSamples::k4X || !tile_count_) {
     return nullptr;
   }
@@ -227,7 +270,8 @@ RenderTarget* RenderTargets::Get(uint32_t base_tiles, uint32_t format, bool dept
   if (!scale4) {
     scale4 = ScaleFor(surface_key);
   }
-  const uint64_t key = surface_key | (uint64_t(scale4 & 31) << 34);
+  const uint64_t key = surface_key | (uint64_t(scale4 & 31) << 34) |
+                       (uint64_t(independent) << 39);
   auto it = targets_.find(key);
   if (it != targets_.end()) {
     return it->second.get();
@@ -261,7 +305,32 @@ RenderTarget* RenderTargets::Get(uint32_t base_tiles, uint32_t format, bool dept
   target->aspect = depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
                          : VK_IMAGE_ASPECT_COLOR_BIT;
   target->samples = VkSampleCountFlagBits(uint32_t(1) << uint32_t(msaa));
-  if (target->vk_format == VK_FORMAT_UNDEFINED || !CreateImage(*target)) {
+  const bool mutable_color = mutable_color_enabled_ && !independent && !depth &&
+                             msaa == xenos::MsaaSamples::k1X &&
+                             IsMutableColorFormat(target->vk_format);
+  // Same base, pitch, sample count and scale; omit only the format bits.
+  const uint64_t mutable_key = key & ~(uint64_t(15) << 13);
+  bool created = false;
+  if (mutable_color) {
+    auto owner = mutable_color_images_.find(mutable_key);
+    if (owner != mutable_color_images_.end()) {
+      target->image_owner = owner->second;
+      target->image = owner->second->image;
+      created = CreateTargetView(*target);
+      if (created) {
+        REXGPU_INFO("Native renderer: mutable color alias at tile {}, pitch {}, scale {}, "
+                    "format {} -> {}", base_tiles, pitch, scale4,
+                    owner->second->format, format);
+      }
+    } else if (CreateImage(*target, true)) {
+      mutable_color_images_.emplace(mutable_key, target.get());
+      created = true;
+    }
+    if (!created) {
+      DestroyTarget(*target);
+    }
+  }
+  if (!created && (target->vk_format == VK_FORMAT_UNDEFINED || !CreateImage(*target))) {
     REXGPU_ERROR("Native renderer: failed to create a {} render target (base {}, format {}, {}x{}, "
                  "{}x MSAA)",
                  depth ? "depth" : "colour", base_tiles, format, target->surface.width,
@@ -279,6 +348,50 @@ RenderTarget* RenderTargets::Get(uint32_t base_tiles, uint32_t format, bool dept
   return result;
 }
 
+void RenderTargets::NoteDepthUse(uint64_t surface_key, bool with_color) {
+  if (!depth_only_1x_enabled_) {
+    return;
+  }
+  DepthOnlyState& state = depth_only_states_[surface_key];
+  state.used = true;
+  state.with_color |= with_color;
+}
+
+void RenderTargets::NoteDepthResolve(uint64_t surface_key) {
+  if (!depth_only_1x_enabled_) {
+    return;
+  }
+  depth_only_states_[surface_key].resolved = true;
+}
+
+void RenderTargets::EndFrameDepthOnly() {
+  if (!depth_only_1x_enabled_) {
+    depth_only_states_.clear();
+    depth_only_1x_.clear();
+    return;
+  }
+  for (auto& [surface_key, state] : depth_only_states_) {
+    if (state.with_color) {
+      state.disqualified = true;
+    } else if (state.used && state.resolved && state.qualified_frames < 255) {
+      ++state.qualified_frames;
+    }
+    const bool at_1x = !state.disqualified && state.qualified_frames >= kDepthOnlyFrames;
+    if (at_1x) {
+      if (depth_only_1x_.insert(surface_key).second) {
+        REXGPU_INFO("Native renderer: depth-only surface {:016X} (a shadow map) drawn and "
+                    "resolved at 1x (native_shadow_maps_1x)",
+                    surface_key);
+      }
+    } else {
+      depth_only_1x_.erase(surface_key);
+    }
+    state.used = false;
+    state.with_color = false;
+    state.resolved = false;
+  }
+}
+
 RenderTarget* RenderTargets::Find(uint32_t base_tiles, uint32_t format, bool depth, uint32_t pitch,
                                  xenos::MsaaSamples msaa, uint32_t scale4) const {
   if (!tile_count_ || !pitch || msaa > xenos::MsaaSamples::k4X) return nullptr;
@@ -290,10 +403,8 @@ RenderTarget* RenderTargets::Find(uint32_t base_tiles, uint32_t format, bool dep
   return it == targets_.end() ? nullptr : it->second.get();
 }
 
-bool RenderTargets::CreateImage(RenderTarget& target) {
+bool RenderTargets::CreateImage(RenderTarget& target, bool mutable_color) {
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
 
   VkImageCreateInfo image_info = {};
   image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -310,13 +421,27 @@ bool RenderTargets::CreateImage(RenderTarget& target) {
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  VkImageFormatListCreateInfo formats = {};
+  if (mutable_color) {
+    formats.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    formats.viewFormatCount = uint32_t(std::size(kMutableColorFormats));
+    formats.pViewFormats = kMutableColorFormats;
+    image_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    image_info.pNext = &formats;
+  }
   if (!util::CreateDedicatedAllocationImage(vulkan_device, image_info,
                                             util::MemoryPurpose::kDeviceLocal, target.image,
                                             target.memory)) {
     return false;
   }
-  target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  target.ImageLayout() = VK_IMAGE_LAYOUT_UNDEFINED;
+  return CreateTargetView(target);
+}
 
+bool RenderTargets::CreateTargetView(RenderTarget& target) {
+  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
   VkImageViewCreateInfo view_info = {};
   view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
   view_info.image = target.image;
@@ -352,6 +477,11 @@ void RenderTargets::DestroyTarget(RenderTarget& target) {
   const VkDevice device = vulkan_device->device();
   util::DestroyAndNullHandle(dfn.vkDestroyFramebuffer, device, target.framebuffer);
   util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, target.view);
+  if (target.image_owner) {
+    target.image_owner = nullptr;
+    target.image = VK_NULL_HANDLE;
+    return;
+  }
   util::DestroyAndNullHandle(dfn.vkDestroyImage, device, target.image);
   util::DestroyAndNullHandle(dfn.vkFreeMemory, device, target.memory);
 }
@@ -410,7 +540,7 @@ void RenderTargets::Transition(CommandRecorder* command_buffer, RenderTarget& ta
   // whole target when it goes to a sampled or copy layout), then that work's
   // kind again.
   GpuKind resume = GpuKind::kCount;
-  if (target.layout != layout && submitter_->gpu_time_by_kind()) {
+  if (target.ImageLayout() != layout && submitter_->gpu_time_by_kind()) {
     const GpuKind current = submitter_->gpu_kind();
     const GpuKind layout_kind = GpuLayoutKindOf(current);
     if (layout_kind != GpuKind::kCount) {
@@ -420,7 +550,7 @@ void RenderTargets::Transition(CommandRecorder* command_buffer, RenderTarget& ta
   }
   // A new one is cleared first (as on any GPU).
   TransitionTrackedImage(submitter_->vulkan_device()->functions(), command_buffer, target.image,
-                         target.aspect, target.layout, layout);
+                         target.aspect, target.ImageLayout(), layout);
   if (resume != GpuKind::kCount) {
     submitter_->MarkGpuKind(resume);
   }
@@ -539,8 +669,8 @@ bool HostClearRect(const RenderTarget& target, const Rect& rect, VkClearRect& ou
 
 }  // namespace
 
-void RenderTargets::ClearColor(RenderTarget& target, const Rect& rect, const float color[4]) {
-  ClearColor(target, std::vector<Rect>{rect}, color);
+bool RenderTargets::ClearColor(RenderTarget& target, const Rect& rect, const float color[4]) {
+  return ClearColor(target, std::vector<Rect>{rect}, color);
 }
 
 bool RenderTargets::ClearDepthStencil(RenderTarget& target, const Rect& rect, float depth,
@@ -549,10 +679,10 @@ bool RenderTargets::ClearDepthStencil(RenderTarget& target, const Rect& rect, fl
                            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 }
 
-void RenderTargets::ClearColor(RenderTarget& target, const std::vector<Rect>& rects,
+bool RenderTargets::ClearColor(RenderTarget& target, const std::vector<Rect>& rects,
                                const float color[4]) {
   if (target.depth) {
-    return;
+    return false;
   }
   std::vector<VkClearRect> clear_rects;
   for (const Rect& rect : rects) {
@@ -562,11 +692,11 @@ void RenderTargets::ClearColor(RenderTarget& target, const std::vector<Rect>& re
     }
   }
   if (clear_rects.empty()) {
-    return;
+    return false;
   }
   CommandRecorder* command_buffer;
   if (!BeginClear(target, command_buffer, clear_rects)) {
-    return;
+    return false;
   }
   VkClearAttachment attachment = {};
   attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -577,6 +707,7 @@ void RenderTargets::ClearColor(RenderTarget& target, const std::vector<Rect>& re
   command_buffer->CmdVkClearAttachments(1, &attachment, uint32_t(clear_rects.size()),
                                         clear_rects.data());
   command_buffer->CmdVkEndRenderPass();
+  return true;
 }
 
 bool RenderTargets::ClearDepthStencil(RenderTarget& target, const std::vector<Rect>& rects,
@@ -749,6 +880,24 @@ void RenderTargets::ClaimTiles(RenderTarget& target, const Rect& rect, uint32_t 
     // Every EdramTarget is a RenderTarget, living until shutdown.
     auto& dst = static_cast<RenderTarget&>(*op.dst);
     auto& src = const_cast<RenderTarget&>(static_cast<const RenderTarget&>(*op.src));
+    if (&src != &dst && src.image && src.image == dst.image) {
+      // The claimed tiles already contain these raw cells in the shared
+      // image. Ownership still changes, but only memory ordering is needed
+      // before reading or writing through the other format's view.
+      if (auto* commands = submitter_->OpenOutsideRenderPass(RenderPassEnd::kEdram)) {
+        const VkImageLayout layout = dst.ImageLayout();
+        Transition(commands, dst, layout == VK_IMAGE_LAYOUT_UNDEFINED
+                                      ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                      : layout);
+        NoteGraphicsStateChange();
+      }
+      const uint64_t count = ++mutable_color_transfers_skipped_;
+      if (count <= 4 || !(count % 1000)) {
+        REXGPU_INFO("Native renderer: mutable color EDRAM operations skipped {} (tile {}, "
+                    "format {} -> {})", count, dst.base_tiles, src.format, dst.format);
+      }
+      continue;
+    }
     if (transfer_use_on_) {
       // What dst held from an earlier claim's transfer is replaced, what src
       // held goes on.

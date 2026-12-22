@@ -35,6 +35,22 @@ uint32_t TileHeightPixels(const EdramSurface& surface) {
   return xenos::kEdramTileHeightSamples >> uint32_t(surface.msaa >= xenos::MsaaSamples::k2X);
 }
 
+bool HasEquivalentMsaaAliasLayout(const EdramSurface& single, const EdramSurface& multi,
+                                  uint32_t tile_count) {
+  return single.msaa == xenos::MsaaSamples::k1X && multi.msaa == xenos::MsaaSamples::k4X &&
+         !single.is_64bpp && !multi.is_64bpp && single.base_tiles == multi.base_tiles &&
+         single.width && single.height && single.width == uint64_t(multi.width) * 2 &&
+         single.height == uint64_t(multi.height) * 2 && single.pitch_pixels == single.width &&
+         multi.pitch_pixels == multi.width &&
+         single.pitch_pixels < (1u << xenos::kEdramPitchPixelsBits) &&
+         PitchTiles(single) == PitchTiles(multi) &&
+         single.width % TileWidthPixels(single) == 0 &&
+         single.height % TileHeightPixels(single) == 0 &&
+         uint64_t(single.base_tiles) +
+                 uint64_t(PitchTiles(single)) * (single.height / TileHeightPixels(single)) <=
+             tile_count;
+}
+
 uint32_t TileAt(const EdramSurface& surface, uint32_t row, uint32_t column,
                 uint32_t tile_count) {
   return (surface.base_tiles + row * PitchTiles(surface) + column) % tile_count;

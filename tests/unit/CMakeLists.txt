@@ -213,6 +213,7 @@ target_sources(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/interpreter.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/position_slice.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp

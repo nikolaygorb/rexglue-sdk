@@ -46,6 +46,11 @@ REXCVAR_DEFINE_BOOL(native_resolve_direct_converting, true, "GPU",
                     "With native_resolve_memory_lazy: write supported single-sample 1x colour "
                     "resolves to RGBA16F guest memory directly from the render target")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_direct_converting_scaled, true, "GPU",
+                    "With the direct converting and scaled lazy resolve paths: write supported "
+                    "single-sample colour resolves to RGBA16F memory directly from the scaled "
+                    "render target, taking the same guest-pixel centres as the EDRAM dump.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_resolve_vector_rgba16f, true, "GPU",
                     "Use format-specific RGBA16F resolve writers with one 8-byte storage "
                     "buffer store per pixel on Intel integrated GPUs.")
@@ -53,6 +58,11 @@ REXCVAR_DEFINE_BOOL(native_resolve_vector_rgba16f, true, "GPU",
 REXCVAR_DEFINE_BOOL(native_resolve_uniform_stencil, true, "GPU",
                     "Keep only the stencil byte when every tile in a deferred depth resolve "
                     "is known to have the same stencil value.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_memory_lazy_scaled_stencil, true, "GPU",
+                    "With scaled lazy depth resolves, snapshot stencil bytes at guest pixel "
+                    "centres when no uniform stencil is known. Write depth and stencil later "
+                    "only when the guest memory is needed.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_resolve_stencil_byte_store, true, "GPU",
                     "Write one byte per invocation when taking deferred depth stencil snapshots "
@@ -89,6 +99,7 @@ enum LogReason : uint32_t {
   kLogUniformStencil = 1u << 6,
   kLogStencilByteStore = 1u << 7,
   kLogVectorRgba16f = 1u << 8,
+  kLogDirectConvertingScaled = 1u << 9,
 };
 
 struct CopyShaderCode {
@@ -535,6 +546,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform Constants {
   uint width;
   uint height;
+  uint scale4;
 } c;
 
 layout(set = 0, binding = 1) uniform utexture2D src_stencil;
@@ -546,11 +558,18 @@ layout(set = 1, binding = 0, std430) writeonly buffer Stencil {
 #endif
 };
 
+uint ReadStencil(uvec2 pixel) {
+  if (c.scale4 > 4u) {
+    pixel = ((pixel * 2u + 1u) * c.scale4 - 1u) >> 3u;
+  }
+  return texelFetch(src_stencil, ivec2(pixel), 0).r & 0xFFu;
+}
+
 void main() {
   uvec2 index = gl_GlobalInvocationID.xy;
 #ifdef STENCIL_BYTE_STORE
   if (index.x < c.width && index.y < c.height) {
-    stencil[index.y * c.width + index.x] = uint8_t(texelFetch(src_stencil, ivec2(index), 0).r);
+    stencil[index.y * c.width + index.x] = uint8_t(ReadStencil(index));
   }
 #else
   uint x = index.x << 2u;
@@ -559,7 +578,7 @@ void main() {
   }
   uint word = 0u;
   for (uint i = 0u; i < 4u; ++i) {
-    word |= (texelFetch(src_stencil, ivec2(x + i, index.y), 0).r & 0xFFu) << (i * 8u);
+    word |= ReadStencil(uvec2(x + i, index.y)) << (i * 8u);
   }
   stencil[(index.y * c.width + x) >> 2u] = word;
 #endif
@@ -569,7 +588,7 @@ void main() {
 // native_resolve_memory_lazy, depth: the cell the direct shader writes, made
 // from the texture the resolve pass drew the depth into (as the texture cache
 // holds k_24_8 / k_24_8_FLOAT: float24 already at twice the host's value) and
-// the stencil snapshot, from (0, 0) at 1x. Set 0 the texture and the
+// the stencil snapshot, from (0, 0), at the image's scale. Set 0 the texture and the
 // snapshot, set 1 the shared memory; then kDirectShaderBody.
 constexpr char kDepthWriteSource[] = R"glsl(
 layout(set = 0, binding = 0) uniform texture2D src_depth;
@@ -591,7 +610,12 @@ uint Encode20e4(float f) {
 }
 
 uint SourceCell(uvec2 pixel) {
-  float depth = texelFetch(src_depth, ivec2(pixel), 0).r;
+  uvec2 coord = pixel;
+  if (c.scale4 > 4u) {
+    coord = min(((pixel * 2u + 1u) * c.scale4 - 1u) >> 3u,
+                uvec2(c.host_max_x, c.host_max_y));
+  }
+  float depth = texelFetch(src_depth, ivec2(coord), 0).r;
   uint depth24 =
       c.format == 1u ? Encode20e4(depth) : uint(round(clamp(depth, 0.0, 1.0) * 16777215.0));
 #ifdef UNIFORM_STENCIL
@@ -613,7 +637,8 @@ uint SourceCell(uvec2 pixel) {
 // the destination format's packing (unsigned or float, no exponent bias),
 // tiled 2D address and 32-bit endian swap. A pixel an invocation, 8x8 a group.
 // The direct layout: set 0 the image, set 1 the shared memory; the constants
-// are DirectConstants' first five words, then the copy's height.
+// are DirectConstants' first five words, then the copy's height and the
+// source's scale and last host pixel.
 constexpr char kTextureWriteShader[] = R"glsl(
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -625,6 +650,9 @@ layout(push_constant) uniform Constants {
   uint dest_coordinate_info;
   uint dest_base;
   uint height;
+  uint scale4;
+  uint host_max_x;
+  uint host_max_y;
 } c;
 
 layout(set = 0, binding = 0) uniform texture2D src_color;
@@ -690,7 +718,14 @@ void main() {
   if (pixel_index.x >= width || pixel_index.y >= c.height) {
     return;
   }
-  vec4 color = texelFetch(src_color, ivec2(pixel_index), 0);
+  // The EDRAM dump chooses the host pixel at the centre of each guest pixel,
+  // with ties going to the top-left (CenterPixel). Read precisely that pixel.
+  uvec2 source_pixel = pixel_index;
+  if (c.scale4 > 4u) {
+    source_pixel = min(((pixel_index * 2u + 1u) * c.scale4 - 1u) >> 3u,
+                       uvec2(c.host_max_x, c.host_max_y));
+  }
+  vec4 color = texelFetch(src_color, ivec2(source_pixel), 0);
   // What the EDRAM cell kept of it.
 #if defined(TEXTURE_WRITE_FIXED16)
   color = round(clamp(color, -1.0, 1.0) * 32767.0) * (1.0 / 1024.0);
@@ -1703,12 +1738,13 @@ bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, RenderTarget& so
     using SourceFormat = xenos::ColorRenderTargetFormat;
     const auto source_format = SourceFormat(source.format);
     if (REXCVAR_GET(native_resolve_direct_converting) &&
+        (source.scale4 == kScale4Min || REXCVAR_GET(native_resolve_direct_converting_scaled)) &&
         dest_info.copy_dest_format == xenos::ColorFormat::k_16_16_16_16_FLOAT &&
         (source_format == SourceFormat::k_2_10_10_10_FLOAT ||
          source_format == SourceFormat::k_16_16_16_16) &&
-        source.scale4 == kScale4Min && write.width <= source.surface.width &&
-        write.height <= source.surface.height && write.width <= source.host_width &&
-        write.height <= source.host_height) {
+        write.width <= source.surface.width && write.height <= source.surface.height &&
+        ScaleSize(write.width, source.scale4) <= source.host_width &&
+        ScaleSize(write.height, source.scale4) <= source.host_height) {
       const Source* target_source = GetSource(source);
       if (target_source) {
         CommandRecorder* command_buffer =
@@ -1718,15 +1754,26 @@ bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, RenderTarget& so
         }
         render_targets_->Transition(command_buffer, source,
                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (RecordDirect(write.constants, write.groups_x, write.groups_y, target_source->set,
+        uint32_t constants[12];
+        std::memcpy(constants, write.constants, sizeof(constants));
+        constants[6] = source.scale4;
+        constants[7] = source.host_width - 1;
+        constants[8] = source.host_height - 1;
+        if (RecordDirect(constants, write.groups_x, write.groups_y, target_source->set,
                          shared_memory_set_, GetTextureWritePipeline(write), write.written_start,
                          write.written_length)) {
-          if (!(logged_ & kLogDirectConverting)) {
-            logged_ |= kLogDirectConverting;
+          const uint32_t log_bit = source.scale4 == kScale4Min ? kLogDirectConverting
+                                                               : kLogDirectConvertingScaled;
+          if (!(logged_ & log_bit)) {
+            logged_ |= log_bit;
             REXGPU_INFO(
-                "Native renderer: first direct converting resolve "
-                "(native_resolve_direct_converting): colour format {} to RGBA16F, {}x{}",
-                source.format, write.width, write.height);
+                "Native renderer: first {}direct converting resolve ({}): colour format {} "
+                "to RGBA16F, {}x{} at {:.2f}x",
+                source.scale4 == kScale4Min ? "" : "scaled ",
+                source.scale4 == kScale4Min ? "native_resolve_direct_converting"
+                                            : "native_resolve_direct_converting_scaled",
+                source.format, write.width,
+                write.height, double(source.scale4) * 0.25);
           }
           return true;
         }
@@ -1776,10 +1823,15 @@ bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, RenderTarget& so
 
 bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, VkImageView view,
                                     uint32_t view_width, uint32_t view_height, uint32_t scale4) {
-  if (!submitter_ || !write.valid || view == VK_NULL_HANDLE ||
-      !DeferredWriteFitsImage(write.width, write.height, write.converting, write.depth,
-                              view_width, view_height, scale4) ||
+  if (!submitter_ || !write.valid || write.depth || view == VK_NULL_HANDLE ||
+      !DeferredWriteFitsImage(write.width, write.height, view_width, view_height, scale4) ||
       image_source_pool_ == VK_NULL_HANDLE) {
+    return false;
+  }
+  if (scale4 > kScale4Min && write.converting &&
+      !ScaledResolveConversionPreservesSource(
+          xenos::ColorRenderTargetFormat((write.constants[0] >> 26) & 15),
+          reg::RB_COPY_DEST_INFO{.value = write.constants[2]}.copy_dest_format)) {
     return false;
   }
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
@@ -1811,7 +1863,12 @@ bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, VkImageView view
     vulkan_device->functions().vkFreeDescriptorSets(vulkan_device->device(), pool, 1, &set);
   });
   if (write.converting) {
-    return RecordDirect(write.constants, write.groups_x, write.groups_y, set, shared_memory_set_,
+    uint32_t constants[12];
+    std::memcpy(constants, write.constants, sizeof(constants));
+    constants[6] = scale4;
+    constants[7] = view_width - 1;
+    constants[8] = view_height - 1;
+    return RecordDirect(constants, write.groups_x, write.groups_y, set, shared_memory_set_,
                         GetTextureWritePipeline(write), write.written_start, write.written_length);
   }
   // The image at its scale (1x: its own size, pixel (x, y) is texel (x, y)).
@@ -1830,11 +1887,11 @@ bool ResolveMemory::ExecuteDeferred(const DeferredWrite& write, VkImageView view
 }
 
 ResolveMemory::StencilSnapshot ResolveMemory::SnapshotStencil(
-    RenderTarget& source, const DeferredWrite& write, uint32_t dest_base) {
+    RenderTarget& source, const DeferredWrite& write) {
   if (!submitter_ || !write.valid || !write.depth || !source.depth ||
-      source.samples != VK_SAMPLE_COUNT_1_BIT || source.scale4 != kScale4Min ||
-      !write.width || !write.height || write.width > source.host_width ||
-      write.height > source.host_height || (write.width & 3)) {
+      source.samples != VK_SAMPLE_COUNT_1_BIT ||
+      !DeferredWriteFitsImage(write.width, write.height, source.host_width, source.host_height,
+                              source.scale4) || (write.width & 3)) {
     return {};
   }
   if (uniform_stencil_depth_write_pipeline_ != VK_NULL_HANDLE &&
@@ -1860,6 +1917,9 @@ ResolveMemory::StencilSnapshot ResolveMemory::SnapshotStencil(
       return {VK_NULL_HANDLE, 1u + *uniform};
     }
   }
+  if (source.scale4 != kScale4Min && !REXCVAR_GET(native_resolve_memory_lazy_scaled_stencil)) {
+    return {};
+  }
   const bool byte_store = stencil_snapshot_byte_store_pipeline_ != VK_NULL_HANDLE &&
                           REXCVAR_GET(native_resolve_stencil_byte_store);
   const VkPipeline snapshot_pipeline =
@@ -1877,7 +1937,9 @@ ResolveMemory::StencilSnapshot ResolveMemory::SnapshotStencil(
   // The destination's buffer, made larger when needed (the old one released
   // after the submissions that may still read it).
   const VkDeviceSize size = VkDeviceSize(write.width) * write.height;
-  auto it = stencil_snapshots_.find(dest_base);
+  // Two deferred writes with the same range start must overlap. The resolver
+  // has consumed or superseded the previous snapshot before this call.
+  auto it = stencil_snapshots_.find(write.written_start);
   if (it == stencil_snapshots_.end() || it->second.size < size) {
     // A bounded number of destinations.
     constexpr size_t kMaxStencilSnapshots = 32;
@@ -1901,7 +1963,7 @@ ResolveMemory::StencilSnapshot ResolveMemory::SnapshotStencil(
       });
       it->second = snapshot;
     } else {
-      it = stencil_snapshots_.emplace(dest_base, snapshot).first;
+      it = stencil_snapshots_.emplace(write.written_start, snapshot).first;
     }
   }
   const VkBuffer buffer = it->second.buffer;
@@ -1952,7 +2014,7 @@ ResolveMemory::StencilSnapshot ResolveMemory::SnapshotStencil(
   VkDescriptorSet sets[2] = {target_source->set, set};
   command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, direct_layout_, 0, 2,
                                           sets, 0, nullptr);
-  uint32_t snapshot_constants[2] = {write.width, write.height};
+  uint32_t snapshot_constants[3] = {write.width, write.height, source.scale4};
   command_buffer->CmdVkPushConstants(direct_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                      sizeof(snapshot_constants), snapshot_constants);
   if (byte_store) {
@@ -1977,12 +2039,14 @@ ResolveMemory::StencilSnapshot ResolveMemory::SnapshotStencil(
 
 bool ResolveMemory::ExecuteDeferredDepth(const DeferredWrite& write, VkImageView view,
                                         uint32_t view_width, uint32_t view_height,
-                                        StencilSnapshot stencil, uint32_t first_row) {
+                                        StencilSnapshot stencil, uint32_t first_row,
+                                        uint32_t scale4) {
   const bool uniform_stencil = stencil.uniform_byte_plus_one != 0;
   const VkPipeline pipeline = uniform_stencil ? uniform_stencil_depth_write_pipeline_
                                               : depth_write_pipeline_;
   if (!submitter_ || !write.valid || !write.depth || view == VK_NULL_HANDLE ||
-      !stencil || view_width < write.width || view_height < write.height ||
+      !stencil ||
+      !DeferredWriteFitsImage(write.width, write.height, view_width, view_height, scale4) ||
       pipeline == VK_NULL_HANDLE || shared_memory_set_ == VK_NULL_HANDLE ||
       (first_row & 31) || first_row >= write.height) {
     return false;
@@ -2041,13 +2105,14 @@ bool ResolveMemory::ExecuteDeferredDepth(const DeferredWrite& write, VkImageView
   VkDescriptorSet sets[2] = {set, shared_memory_set_};
   command_buffer->CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, depth_write_layout_, 0,
                                           2, sets, 0, nullptr);
-  // The texture at 1x from (0, 0) (the snapshot's own layout needs nothing).
+  // The texture from (0, 0), sampled at guest pixel centres. The stencil
+  // snapshot is in guest pixel coordinates or one known uniform byte.
   DirectConstants direct;
   std::memcpy(&direct, write.constants, sizeof(direct));
   direct.origin_x = 0;
   direct.origin_y = first_row;
   direct.host_sample = stencil.uniform_byte_plus_one;
-  direct.scale4 = kScale4Min;
+  direct.scale4 = scale4;
   direct.host_max_x = view_width - 1;
   direct.host_max_y = view_height - 1;
   command_buffer->CmdVkPushConstants(depth_write_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,

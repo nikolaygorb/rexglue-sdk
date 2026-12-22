@@ -43,17 +43,25 @@ class DeferredResolveOriginMemo {
 // not the presence of the signed descriptor, decide whether all uses are 2D.
 struct DeferredTextureDimensions {
   uint32_t sampled_2d = 0;
+  uint32_t sampled_3d = 0;
   uint32_t other = 0;
   constexpr void Add(uint32_t slot, xenos::FetchOpDimension dimension) {
     if (slot >= 32) return;
     const uint32_t bit = uint32_t(1) << slot;
     if (dimension == xenos::FetchOpDimension::k1D || dimension == xenos::FetchOpDimension::k2D) {
       sampled_2d |= bit;
+    } else if (dimension == xenos::FetchOpDimension::k3DOrStacked) {
+      sampled_3d |= bit;
     } else {
       other |= bit;
     }
   }
-  constexpr uint32_t candidates() const { return sampled_2d & ~other; }
+  // The translator emits both 2D and 3D descriptors for stacked fetches.
+  // When the actual texture is single-layer 2D, the separate 3D binding
+  // remains the ordinary dummy. The caller verifies the real texture key.
+  constexpr uint32_t candidates(bool allow_inactive_3d = false) const {
+    return sampled_2d & ~other & (allow_inactive_3d ? UINT32_MAX : ~sampled_3d);
+  }
 };
 
 constexpr bool DeferredTextureSignsCompatible(uint8_t signs, bool compatible, bool same_format) {

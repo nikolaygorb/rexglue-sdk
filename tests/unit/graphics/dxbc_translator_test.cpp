@@ -277,3 +277,25 @@ TEST_CASE("A vertex shader's computed LOD ignores the register LOD in DXBC", "[g
   REQUIRE_FALSE(pixel_plain.empty());
   CHECK(pixel_plain != pixel_register);
 }
+
+// rexglue 5c7edef7: dst is (1, src0.y * src1.y, src0.z, src1.w), and W was taken
+// from src1.z.
+TEST_CASE("dst writes W of its second operand in DXBC", "[graphics][shader]") {
+  auto translate = [](uint32_t src1_swizzle) {
+    // exece of dst r1.___w, r0, r0.<swizzle> at slot 1, without a scalar result.
+    const uint32_t ucode[] = {
+        1 | (1 << 12),
+        uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+        0,
+        1u | (0b1000u << 16) | (uint32_t(ucode::AluScalarOpcode::kRetainPrev) << 26),
+        src1_swizzle << 8,
+        (uint32_t(ucode::AluVectorOpcode::kDst) << 24) | (0b111u << 29),
+    };
+    return TranslateDxbc(xenos::ShaderType::kPixel, ucode, std::size(ucode));
+  };
+  // Swizzles are relative to the component, two bits each: 1 is the next one.
+  const std::vector<uint8_t> plain = translate(0);
+  REQUIRE_FALSE(plain.empty());
+  CHECK(plain == translate(1u << 4));
+  CHECK(plain != translate(1u << 6));
+}

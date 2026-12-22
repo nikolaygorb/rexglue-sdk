@@ -753,7 +753,7 @@ DxbcShaderTranslator::Modification PipelineCache::GetCurrentVertexShaderModifica
   modification.vertex.interpolator_mask = interpolator_mask;
 
   auto pa_cl_clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
-  uint32_t user_clip_planes = pa_cl_clip_cntl.clip_disable ? 0 : pa_cl_clip_cntl.ucp_ena;
+  uint32_t user_clip_planes = draw_util::GetUserClipPlanes(regs);
   modification.vertex.user_clip_plane_count = rex::bit_count(user_clip_planes);
   modification.vertex.user_clip_plane_cull =
       uint32_t(user_clip_planes && pa_cl_clip_cntl.ucp_cull_only_ena);
@@ -1535,7 +1535,7 @@ bool PipelineCache::GetCurrentStateDescription(
   // TODO(boma): Investigate whether the difference is in shader arithmetic or
   // the clipper itself.
   description_out.depth_clip =
-      !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable && !REXCVAR_GET(force_depth_clamp);
+      draw_util::IsClippedByPlanes(regs) && !REXCVAR_GET(force_depth_clamp);
   bool depth_stencil_bound_and_used = false;
   if (!edram_rov_used) {
     // Depth/stencil. No stencil, always passing depth test and no depth writing

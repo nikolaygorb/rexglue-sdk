@@ -74,7 +74,8 @@ class Bindings {
   // motion_capture_buffer: the object motion capture (where the pipelines'
   // set 0 has its binding).
   bool Initialize(Submitter& submitter, Pipelines& pipelines, VkBuffer shared_memory_buffer,
-                  uint32_t shared_memory_size, VkBuffer motion_capture_buffer = VK_NULL_HANDLE);
+                  uint32_t shared_memory_size, VkBuffer motion_capture_buffer = VK_NULL_HANDLE,
+                  VkBuffer depth_bounds_buffer = VK_NULL_HANDLE);
   // The caller has waited for the GPU.
   void Shutdown();
 

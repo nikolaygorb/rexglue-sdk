@@ -356,5 +356,23 @@ enum class VirtualKey : uint16_t {
   kXInputPadRThumbDownLeft = 0x5837,
 };
 
+// Shift, Control and Alt (kMenu) of either side for the left and right ones,
+// any other key as it is.
+constexpr VirtualKey GenericModifierKey(VirtualKey key) {
+  switch (key) {
+    case VirtualKey::kLShift:
+    case VirtualKey::kRShift:
+      return VirtualKey::kShift;
+    case VirtualKey::kLControl:
+    case VirtualKey::kRControl:
+      return VirtualKey::kControl;
+    case VirtualKey::kLMenu:
+    case VirtualKey::kRMenu:
+      return VirtualKey::kMenu;
+    default:
+      return key;
+  }
+}
+
 }  // namespace ui
 }  // namespace rex

@@ -182,7 +182,13 @@ std::optional<uint8_t> EdramTarget::GetUniformStencil(const Rect& rect) const {
 }
 
 void EdramOwnership::Written(EdramTarget& target, const Rect& rect, uint32_t parts,
-                              bool stencil_keeps_value) {
+                              bool stencil_keeps_value, bool depth_only_increases) {
+  if (target.depth && (parts & kEdramPartMain)) {
+    ++target.depth_version;
+    if (!depth_only_increases) {
+      ++target.depth_lower_bound_version;
+    }
+  }
   const uint32_t edram_tile_count = tile_count();
   const uint32_t cell_parts = CellParts(target, parts);
   const bool writes_stencil = target.depth && (parts & kEdramPartStencil);
@@ -470,6 +476,10 @@ void EdramOwnership::TransferOrClear(EdramTarget& dst, const EdramTarget& src,
   // A colour destination takes the whole cell.
   const bool want_high = !dst.depth || (needed & kEdramPartMain);
   const bool want_low = !dst.depth || (needed & kEdramPartStencil);
+  if (dst.depth && want_high) {
+    ++dst.depth_version;
+    ++dst.depth_lower_bound_version;
+  }
   auto forget_stencil = [&](const std::vector<Rect>& rects, std::optional<uint8_t> value) {
     if (dst.depth && want_low && dst.uniform_stencil && value != dst.uniform_stencil->value &&
         std::any_of(rects.begin(), rects.end(), [&](const Rect& rect) {

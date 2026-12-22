@@ -77,9 +77,10 @@ struct Key {
 }
 
 // TextureCache::BindingInfoFromFetchConstant, without the logging, with the
-// default gpu_allow_invalid_fetch_constants (off).
+// default gpu_allow_invalid_fetch_constants (on).
 bool KeyFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch, Key& key) {
-  if (fetch.type != xenos::FetchConstantType::kTexture) {
+  if (fetch.type != xenos::FetchConstantType::kTexture &&
+      fetch.type != xenos::FetchConstantType::kInvalidTexture) {
     return false;
   }
   uint32_t width_minus_1, height_minus_1, depth_or_array_size_minus_1;

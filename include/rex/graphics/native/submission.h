@@ -94,6 +94,7 @@ enum class GpuKind : uint32_t {
   kSwap,
   // Scaled render-texture composition, formerly included in kOther.
   kComposite,
+  kDepthBounds,
   kOther,
   kCount,
 };
@@ -247,6 +248,11 @@ class Submitter {
   // it is that one).
   bool Await(uint64_t submission);
   bool AwaitAll();
+  // Independent host wait for a submitted copy. The regular fence timeline
+  // remains command-processor-owned and may recycle its fences concurrently.
+  bool async_waits_available() const { return async_completion_semaphore_ != VK_NULL_HANDLE; }
+  bool PrepareAsyncWait(uint64_t submission);
+  bool WaitAsync(uint64_t submission, uint64_t timeout_ns) const;
 
   // Runs fn once the submissions up to and including the current one have
   // completed: for objects referenced by recorded commands.
@@ -379,6 +385,8 @@ class Submitter {
 
   ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   std::unique_ptr<ui::vulkan::VulkanGPUCompletionTimeline> timeline_;
+  VkSemaphore async_completion_semaphore_ = VK_NULL_HANDLE;
+  PFN_vkWaitSemaphores wait_async_semaphores_ = nullptr;
 
   std::unique_ptr<CommandRecorder> recorder_;
   bool open_ = false;

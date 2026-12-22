@@ -121,7 +121,7 @@ void PipelineStorage::FlushDriverCache() {
   // What is created so far, without waiting for the rest: with a cold driver
   // cache the warm-up can outlast the session, and the exit waits briefly, so
   // waiting would save nothing and the next start would compile it all again.
-  const uint32_t pipeline_count = pipelines_->pipeline_count();
+  const uint64_t pipeline_count = pipelines_->pipeline_request_count();
   if (pipeline_count == saved_pipeline_count_) {
     return;
   }
@@ -162,7 +162,7 @@ void PipelineStorage::OnFrameEnd() {
     }
     FinishSave();
   }
-  const uint32_t pipeline_count = pipelines_->pipeline_count();
+  const uint64_t pipeline_count = pipelines_->pipeline_request_count();
   const size_t max_mib = size_t(REXCVAR_GET(native_pipeline_cache_save_max_mib));
   if (!max_mib || pipeline_count == saved_pipeline_count_ || !pipelines_->IsIdle()) {
     return;

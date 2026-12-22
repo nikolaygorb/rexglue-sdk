@@ -21,6 +21,11 @@
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
 
+REXCVAR_DEFINE_BOOL(native_merge_upload_regions, false, "GPU",
+                    "Native renderer: coalesce upload regions when both staging and guest "
+                    "addresses are adjacent. Combine with native_batch_vertex_ranges.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::graphics::native {
 
 namespace util = ui::vulkan::util;
@@ -245,6 +250,7 @@ bool NativeSharedMemory::UploadRanges(
   upload_buffer_pool_->Reclaim(submitter_->completed());
   uint64_t submission = submitter_->current();
   bool successful = true;
+  const bool merge_regions = REXCVAR_GET(native_merge_upload_regions);
   upload_regions_.clear();
   VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
   for (const std::pair<uint32_t, uint32_t>& upload_range : upload_page_ranges) {
@@ -281,10 +287,14 @@ bool NativeSharedMemory::UploadRanges(
         upload_regions_.clear();
       }
       upload_buffer_previous = upload_buffer;
-      VkBufferCopy& upload_region = upload_regions_.emplace_back();
-      upload_region.srcOffset = upload_buffer_offset;
-      upload_region.dstOffset = VkDeviceSize(upload_range_start) << page_size_log2();
-      upload_region.size = upload_buffer_size;
+      const VkDeviceSize destination_offset = VkDeviceSize(upload_range_start) << page_size_log2();
+      if (merge_regions && !upload_regions_.empty() &&
+          upload_regions_.back().srcOffset + upload_regions_.back().size == upload_buffer_offset &&
+          upload_regions_.back().dstOffset + upload_regions_.back().size == destination_offset) {
+        upload_regions_.back().size += upload_buffer_size;
+      } else {
+        upload_regions_.push_back({upload_buffer_offset, destination_offset, upload_buffer_size});
+      }
       uint32_t upload_buffer_pages = uint32_t(upload_buffer_size >> page_size_log2());
       upload_range_start += upload_buffer_pages;
       upload_range_length -= upload_buffer_pages;

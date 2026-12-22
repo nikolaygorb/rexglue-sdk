@@ -33,9 +33,8 @@ using rex::ui::VirtualKey;
 using rex::X_RESULT;  // X_ERROR_* expand to it unqualified.
 
 namespace {
-// Pointer buttons, the MnK wheel keys and side-specific modifiers.
-constexpr uint16_t kNotKeyboardLevels[] = {0x01, 0x02, 0x04, 0x05, 0x06, 0x0E, 0x0F,
-                                           0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5};
+// Pointer buttons and the MnK wheel keys.
+constexpr uint16_t kNotKeyboardLevels[] = {0x01, 0x02, 0x04, 0x05, 0x06, 0x0E, 0x0F};
 }  // namespace
 
 TEST_CASE("Only keyboard keys are keyboard levels", "[input][mnk][focus]") {
@@ -46,7 +45,8 @@ TEST_CASE("Only keyboard keys are keyboard levels", "[input][mnk][focus]") {
   CHECK_FALSE(IsPhysicalKeyboardKey(256));
   for (uint16_t key : {uint16_t('W'), uint16_t(VirtualKey::kShift), uint16_t(VirtualKey::kControl),
                        uint16_t(VirtualKey::kMenu), uint16_t(VirtualKey::kSpace),
-                       uint16_t(VirtualKey::kEscape), uint16_t(VirtualKey::kTab)}) {
+                       uint16_t(VirtualKey::kEscape), uint16_t(VirtualKey::kTab),
+                       uint16_t(VirtualKey::kLShift), uint16_t(VirtualKey::kRMenu)}) {
     CHECK(IsPhysicalKeyboardKey(key));
   }
 }
@@ -258,6 +258,42 @@ TEST_CASE("A recovered generic modifier is released by its key event", "[input][
   CHECK(f.State().gamepad.thumb_ly == 0);
   f.Key(uint16_t(VirtualKey::kShift), true);
   CHECK(f.State().gamepad.thumb_ly > 0);
+}
+
+TEST_CASE("Shift is either side and LShift one", "[input][mnk]") {
+  DriverFixture f;
+  f.Set("keybind_a", "Shift");
+  f.Set("keybind_x", "LShift");
+  f.Set("keybind_lstick_up", "Shift+W");
+  const auto left = uint16_t(VirtualKey::kLShift), right = uint16_t(VirtualKey::kRShift);
+  constexpr uint16_t kA = rex::input::X_INPUT_GAMEPAD_A, kX = rex::input::X_INPUT_GAMEPAD_X;
+  auto buttons = [&] { return uint16_t(f.State().gamepad.buttons) & (kA | kX); };
+  f.Key('W', true);
+  f.State();
+  f.Key(right, true);
+  CHECK(buttons() == kA);
+  CHECK(f.State().gamepad.thumb_ly > 0);
+  f.Key(left, true);
+  CHECK(buttons() == (kA | kX));
+  // The generic key is down until both sides are up.
+  f.Key(right, false);
+  CHECK(buttons() == (kA | kX));
+  f.Key(left, false);
+  CHECK(buttons() == 0);
+  CHECK(f.State().gamepad.thumb_ly == 0);
+}
+
+TEST_CASE("A recovered left Shift is released on its side", "[input][mnk][focus]") {
+  DriverFixture f;
+  f.Set("keybind_lstick_up", "Shift+W");
+  bool physical[256] = {};
+  physical['W'] = physical[uint16_t(VirtualKey::kShift)] =
+      physical[uint16_t(VirtualKey::kLShift)] = true;
+  f.Lose();
+  f.Regain(physical);
+  CHECK(f.State().gamepad.thumb_ly > 0);
+  f.Key(uint16_t(VirtualKey::kLShift), false);
+  CHECK(f.State().gamepad.thumb_ly == 0);
 }
 
 TEST_CASE("A recovered key let go without a key-up is released by the keyboard's state",

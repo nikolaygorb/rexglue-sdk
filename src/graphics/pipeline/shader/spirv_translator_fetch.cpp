@@ -707,7 +707,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           case 4:
             return builder_->makeUintConstant(fetch_parameters->lod);
           case 5:
-            return builder_->makeUintConstant(fetch_parameters->dimension);
+            return builder_->makeUintConstant(fetch_parameters->dimension_and_border);
         }
       }
       if (word == 2) {
@@ -1166,21 +1166,22 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     spv::Id is_texture_resolved = spv::NoResult;
     if (REXCVAR_GET(draw_resolution_scaled_texture_offsets) &&
         (draw_resolution_scale4_x_ > 4 || draw_resolution_scale4_y_ > 4)) {
-      // Load textures_resolved from system constants.
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTexturesResolutionScaled));
-      spv::Id textures_resolved = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
-      // Check if this texture is resolved:
-      // (textures_resolved >> fetch_constant_index) & 1
-      assert_true(fetch_constant_index < 32);
-      is_texture_resolved = builder_->createBinOp(
-          spv::OpINotEqual, type_bool_,
-          builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, textures_resolved,
-                                builder_->makeUintConstant(UINT32_C(1) << fetch_constant_index)),
-          const_uint_0_);
+      if (texture_formats.scaled_slots & fetch_mask) {
+        is_texture_resolved = builder_->makeBoolConstant((texture_formats.scaled_mask & fetch_mask) != 0);
+      } else {
+        // Load textures_resolved from system constants.
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTexturesResolutionScaled));
+        spv::Id textures_resolved = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+        is_texture_resolved = builder_->createBinOp(
+            spv::OpINotEqual, type_bool_,
+            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, textures_resolved,
+                                  builder_->makeUintConstant(fetch_mask)),
+            const_uint_0_);
+      }
     }
 
     // Scale the size for resolution-scaled textures.
@@ -3109,6 +3110,12 @@ void SpirvShaderTranslator::SampleTexture(spv::Builder::TextureParameters& textu
 
 spv::Id SpirvShaderTranslator::LoadStackedLayerWrap(uint32_t fetch_constant_index) {
   assert_true(fetch_constant_index < 32);
+  const auto& formats =
+      static_cast<const SpirvShader::SpirvTranslation&>(current_translation()).texture_formats();
+  if (is_pixel_shader() && formats.draw_state_known) {
+    return builder_->makeBoolConstant((formats.draw_stacked_layer_wrap &
+                                       (UINT32_C(1) << fetch_constant_index)) != 0);
+  }
   id_vector_temp_.clear();
   id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTexturesStackedLayerWrap));
   spv::Id textures_stacked_layer_wrap = builder_->createLoad(

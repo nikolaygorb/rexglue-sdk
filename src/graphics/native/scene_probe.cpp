@@ -312,7 +312,7 @@ bool NativeCommandProcessor::ProcessSceneFrameMarker(const title::SceneMarker& m
             view && color->id != view->color_id && color->format != view->color_format) {
           RenderTarget* original = render_targets_.Find(color_info.color_base, view->color_format, false,
                                                         surface.surface_pitch, surface.msaa_samples);
-          if (original && original->id == view->color_id && original->layout != VK_IMAGE_LAYOUT_UNDEFINED)
+          if (original && original->id == view->color_id && original->ImageLayout() != VK_IMAGE_LAYOUT_UNDEFINED)
             scene_color = original;
         }
         scene_frames_->Retain(*scene_color, *depth);
@@ -394,7 +394,7 @@ bool NativeCommandProcessor::ExportSceneTarget(RenderTarget& source, uint32_t wi
                                                const std::filesystem::path& path) {
   // Owned synchronous debug copy, not an async lease of mutable EDRAM.
   if (!width || !height || width > source.surface.width || height > source.surface.height ||
-      source.layout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
+      source.ImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED) return false;
   if (!scene_resolve_pass_) {
     auto pass = std::make_unique<ResolvePass>();
     if (!pass->Initialize(submitter_, render_targets_)) return false;

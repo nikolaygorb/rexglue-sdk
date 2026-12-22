@@ -440,7 +440,7 @@ bool SceneFrames::SnapshotOpaque(RenderTarget& color) {
   if (!submitter_ || !pending_valid_ || retained_ || opaque_taken_) return false;
   opaque_taken_ = true;  // One boundary per frame, also when the copy fails.
   if (color.depth || color.scale4 != pending_.scale4 ||
-      color.layout == VK_IMAGE_LAYOUT_UNDEFINED || pending_.origin_x + pending_.width > color.host_width ||
+      color.ImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED || pending_.origin_x + pending_.width > color.host_width ||
       pending_.origin_y + pending_.height > color.host_height) return Reject("opaque-source");
   // Grows only: a smaller view (letterbox steps) uses its corner, no GPU wait.
   if (opaque_.host_width < pending_.width || opaque_.host_height < pending_.height) {
@@ -489,7 +489,7 @@ bool SceneFrames::Retain(RenderTarget& color, RenderTarget& depth) {
       depth.id != pending_.depth_id ? "retain-source-id" :
       color.depth || !depth.depth ? "retain-source-type" :
       color.scale4 != pending_.scale4 || depth.scale4 != pending_.scale4 ? "retain-scale" :
-      color.layout == VK_IMAGE_LAYOUT_UNDEFINED || depth.layout == VK_IMAGE_LAYOUT_UNDEFINED ? "retain-undefined-layout" :
+      color.ImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED || depth.ImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED ? "retain-undefined-layout" :
       pending_.origin_x + pending_.width > color.host_width || pending_.origin_x + pending_.width > depth.host_width ||
       pending_.origin_y + pending_.height > color.host_height ||
       pending_.origin_y + pending_.height > depth.host_height ? "retain-source-extent" : nullptr;
@@ -1135,7 +1135,7 @@ bool SceneFrames::SnapshotHudless(RenderTarget& color, uint32_t guest_width, uin
   if (!submitter_ || !fg_building_.retained || fg_building_.hudless) return false;
   const uint32_t width = ScaleSize(guest_width, color.scale4), height = ScaleSize(guest_height, color.scale4);
   const char* skip = color.depth ? "hudless-target-format" :
-      color.layout == VK_IMAGE_LAYOUT_UNDEFINED ? "hudless-undefined" :
+      color.ImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED ? "hudless-undefined" :
       !width || !height || width > color.host_width || height > color.host_height ? "hudless-extent" : nullptr;
   if (skip) { ++fg_skips_; fg_skip_reason_ = skip; ++fg_skip_reasons_[skip]; return false; }
   if (hudless_.host_width != width || hudless_.host_height != height) {

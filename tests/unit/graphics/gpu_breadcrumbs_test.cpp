@@ -93,10 +93,14 @@ TEST_CASE("GPU breadcrumb trail is read whole while the CP keeps recording", "[g
   // A reader (device loss on another thread) never gets an entry mixing two
   // records: every field of a record derives from its sequence here.
   auto trail = std::make_unique<rex::ui::GpuBreadcrumbTrail>();
-  std::atomic<bool> done{false};
+  std::atomic<bool> started{false}, done{false};
   std::atomic<uint32_t> torn{0}, read{0};
   std::thread reader([&] {
-    while (!done.load(std::memory_order_acquire)) {
+    started.store(true, std::memory_order_release);
+    // The last pass begins after the writer is done, so it always finds entries,
+    // even if this thread had no time to run while the writer did.
+    for (bool last_pass = false; !last_pass;) {
+      last_pass = done.load(std::memory_order_acquire);
       const uint32_t last = trail->Last();
       // The newest, and the oldest still kept, which the writer overwrites next.
       const uint32_t oldest = last - uint32_t(rex::ui::GpuBreadcrumbTrail::kCapacity) + 1;
@@ -112,6 +116,9 @@ TEST_CASE("GPU breadcrumb trail is read whole while the CP keeps recording", "[g
       }
     }
   });
+  while (!started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
   uint32_t misnumbered = 0;
   for (uint32_t i = 1; i <= 200000; ++i) {
     rex::ui::GpuBreadcrumb entry;

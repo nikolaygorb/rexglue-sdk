@@ -37,6 +37,7 @@ if(WIN32)
         ${PROJECT_SOURCE_DIR}/tests/unit/graphics/d3d11_test_cvars.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/position_slice.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
@@ -60,6 +61,7 @@ if(REXGLUE_USE_VULKAN)
         ${PROJECT_SOURCE_DIR}/tests/unit/graphics/d3d11_test_cvars.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/position_slice.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp

@@ -24,6 +24,7 @@
 #include <rex/graphics/native/bindings.h>
 #include <rex/graphics/native/composite.h>
 #include <rex/graphics/native/deferred_texture.h>
+#include <rex/graphics/native/depth_bounds.h>
 #include <rex/graphics/native/draw_state.h>
 #include <rex/graphics/native/memexport.h>
 #include <rex/graphics/native/object_motion.h>
@@ -39,6 +40,7 @@
 #include <rex/graphics/native/shared_memory.h>
 #include <rex/graphics/native/submission.h>
 #include <rex/graphics/native/texture_cache.h>
+#include <rex/graphics/native/twin_draws.h>
 #include <rex/graphics/null_command_processor.h>
 #include <rex/graphics/util/draw_extent_estimator.h>
 #include <rex/graphics/vulkan/query_pool.h>
@@ -107,6 +109,7 @@ class NativeCommandProcessor : public NullCommandProcessor {
   bool CanDeferResolveReadbacks() const override { return true; }
   void CompleteDeferredReadbacks(const ResolveFetch* fetches, size_t count,
                                  std::vector<const uint8_t*>& data_out) override;
+  bool QueueDeferredReadbackCompletion(const ResolveFetch* fetches, size_t count) override;
 
   // vulkan_submit_on_primary_buffer_end: what the game sent so far goes to the
   // GPU at the end of each of its command buffers, not only at the swap.
@@ -154,9 +157,20 @@ class NativeCommandProcessor : public NullCommandProcessor {
     kDrawLogLodZero = 1u << 11,
     kDrawLogGeometryLodZero = 1u << 12,
     kDrawLogBlendTextureFormatShader = 1u << 13,
-    kDrawLogDepthClear1x = 1u << 14,
+    kDrawLogDepthClear = 1u << 14,
     kDrawLogFetchParameters = 1u << 15,
     kDrawLogBlendFetchParameters = 1u << 16,
+    kDrawLogScaledLodZero = 1u << 17,
+    kDrawLogScaledFetchParameters = 1u << 18,
+    kDrawLogScaledGeometryLodZero = 1u << 19,
+    kDrawLogScaledViewMask = 1u << 20,
+    kDrawLogTextureDrawState = 1u << 21,
+    kDrawLogDetailedGeometry = 1u << 22,
+    kDrawLogDetailedThreeSlotGeometry = 1u << 23,
+    kDrawLogDepthTextureVariant = 1u << 24,
+    kDrawLogDepthBoundsVariant = 1u << 25,
+    kDrawLogDepthClearFloat24 = 1u << 26,
+    kDrawLogMsaaTextureVariant = 1u << 27,
   };
   void LogDrawOnce(uint32_t reason_bit, const char* message);
 
@@ -172,8 +186,19 @@ class NativeCommandProcessor : public NullCommandProcessor {
                          const Rect color_claims[xenos::kMaxColorRenderTargets],
                          uint32_t color_mask, RenderTarget* depth_target, const Rect& depth_claim,
                          reg::RB_DEPTHCONTROL depth_control, uint32_t draw_scale4);
+  bool TryClearDepthQuad(const RegisterFile& regs, const Shader& vertex_shader,
+                         const IndexBufferInfo* indices, RenderTarget& target, const Rect& scissor,
+                         reg::RB_DEPTHCONTROL depth, bool depth_float24_convert);
   struct FastClearStats {
     uint64_t redirected = 0;
+    uint64_t quads = 0;
+    uint64_t quad_query_counts = 0;
+    uint64_t quad_candidates = 0;
+    uint64_t quad_state = 0;
+    uint64_t quad_geometry = 0;
+    uint64_t quad_destination = 0;
+    uint32_t quad_survey = 0;
+    std::array<uint64_t, 32> quad_survey_keys{};
     // Of them, with colour.
     uint64_t colour_redirected = 0;
     // Not redirected: no surface at the full pitch yet; colour not constant,
@@ -203,7 +228,7 @@ class NativeCommandProcessor : public NullCommandProcessor {
   void ShutdownModules();
   bool TryClearDepthRectangle(const RegisterFile& regs, const Shader& vertex_shader,
                               RenderTarget& target, const Rect& scissor, const Rect& claim,
-                              reg::RB_DEPTHCONTROL depth);
+                              reg::RB_DEPTHCONTROL depth, bool depth_float24_convert);
   bool ExportSceneTarget(RenderTarget& target, uint32_t width, uint32_t height,
                          const std::filesystem::path& path);
   bool ProcessSceneFrameMarker(const title::SceneMarker& marker);
@@ -282,6 +307,11 @@ class NativeCommandProcessor : public NullCommandProcessor {
   PipelineStorage pipeline_storage_;
   Bindings bindings_;
   RenderTargets render_targets_;
+  DepthBounds depth_bounds_;
+  // native_twin_draw_culling.
+  TwinDraws twin_draws_;
+  // A draw's twin signature, gathered before one hash.
+  std::vector<uint8_t> twin_signature_bytes_;
   // Destroy scene copies and cached source views before RenderTargets and
   // Submitter even if the owner skips an explicit ShutdownContext.
   std::unique_ptr<ResolvePass> scene_resolve_pass_;
@@ -312,6 +342,17 @@ class NativeCommandProcessor : public NullCommandProcessor {
     kScaledFetchCount,
   };
   std::array<uint64_t, kScaledFetchCount> scaled_fetch_counts_{};
+  enum DirectResolve : uint32_t {
+    kDirectResolveBound,
+    kDirectResolveColor32,
+    kDirectResolveCoverage,
+    kDirectResolveExtent,
+    kDirectResolveSwizzle,
+    kDirectResolveFormat,
+    kDirectResolveView,
+    kDirectResolveCount,
+  };
+  std::array<uint64_t, kDirectResolveCount> direct_resolve_counts_{};
   // Reasons whose first case was logged with its values.
   uint32_t scaled_fetch_logged_ = 0;
   void CountScaledFetch(ScaledFetch reason) {
@@ -349,6 +390,8 @@ class NativeCommandProcessor : public NullCommandProcessor {
   const void* defer_vertex_shader_ = nullptr;
   const void* defer_pixel_shader_ = nullptr;
   uint32_t defer_shader_mask_ = 0;
+  uint32_t defer_shader_inactive_3d_mask_ = 0;
+  bool logged_deferred_stacked_resolve_ = false;
   struct DeferredFetchMemo {
     uint64_t serial = UINT64_MAX;
     bool candidate = false;
@@ -400,6 +443,15 @@ class NativeCommandProcessor : public NullCommandProcessor {
     VIZQueryHandle viz;
   };
   std::deque<PendingQueryResolve> query_resolves_in_flight_;
+  // A proven always-passing clear has a known sample count. Retire that
+  // contribution only after the submission containing the clear completes,
+  // just as for an actual host occlusion query.
+  struct PendingClearQueryResolve {
+    uint64_t submission;
+    ReportHandle report_handle;
+    uint64_t guest_samples;
+  };
+  std::deque<PendingClearQueryResolve> clear_query_resolves_in_flight_;
   vulkan::VulkanQueryPool::ResolveBatch query_resolve_batch_;
   // Closes the open query (before the draws' render pass ends) and records
   // the copies of the closed ones (before a submission).
@@ -422,6 +474,9 @@ class NativeCommandProcessor : public NullCommandProcessor {
   VkBuffer BindVIZPredicate(VkDeviceSize& offset_out);
   std::vector<std::pair<uint32_t, uint32_t>> readback_ranges_;
   std::vector<const uint8_t*> readback_data_;
+  // Only the first submission after handing off a readback gets the small
+  // draw limit. Further submissions use the normal limit.
+  uint64_t readback_first_submission_ = 0;
   Present present_;
   bool context_ready_ = false;
   // The draw resolution scale in quarters (4 = 1x, 6 = 1.5x; both axes),
@@ -560,6 +615,17 @@ class NativeCommandProcessor : public NullCommandProcessor {
   uint64_t stats_vertex_range_batches_ = 0;
   uint64_t stats_scaled_view_lookups_ = 0;
   uint64_t stats_scaled_view_computed_ = 0;
+  uint64_t stats_exact_texture_variant_candidates_ = 0;
+  uint64_t stats_exact_texture_variant_draws_ = 0;
+  uint64_t stats_exact_pipeline_memo_requests_ = 0;
+  uint64_t stats_exact_pipeline_memo_hits_ = 0;
+  uint64_t stats_detailed_geometry_candidates_ = 0;
+  uint64_t stats_detailed_geometry_draws_ = 0;
+  uint64_t stats_depth_texture_candidates_ = 0;
+  uint64_t stats_depth_texture_draws_ = 0;
+  uint64_t stats_depth_texture_dynamic_fetch_draws_ = 0;
+  uint64_t stats_depth_bounds_candidates_ = 0;
+  uint64_t stats_depth_bounds_draws_ = 0;
   // Textures of 1 MiB and more that resolves overlap, per
   // ComputeScaledRenderTextureView computation (memo hits not counted): 0 / 1 /
   // 2 / 3+ placed pieces, covered by one piece, covered only by several
@@ -567,6 +633,9 @@ class NativeCommandProcessor : public NullCommandProcessor {
   std::array<uint64_t, 6> stats_large_coverage_{};
   // native_scaled_newest_resolve_covers: its first use logged.
   bool logged_newest_resolve_covers_ = false;
+  bool logged_full_scaled_fp16_ = false;
+  bool logged_full_scaled_eager_depth_ = false;
+  bool logged_deferred_aliased_depth_ = false;
   bool bound_dynamic_state_valid_ = false;
   DynamicState bound_dynamic_state_ = {};
   // The last draw's render targets from the surface registers and the colour
@@ -624,7 +693,17 @@ class NativeCommandProcessor : public NullCommandProcessor {
     VkPipeline pipeline = VK_NULL_HANDLE;
   };
   PipelineMemo pipeline_memo_;
-  uint32_t texture_format_pipeline_budget_[2] = {64, 256};
+  // Exact-state, detailed geometry, depth-only and depth-bounds pipelines
+  // are requested independently, sometimes for the same draw.
+  std::array<PipelineMemo, 4> exact_pipeline_memos_{};
+  uint32_t texture_format_pipeline_budget_[2] = {64, 512};
+  uint32_t texture_scaled_view_pipeline_budget_[2] = {64, 448};
+  uint32_t detailed_geometry_pipeline_budget_ = 512;
+  uint32_t depth_texture_pipeline_budget_ = 96;
+  uint32_t depth_bounds_pipeline_budget_ = 96;
+  // Since they were last logged.
+  uint32_t recycled_texture_variants_ = 0;
+  uint32_t recycled_texture_variant_pipelines_ = 0;
   // The views and samplers of the draw being recorded.
   DrawTextures draw_textures_;
 

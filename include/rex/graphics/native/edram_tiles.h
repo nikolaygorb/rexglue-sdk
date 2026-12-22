@@ -47,6 +47,11 @@ uint32_t PitchTiles(const EdramSurface& surface);
 uint32_t TileWidthPixels(const EdramSurface& surface);
 uint32_t TileHeightPixels(const EdramSurface& surface);
 
+// A 32-bit 1x / 4x pair whose tile coordinates match globally. The 4x sample
+// interleave may be applied directly to pixel coordinates without tile lookup.
+bool HasEquivalentMsaaAliasLayout(const EdramSurface& single, const EdramSurface& multi,
+                                  uint32_t tile_count);
+
 // Tile index (0 .. tile_count - 1, the EDRAM wraps) of row / column of the
 // surface.
 uint32_t TileAt(const EdramSurface& surface, uint32_t row, uint32_t column,

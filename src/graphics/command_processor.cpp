@@ -1403,7 +1403,62 @@ std::pair<uint32_t, uint32_t> CommandProcessor::ResolveReadCallback(
   return {uint32_t(unwatch_start), uint32_t(unwatch_end - unwatch_start)};
 }
 
-void CommandProcessor::ProcessResolveFetchesNow() {
+void CommandProcessor::SampleResolveBacklog(bool at_wait_reg_mem) {
+  uint64_t primary_bytes = 0, indirect_bytes = 0, packets = 0;
+  auto count_packets = [&](const uint8_t* data, uint32_t capacity, uint32_t offset,
+                           uint32_t remaining) {
+    while (remaining >= sizeof(uint32_t)) {
+      uint32_t word;
+      std::memcpy(&word, data + offset, sizeof(word));
+      word = rex::byte_swap(word);
+      const uint32_t type = word >> 30;
+      const uint32_t bytes = word == 0 || type == 2 ? 4 :
+                             type == 1 ? 12 : (((word >> 16) & 0x3FFF) + 2) * 4;
+      if (bytes > remaining) {
+        break;
+      }
+      packets += word != 0 && type != 2;
+      remaining -= bytes;
+      offset = (offset + bytes) % capacity;
+    }
+  };
+  uint32_t primary_offset = read_ptr_index_ * sizeof(uint32_t);
+  for (const ResolveBacklogReader* active = resolve_backlog_reader_; active;
+       active = active->parent) {
+    const auto& reader = active->reader;
+    if (active->primary) {
+      primary_offset = reader.read_offset();
+      continue;
+    }
+    // Indirect buffers are linear, represented by a full ring whose write
+    // offset is zero. At entry, before consuming the first packet, all bytes
+    // are still pending; after wrap, none are.
+    const uint32_t bytes = active->first_packet ? reader.capacity() : reader.read_count();
+    indirect_bytes += bytes;
+    count_packets(reader.buffer(), reader.capacity(), reader.read_offset(), bytes);
+  }
+  const uint32_t write_index = write_ptr_index_.load(std::memory_order_acquire);
+  if (primary_buffer_size_ && write_index != 0xBAADF00D &&
+      write_index < primary_buffer_size_ / sizeof(uint32_t) &&
+      primary_offset < primary_buffer_size_) {
+    const uint32_t write_offset = write_index * sizeof(uint32_t);
+    const uint32_t bytes = (write_offset + primary_buffer_size_ - primary_offset) %
+                           primary_buffer_size_;
+    primary_bytes = bytes;
+    count_packets(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_,
+                  primary_offset, bytes);
+  }
+  auto& stats = resolve_backlog_stats_;
+  ++stats.batches;
+  stats.empty += !primary_bytes && !indirect_bytes;
+  stats.at_wait_reg_mem += at_wait_reg_mem;
+  stats.primary_bytes += primary_bytes;
+  stats.indirect_bytes += indirect_bytes;
+  stats.packets += packets;
+  stats.max_bytes = std::max(stats.max_bytes, primary_bytes + indirect_bytes);
+}
+
+void CommandProcessor::ProcessResolveFetchesNow(bool at_wait_reg_mem) {
   resolve_fetch_requested_.store(false, std::memory_order_relaxed);
   resolve_fetch_batch_.clear();
   resolve_fetch_deferred_batch_.clear();
@@ -1419,10 +1474,18 @@ void CommandProcessor::ProcessResolveFetchesNow() {
   if (resolve_fetch_batch_.empty() && resolve_fetch_deferred_batch_.empty()) {
     return;
   }
+  if (frame_stats_enabled_) {
+    SampleResolveBacklog(at_wait_reg_mem);
+  }
 
   // Deferred copies (readback_resolve_full_deferred) were recorded at their
   // resolves: only waited for. One without its copy any more is copied back
   // the usual way.
+  if (resolve_fetch_batch_.empty() && !resolve_fetch_deferred_batch_.empty() &&
+      QueueDeferredReadbackCompletion(resolve_fetch_deferred_batch_.data(),
+                                      resolve_fetch_deferred_batch_.size())) {
+    resolve_fetch_deferred_batch_.clear();
+  }
   if (!resolve_fetch_deferred_batch_.empty()) {
     CompleteDeferredReadbacks(resolve_fetch_deferred_batch_.data(),
                               resolve_fetch_deferred_batch_.size(),
@@ -1450,6 +1513,27 @@ void CommandProcessor::ProcessResolveFetchesNow() {
                         resolve_fetch_data_);
   }
 
+  if (resolve_fetch_deferred_batch_.empty()) {
+    FinishResolveFetches(resolve_fetch_batch_.data(), resolve_fetch_batch_.size(),
+                         resolve_fetch_data_);
+  } else {
+    // Keep synchronous overlapping destinations completed atomically in the
+    // same order as before, with the read watch and fetch list locked once.
+    resolve_fetch_data_.resize(resolve_fetch_batch_.size(), nullptr);
+    resolve_fetch_deferred_batch_.insert(resolve_fetch_deferred_batch_.end(),
+                                         resolve_fetch_batch_.begin(), resolve_fetch_batch_.end());
+    resolve_fetch_deferred_data_.insert(resolve_fetch_deferred_data_.end(),
+                                        resolve_fetch_data_.begin(), resolve_fetch_data_.end());
+    FinishResolveFetches(resolve_fetch_deferred_batch_.data(),
+                         resolve_fetch_deferred_batch_.size(), resolve_fetch_deferred_data_);
+  }
+}
+
+void CommandProcessor::FinishResolveFetches(const ResolveFetch* fetches, size_t count,
+                                            const std::vector<const uint8_t*>& data) {
+  if (!count) {
+    return;
+  }
   {
     // The global critical region guards the read watch state the copy checks.
     auto global_lock = rex::thread::global_critical_region::AcquireDirect();
@@ -1462,7 +1546,8 @@ void CommandProcessor::ProcessResolveFetchesNow() {
       }
       if (!it->cancelled && data) {
         for (ResolveDestination& destination : resolve_destinations_) {
-          if (destination.address != done.address || destination.length != done.length) {
+          if (destination.address != done.address || destination.length != done.length ||
+              destination.fetch_serial != done.serial) {
             continue;
           }
           if (done.deferred) {
@@ -1477,12 +1562,8 @@ void CommandProcessor::ProcessResolveFetchesNow() {
       }
       resolve_fetches_.erase(it);
     };
-    for (size_t i = 0; i < resolve_fetch_deferred_batch_.size(); ++i) {
-      finish(resolve_fetch_deferred_batch_[i], resolve_fetch_deferred_data_[i]);
-    }
-    for (size_t i = 0; i < resolve_fetch_batch_.size(); ++i) {
-      finish(resolve_fetch_batch_[i],
-             i < resolve_fetch_data_.size() ? resolve_fetch_data_[i] : nullptr);
+    for (size_t i = 0; i < count; ++i) {
+      finish(fetches[i], i < data.size() ? data[i] : nullptr);
     }
   }
   resolve_fetch_cv_.notify_all();
@@ -1747,6 +1828,8 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
+  ResolveBacklogReader backlog_reader{reader, resolve_backlog_reader_, true};
+  resolve_backlog_reader_ = &backlog_reader;
   plain_register_ranges_ = REXCVAR_GET(gpu_plain_register_ranges);
 
   // The guest polls the read pointer write-back to see how much ring space it
@@ -1787,6 +1870,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   } while (remaining && worker_running_.load(std::memory_order_relaxed));
 
   OnPrimaryBufferEnd();
+  resolve_backlog_reader_ = backlog_reader.parent;
 
   // During shutdown, report only the packets we actually consumed.
   return worker_running_.load(std::memory_order_relaxed)
@@ -1820,8 +1904,11 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   // Execute commands!
   memory::RingBuffer reader(data, count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
+  ResolveBacklogReader backlog_reader{reader, resolve_backlog_reader_, false};
+  resolve_backlog_reader_ = &backlog_reader;
   do {
     ProcessResolveFetches();
+    backlog_reader.first_packet = false;
     if (!ExecutePacket(&reader)) {
       // Return up a level if we encounter a bad packet.
       REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
@@ -1829,6 +1916,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       break;
     }
   } while (reader.read_count() && worker_running_.load(std::memory_order_relaxed));
+  resolve_backlog_reader_ = backlog_reader.parent;
 
   if (survey) {
     const uint64_t ticks = rex::chrono::Clock::QueryHostTickCount() - survey_start_tick;
@@ -2692,10 +2780,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG(memory::RingBuffer* reader, u
         ReturnFromWait();
         // The memory may be written by a guest thread that is waiting for a
         // resolve to be copied back.
-        ProcessResolveFetches();
+        ProcessResolveFetches(true);
       } else {
         rex::thread::MaybeYield();
-        ProcessResolveFetches();
+        ProcessResolveFetches(true);
       }
       // Short-circuited exit, also from a short poll (wait below 0x100, which
       // spins): a title spinning on one must not hold up shutdown or an

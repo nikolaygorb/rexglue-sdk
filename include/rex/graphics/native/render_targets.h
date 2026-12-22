@@ -65,11 +65,18 @@ struct RenderTarget : EdramTarget {
   VkDeviceMemory memory = VK_NULL_HANDLE;
   // All aspects (attachment, copies).
   VkImageView view = VK_NULL_HANDLE;
-  VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Compatible 32-bit colour surfaces may share the image and its layout.
+  // Only the owner holds the allocation. Each surface owns its own view.
+  RenderTarget* image_owner = nullptr;
+  VkImageLayout& ImageLayout() { return image_owner ? image_owner->image_layout_ : image_layout_; }
+  VkImageLayout ImageLayout() const { return image_owner ? image_owner->image_layout_ : image_layout_; }
   // For clears: a framebuffer with only this attachment.
   VkFramebuffer framebuffer = VK_NULL_HANDLE;
 
   Rect guest_rect() const { return {0, 0, int32_t(surface.width), int32_t(surface.height)}; }
+
+ private:
+  VkImageLayout image_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
 class RenderTargets {
@@ -81,7 +88,8 @@ class RenderTargets {
   ~RenderTargets();
 
   // scale4: every surface's resolution scale in quarters (kScale4Min = 1x).
-  bool Initialize(Submitter& submitter, uint32_t tile_count, uint32_t scale4 = kScale4Min);
+  bool Initialize(Submitter& submitter, uint32_t tile_count, uint32_t scale4 = kScale4Min,
+                  bool allow_mutable_color = true);
   void Shutdown();
 
   uint32_t tile_count() const { return tile_count_; }
@@ -97,6 +105,9 @@ class RenderTargets {
                      xenos::MsaaSamples msaa, uint32_t scale4 = 0) const;
   // The same surface at another scale (0: the cache's), created on first use.
   RenderTarget* Instance(const RenderTarget& target, uint32_t scale4);
+  // A separate image of a logical surface, for a draw that needs two
+  // different formats of the same EDRAM layout simultaneously.
+  RenderTarget* IndependentColor(const RenderTarget& target);
 
   // Scene render scale (temporal upscaling, native_scene_upscale): while the
   // scene interval is open, surfaces marked as the scene's are drawn and
@@ -121,7 +132,32 @@ class RenderTargets {
     scene_interval_ = false;
   }
   uint32_t ScaleFor(uint64_t surface_key) const {
-    return scene_interval_ && IsScene(surface_key) ? scene_scale4_ : scale4_;
+    if (scene_interval_ && IsScene(surface_key)) {
+      return scene_scale4_;
+    }
+    return IsDepthOnly1x(surface_key) ? kScale4Min : scale4_;
+  }
+
+  // Shadow maps at 1x (native_shadow_maps_1x): a single-sampled depth surface
+  // only ever drawn without colour targets and resolved (a shadow map) is
+  // drawn and resolved at 1x, the guest's own resolution, in its own image
+  // (EDRAM ownership moves content between a surface's images as between
+  // aliased surfaces). Learned per surface over kDepthOnlyFrames frames and
+  // applied only at a frame's end (EndFrameDepthOnly), so a frame's draws and
+  // resolves agree; a draw with colour targets ends it for the session.
+  void SetDepthOnly1x(bool enabled) {
+    depth_only_1x_enabled_ = enabled && scale4_ != kScale4Min;
+    if (!depth_only_1x_enabled_) {
+      depth_only_states_.clear();
+      depth_only_1x_.clear();
+    }
+  }
+  bool depth_only_1x_enabled() const { return depth_only_1x_enabled_; }
+  void NoteDepthUse(uint64_t surface_key, bool with_color);
+  void NoteDepthResolve(uint64_t surface_key);
+  void EndFrameDepthOnly();
+  bool IsDepthOnly1x(uint64_t surface_key) const {
+    return !depth_only_1x_.empty() && depth_only_1x_.count(surface_key) != 0;
   }
 
   // Before a draw or resolve uses `rect` (guest pixels) of the target: makes
@@ -195,9 +231,9 @@ class RenderTargets {
 
   // Into the submitter's open command buffer; `rect` in guest pixels, clipped
   // to the surface.
-  void ClearColor(RenderTarget& target, const Rect& rect, const float color[4]);
+  bool ClearColor(RenderTarget& target, const Rect& rect, const float color[4]);
   bool ClearDepthStencil(RenderTarget& target, const Rect& rect, float depth, uint32_t stencil);
-  void ClearColor(RenderTarget& target, const std::vector<Rect>& rects, const float color[4]);
+  bool ClearColor(RenderTarget& target, const std::vector<Rect>& rects, const float color[4]);
   // `aspects`: depth, stencil or both.
   bool ClearDepthStencil(RenderTarget& target, const std::vector<Rect>& rects, float depth,
                          uint32_t stencil, VkImageAspectFlags aspects);
@@ -223,8 +259,9 @@ class RenderTargets {
 
  private:
   RenderTarget* Get(uint32_t base_tiles, uint32_t format, bool depth, uint32_t pitch,
-                    xenos::MsaaSamples msaa, uint32_t scale4);
-  bool CreateImage(RenderTarget& target);
+                    xenos::MsaaSamples msaa, uint32_t scale4, bool independent = false);
+  bool CreateImage(RenderTarget& target, bool mutable_color = false);
+  bool CreateTargetView(RenderTarget& target);
   void DestroyTarget(RenderTarget& target);
   // Claim without native_log_transfer_use's notes.
   void ClaimTiles(RenderTarget& target, const Rect& rect, uint32_t overwrite, ClaimCaller caller);
@@ -241,9 +278,24 @@ class RenderTargets {
   mutable std::unordered_map<VkFormat, VkFormatFeatureFlags> format_features_;
 
   std::unordered_map<uint64_t, std::unique_ptr<RenderTarget>> targets_;
+  std::unordered_map<uint64_t, RenderTarget*> mutable_color_images_;
+  bool mutable_color_enabled_ = false;
+  uint64_t mutable_color_transfers_skipped_ = 0;
   uint32_t scene_scale4_ = 0;
   bool scene_interval_ = false;
   std::unordered_set<uint64_t> scene_surfaces_;
+  // native_shadow_maps_1x.
+  static constexpr uint8_t kDepthOnlyFrames = 2;
+  struct DepthOnlyState {
+    uint8_t qualified_frames = 0;
+    bool used = false;
+    bool with_color = false;
+    bool resolved = false;
+    bool disqualified = false;
+  };
+  bool depth_only_1x_enabled_ = false;
+  std::unordered_map<uint64_t, DepthOnlyState> depth_only_states_;
+  std::unordered_set<uint64_t> depth_only_1x_;
   uint64_t next_target_id_ = 1;
   EdramOwnership edram_;
   // Null when the transfer pipelines can't be set up (contents don't move

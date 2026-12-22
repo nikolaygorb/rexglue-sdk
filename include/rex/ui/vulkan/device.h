@@ -195,6 +195,9 @@ class VulkanDevice {
     // Xenos shaders are translated to.
 
     bool subgroupVote = false;
+    bool subgroupComputeArithmetic = false;
+    // Optional quad-uniform fragment control flow for native depth rejection.
+    bool shaderQuadControl = false;
 
     // VK_EXT_shader_demote_to_helper_invocation (#277, promoted to 1.3)
 

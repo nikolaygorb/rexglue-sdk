@@ -6,6 +6,15 @@ image instead of recording a second image-to-image copy. Guest-memory resolve
 writes and the resolver's present/fallback images remain in place. This does
 not enable the incomplete `native_sample_resolved_images` debugging mode.
 
+At scales above 1, `native_bind_full_scaled_resolve` samples eligible complete exact-size
+resolve images directly. `native_bind_full_scaled_resolve_color32` is enabled by default and
+extends this path to RGB10A2 and R32F colour images. Format, extent, coverage and swizzle must
+be compatible with the bound texture. The resolver owns these images independently of the
+EDRAM render targets. Physically padded render targets still need a separate resolve image
+when their logical sampled extent cannot be represented by the view. `native_mutable_edram_color32`
+allows compatible single-sample EDRAM colour formats to share an image with per-format views and
+one tracked layout, where supported by the device. Simultaneous attachments use independent images.
+
 The first path accepts origin, complete-image, single-sample, exact-format
 colour copies without exponent conversion. The destination must be a resident
 single-layer 2D texture with no mips or replacement, exact dimensions, matching

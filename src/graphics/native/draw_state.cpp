@@ -175,11 +175,11 @@ bool GetPipelineState(const RegisterFile& regs, const PipelineStateInput& input,
       state.front_face = VK_FRONT_FACE_CLOCKWISE;
     }
   }
-  // The host clamps depth instead of clipping it with CLIP_DISABLE (or
-  // force_depth_clamp).
+  // The host clamps depth instead of clipping it with CLIP_DISABLE, for a
+  // rectangle list, or with force_depth_clamp.
   state.depth_clamp =
       uint8_t(caps.depth_clamp &&
-              (regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable || input.depth_clamp_requested));
+              (!draw_util::IsClippedByPlanes(regs) || input.depth_clamp_requested));
   state.rasterizer_discard = uint8_t(input.rasterizer_discard);
 
   // Depth and stencil.

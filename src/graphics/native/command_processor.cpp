@@ -9,6 +9,7 @@
  */
 
 #include <rex/graphics/native/command_processor.h>
+#include <rex/graphics/native/clear_quad.h>
 #include <rex/graphics/native/deferred_texture.h>
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 #include <rex/graphics/native/system_constants.h>
 #include <rex/graphics/pipeline/shader/interpreter.h>
 #include <rex/graphics/pipeline/texture/info.h>
+#include <rex/graphics/pipeline/texture/replacement.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/util/pipeline_wait.h>
@@ -104,6 +106,11 @@ REXCVAR_DEFINE_BOOL(native_defer_full_resolve_loads, true, "GPU",
                     "Keeps dirty data and eager fallback; disabled for the context after "
                     "memexport. Off: every such texture loaded from memory")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_defer_stacked_resolve_loads, true, "GPU",
+                    "With native_defer_full_resolve_loads, allow a single-layer 2D texture "
+                    "covered by a resolve to skip its ordinary load when the shader also "
+                    "has an inactive 3D descriptor for the same fetch.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(native_scaled_newest_resolve_covers, true, "GPU",
                     "Native renderer at a resolution scale: when the newest resolve over a "
                     "sampled texture alone covers the whole of it (same layout and format), "
@@ -114,8 +121,22 @@ REXCVAR_DEFINE_BOOL(native_scaled_newest_resolve_covers, true, "GPU",
                     "composite over the texture loaded from memory")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_bind_full_scaled_resolve, true, "GPU",
-                    "At 2x, sample full, exact-size RGBA8 and float depth resolve images "
+                    "Above 1x, sample full, exact-size RGBA8 and float depth resolve images "
                     "directly when one image covers the whole view.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_bind_full_scaled_resolve_fp16, true, "GPU",
+                    "With native_bind_full_scaled_resolve, also sample complete exact-size "
+                    "RGBA16F resolve images directly, without copying them into a composite.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_bind_full_scaled_resolve_eager_depth, true, "GPU",
+                    "With native_bind_full_scaled_resolve, also bypass a complete R32 depth "
+                    "composite in the eager texture path when mismatching resolves prevent "
+                    "guest-memory load deferral.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_defer_aliased_depth_resolve_loads, true, "GPU",
+                    "With full resolve load deferral and direct eager depth views, defer the "
+                    "ordinary texture load when a complete D24S8 resolve determines all sampled "
+                    "texels despite an overlapping resolve of a different format.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_batch_vertex_ranges, false, "GPU",
                     "Experimental Native vertex uploads: request all vertex and pixel shader "
@@ -141,6 +162,20 @@ REXCVAR_DEFINE_BOOL(native_fast_clear_redirect, true, "GPU",
                     "the full pitch that share its EDRAM tiles, so the 4x surfaces take no "
                     "tiles and no copies go back and forth (COGBox)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_fast_clear_quads, true, "GPU",
+                    "Native renderer: replace proven depth/stencil rectangle-list and indexed "
+                    "quad draws with native clears, including full-pitch EDRAM aliases and "
+                    "exact occlusion contributions. Experimental.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_bind_full_scaled_resolve_color32, true, "GPU",
+                    "Native renderer: bind exact-size complete scaled R32F color and RGB10A2 "
+                    "resolve images directly, avoiding a redundant composite draw. Experimental.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_resolve_memory_lazy_readback, true, "GPU",
+                    "Allow native_resolve_memory_lazy with CPU resolve readback enabled. "
+                    "Materialize the exact pending guest-memory writes before staging any "
+                    "readback, including the first access to a watched destination.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_keep_render_pass, true, "GPU",
                     "Native renderer: a draw writing some of the render targets of the open "
                     "render pass stays in it, the others attached unwritten (as the SDK's "
@@ -149,6 +184,10 @@ REXCVAR_DEFINE_BOOL(native_keep_render_pass, true, "GPU",
 REXCVAR_DEFINE_BOOL(native_fast_depth_clear_1x, true, "GPU",
                     "Use native depth and stencil clears for proven full-coverage depth-only "
                     "rectangle draws on integrated GPUs at 1x.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_fast_depth_clear_scaled, true, "GPU",
+                    "Use the proven depth-only rectangle clear path at scales above 1x "
+                    "when the scaled viewport and scissor also prove full host-pixel coverage.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_specialize_unsigned_texture_shaders, true, "GPU",
                     "On integrated GPUs, specialize eligible pixel shaders for large draws without "
@@ -163,6 +202,25 @@ REXCVAR_DEFINE_BOOL(native_specialize_texture_formats, true, "GPU",
 REXCVAR_DEFINE_BOOL(native_specialize_texture_formats_2x, true, "GPU",
                     "Also specialize exact texture formats, signs and guest sizes on integrated "
                     "GPUs at 2x, keeping the resolved-texture mask and derivatives dynamic.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_formats_scaled, true, "GPU",
+                    "Specialize exact texture formats, signs and guest sizes on integrated GPUs "
+                    "at resolution scales above 1x, keeping the scaled-texture mask and "
+                    "derivatives dynamic.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_formats_msaa, true, "GPU",
+                    "Include large color-only multisampled post-processing draws in exact "
+                    "texture specialization on integrated GPUs, preserving the original "
+                    "sample count and derivatives.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_scaled_view_mask, true, "GPU",
+                    "On integrated GPUs, refine eligible full-screen and geometry "
+                    "variants after resolving the actual scaled texture views. Build the exact "
+                    "mask in the background while using the ordinary variant.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_draw_state, true, "GPU",
+                    "On integrated GPUs, specialize eligible texture variants for the exact "
+                    "fragment system flags, alpha-to-mask and stacked texture wrapping of the draw.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_specialize_texture_formats_geometry, false, "GPU",
                     "Include repeated geometry draws with depth, stencil or multiple color "
@@ -181,9 +239,61 @@ REXCVAR_DEFINE_BOOL(native_specialize_texture_fetch_parameters, true, "GPU",
                     "Include exact guest layer, exponent and LOD parameters in selected "
                     "native fragment shader variants on integrated GPUs at 1x.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_fetch_parameters_scaled, true, "GPU",
+                    "Include exact guest fetch parameters in selected full-screen and "
+                    "stacked-texture geometry variants at resolution scales above 1x.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_multitexture_geometry, true, "GPU",
+                    "Refine large geometry draws using at least four texture slots, or long "
+                    "shaders with at least three, with exact guest texture sizes and fetch "
+                    "parameters in a separate variant budget.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_depth_only, true, "GPU",
+                    "Specialize texture formats, guest fetch parameters and exact draw state "
+                    "for large single-sample depth-only geometry on integrated GPUs, with a "
+                    "separate shader and pipeline budget.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_depth_bounds_pretest, true, "GPU",
+                    "Conservatively reject fully occluded quads in qualified expensive "
+                    "depth-biased native draws on integrated GPUs with shader quad control. "
+                    "Uses immutable bounds of the current D32 depth surface.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_depth_bounds_monotone_reuse, true, "GPU",
+                    "Reuse conservative depth bounds within a frame after proven "
+                    "Greater/GreaterEqual depth writes. Refresh after other depth writes.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_twin_draw_culling, false, "GPU",
+                    "Native renderer: a draw repeating the geometry of an earlier draw of the "
+                    "frame that passed no sample (a deferred renderer's second geometry pass, "
+                    "the vertex shaders compared by their position computation) is skipped on "
+                    "the GPU (occlusion query, conditional rendering) where the depth only "
+                    "grew in between and nothing else can let it pass. Exact; pauses itself "
+                    "where the queries don't pay off. Experimental: costs CPU in every draw.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_shadow_maps_1x, false, "GPU",
+                    "Native renderer, at a resolution scale above 1: shadow maps (depth "
+                    "surfaces only ever drawn without colour and resolved) are drawn and "
+                    "resolved at 1x, the game's own shadow resolution, instead of at the "
+                    "scale. Much faster on weak GPUs; shadow edges as on the console instead "
+                    "of finer. Learned over a few frames; not with temporal upscaling.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(native_twin_draw_group, 8, "GPU",
+                     "Native renderer, native_twin_draw_culling: earlier draws counted by one "
+                     "occlusion query (a query costs about a small draw on Intel iGPUs).")
+    .range(1, 64)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_recycle_texture_variants, true, "GPU",
+                    "Reclaim the longest unused runtime texture format shader variants after GPU "
+                    "completion, a few at a time, when their shader or pipeline budgets run out.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_specialize_texture_lod_zero, true, "GPU",
                     "Use explicit LOD 0 in qualified single-mip texture samples on integrated "
                     "GPUs at 1x.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_specialize_texture_lod_zero_scaled, true, "GPU",
+                    "Also use qualified explicit LOD 0 variants in full-screen and eligible "
+                    "geometry passes at resolution scales above 1x on integrated GPUs, including "
+                    "single-mip scaled resolves.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(native_specialize_texture_lod_zero_geometry, true, "GPU",
                     "Include repeated geometry draws when texture format geometry and LOD-zero "
@@ -284,6 +394,8 @@ bool NativeCommandProcessor::SetupContext() {
   defer_disabled_by_memexport_ = false;
   defer_vertex_shader_ = defer_pixel_shader_ = nullptr;
   defer_shader_mask_ = 0;
+  defer_shader_inactive_3d_mask_ = 0;
+  logged_deferred_stacked_resolve_ = false;
   deferred_fetch_memos_.fill({});
   scaled_view_memos_.fill({});
   deferred_stats_ = {};
@@ -343,14 +455,21 @@ bool NativeCommandProcessor::SetupContext() {
   }
   shaders_.SetMotionCapture(object_motion_ != nullptr);
   pipelines_.SetMotionCaptureBinding(object_motion_ != nullptr);
+  if (integrated_gpu_ && !SceneFramesEnabled() && !object_motion_ &&
+      depth_bounds_.Initialize(submitter_)) {
+    REXGPU_INFO("Native renderer: conservative depth bounds initialized (8x8 tiles)");
+  }
+  pipelines_.SetDepthBoundsBinding(depth_bounds_.buffer() != VK_NULL_HANDLE);
   if (!shared_memory_->Initialize(submitter_) || !primitive_processor_->Initialize(submitter_) ||
       !texture_cache_->Initialize() ||
       !shaders_.Initialize(vulkan_device, scale4_) ||
       !pipelines_.Initialize(submitter_) ||
       !bindings_.Initialize(submitter_, pipelines_, shared_memory_->buffer(),
                             SharedMemory::kBufferSize,
-                            object_motion_ ? object_motion_->buffer() : VK_NULL_HANDLE) ||
-      !render_targets_.Initialize(submitter_, xenos::kEdramTileCount, scale4_) ||
+                            object_motion_ ? object_motion_->buffer() : VK_NULL_HANDLE,
+                            depth_bounds_.buffer()) ||
+      !render_targets_.Initialize(submitter_, xenos::kEdramTileCount, scale4_,
+                                  !SceneFramesEnabled() && !object_motion_) ||
       !resolver_.Initialize(submitter_, render_targets_, shared_memory_.get()) ||
       !composites_.Initialize(submitter_, render_targets_) ||
       !present_.Initialize(submitter_)) {
@@ -377,6 +496,12 @@ bool NativeCommandProcessor::SetupContext() {
       [this](uint32_t start, uint32_t length) { resolver_.FlushDeferredWrites(start, length); });
   pipeline_storage_.Initialize(shaders_, pipelines_);
   memexport_readback_.Initialize(submitter_, *shared_memory_, readback_, *memory_);
+  // Twin draw culling: occlusion queries and conditional rendering of its own
+  // (not with temporal scene consumers, which keep their scene draws as is).
+  if (!SceneFramesEnabled() && !object_motion_ &&
+      twin_draws_.Initialize(submitter_, *shared_memory_)) {
+    REXGPU_INFO("Native renderer: twin draw culling initialized (conditional rendering)");
+  }
   // Occlusion queries: closed before the draws' render pass ends, copied for
   // the CPU at the end of their submission.
   submitter_.SetBeforeEndRenderPass([this]() { OnDrawRenderPassEnding(); });
@@ -392,6 +517,7 @@ bool NativeCommandProcessor::SetupContext() {
 
 void NativeCommandProcessor::ShutdownModules() {
   // Everything recorded is submitted and done before anything is destroyed.
+  readback_.WaitForAsyncReadbacks();
   submitter_.AwaitAll();
   if (present_deferred_presenter_) {
     // Its queued steps have run on the submission thread.
@@ -400,6 +526,7 @@ void NativeCommandProcessor::ShutdownModules() {
     present_deferred_presenter_ = nullptr;
   }
   query_resolves_in_flight_.clear();
+  clear_query_resolves_in_flight_.clear();
   active_query_index_ = UINT32_MAX;
   active_query_generation_ = 0;
   query_pool_.reset();
@@ -434,6 +561,9 @@ void NativeCommandProcessor::ShutdownModules() {
     shared_memory_->SetDeferredGpuWriteHandler(nullptr);
   }
   resolver_.Shutdown();
+  depth_bounds_.Shutdown();
+  // Before the shared memory, whose global watch it holds.
+  twin_draws_.Shutdown();
   render_targets_.Shutdown();
   bindings_.Shutdown();
   pipelines_.Shutdown();
@@ -461,11 +591,19 @@ void NativeCommandProcessor::ShutdownContext() {
   frames_in_flight_.clear();
   completed_frame_ = 0;
   frame_draws_recorded_ = 0;
+  readback_first_submission_ = 0;
   frame_used_pending_pipeline_ = false;
   incomplete_frames_held_ = false;
   draw_logged_ = 0;
   texture_format_pipeline_budget_[0] = 64;
-  texture_format_pipeline_budget_[1] = 256;
+  texture_format_pipeline_budget_[1] = 512;
+  texture_scaled_view_pipeline_budget_[0] = 64;
+  texture_scaled_view_pipeline_budget_[1] = 448;
+  detailed_geometry_pipeline_budget_ = 512;
+  depth_texture_pipeline_budget_ = 96;
+  depth_bounds_pipeline_budget_ = 96;
+  recycled_texture_variants_ = 0;
+  recycled_texture_variant_pipelines_ = 0;
   bound_serial_ = UINT64_MAX;
   bound_pipeline_ = VK_NULL_HANDLE;
   bound_dynamic_state_valid_ = false;
@@ -554,6 +692,7 @@ void NativeCommandProcessor::InitializeTrace() {
   // Cached CPU data must be read again during the captured frame. Data the
   // GPU wrote (resolves and memory exports) is not in guest RAM: save its
   // current bytes before any packets of the new frame can overwrite them.
+  resolver_.FlushAllDeferredWrites();
   shared_memory_->PrepareForTraceDownload();
   const auto& ranges = shared_memory_->trace_download_ranges();
   std::vector<const uint8_t*> data;
@@ -635,6 +774,7 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
   submitter_.TakeGpuKindNs(gpu_kind_ns, gpu_kind_marks_dropped);
   Submitter::Counters submitter_counters = submitter_.TakeCounters();
   const auto readback_counters = readback_.TakeCounters();
+  const auto resolve_backlog = TakeResolveBacklogStats();
   if (submitter_.gpu_time_by_operation()) {
     const auto rows = submitter_.gpu_operations().Take();
     for (const auto& line : submitter_.gpu_operations().Format(
@@ -742,6 +882,65 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
         double(submitter_counters.thread_wait_ticks) * ms_per_tick / frames,
         double(stats_scaled_view_lookups_) / frames,
         double(stats_scaled_view_computed_) / frames, resolver_.texture_count());
+    if (stats_exact_texture_variant_candidates_) {
+      detail += fmt::format("; exact texture variants a frame {:.1f} of {:.1f} candidates",
+                            double(stats_exact_texture_variant_draws_) / frames,
+                            double(stats_exact_texture_variant_candidates_) / frames);
+    }
+    if (stats_exact_pipeline_memo_requests_) {
+      detail += fmt::format("; exact pipeline memo a frame {:.1f} of {:.1f} requests",
+                            double(stats_exact_pipeline_memo_hits_) / frames,
+                            double(stats_exact_pipeline_memo_requests_) / frames);
+    }
+    if (stats_detailed_geometry_candidates_ || stats_exact_texture_variant_candidates_) {
+      detail += fmt::format(
+          "; detailed geometry variants a frame {:.1f} of {:.1f} candidates; "
+          "geometry variant budgets remaining (modules/pipelines): ordinary {}/{}, "
+          "exact {}/{}, detailed {}/{}",
+          double(stats_detailed_geometry_draws_) / frames,
+          double(stats_detailed_geometry_candidates_) / frames,
+          shaders_.texture_format_budget(false, true), texture_format_pipeline_budget_[1],
+          shaders_.texture_format_budget(true, true), texture_scaled_view_pipeline_budget_[1],
+          shaders_.detailed_geometry_budget(), detailed_geometry_pipeline_budget_);
+    }
+    if (stats_depth_texture_candidates_) {
+      detail += fmt::format(
+          "; depth-only texture variants a frame {:.1f} of {:.1f} candidates, "
+          "dynamic fetch {:.1f}, budget remaining {}/{}",
+          double(stats_depth_texture_draws_) / frames,
+          double(stats_depth_texture_candidates_) / frames,
+          double(stats_depth_texture_dynamic_fetch_draws_) / frames,
+          shaders_.depth_texture_budget(), depth_texture_pipeline_budget_);
+    }
+    if (stats_depth_bounds_candidates_) {
+      detail += fmt::format(
+          "; depth bounds variants a frame {:.1f} of {:.1f} candidates, "
+          "snapshots {:.1f}, monotone reuses {:.1f}, budget remaining {}/{}",
+          double(stats_depth_bounds_draws_) / frames,
+          double(stats_depth_bounds_candidates_) / frames,
+          double(depth_bounds_.TakeBuildCount()) / frames,
+          double(depth_bounds_.TakeMonotoneReuseCount()) / frames,
+          shaders_.depth_bounds_budget(), depth_bounds_pipeline_budget_);
+    }
+    if (twin_draws_.initialized()) {
+      const TwinDraws::Stats twin = twin_draws_.TakeStats();
+      if (twin.signatures) {
+        const double learning = double(std::max<uint64_t>(twin.learning_frames, 1));
+        detail += fmt::format(
+            "; twin draws a frame: signatures {:.1f}, sources {:.1f}, twins {:.1f}, groups "
+            "{:.1f}, under a predicate {:.1f}; of the frames checked: groups {:.1f} (no sample "
+            "{:.1f}), skipped {:.1f}; paused frames {}; a learning frame ({}) misses: "
+            "signature {:.1f}, depth target {:.1f}, depth version {:.1f}, compare {:.1f}, "
+            "memory {:.1f}",
+            double(twin.signatures) / frames, double(twin.sources) / frames,
+            double(twin.matched) / frames, double(twin.groups) / frames,
+            double(twin.predicated) / frames, double(twin.checked_groups) / frames,
+            double(twin.zero_groups) / frames, double(twin.skipped) / frames,
+            twin.paused_frames, twin.learning_frames, double(twin.miss_signature) / learning,
+            double(twin.miss_depth_target) / learning, double(twin.miss_depth_version) / learning,
+            double(twin.miss_compare) / learning, double(twin.miss_memory) / learning);
+      }
+    }
     detail += fmt::format(
         "; vertex ranges a frame: total {:.1f}, individual requests {:.1f}, batches {:.1f}",
         double(stats_vertex_ranges_) / frames, double(stats_vertex_range_requests_) / frames,
@@ -759,6 +958,35 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
         double(readback_counters.cached_ranges) / frames,
         double(readback_counters.allocations) / frames,
         double(readback_counters.copy_bytes) / (1048576.0 * frames));
+    detail += fmt::format("; deferred readback storage: {} buffers, {:.2f} MiB, budget fallbacks {:.1f} a frame",
+                          readback_counters.deferred_buffer_count,
+                          double(readback_counters.deferred_allocated_bytes) / 1048576.0,
+                          double(readback_counters.deferred_budget_fallbacks) / frames);
+    if (resolve_backlog.batches) {
+      const double batches = double(resolve_backlog.batches);
+      detail += fmt::format(
+          "; resolve fetch backlog: batches {}, empty {}, at WAIT_REG_MEM {}, "
+          "primary bytes {:.0f}, indirect bytes {:.0f}, packets {:.1f} per batch, max bytes {}",
+          resolve_backlog.batches, resolve_backlog.empty, resolve_backlog.at_wait_reg_mem,
+          double(resolve_backlog.primary_bytes) / batches,
+          double(resolve_backlog.indirect_bytes) / batches,
+          double(resolve_backlog.packets) / batches, resolve_backlog.max_bytes);
+    }
+    if (readback_counters.async_batches || readback_counters.async_overlap_waits) {
+      detail += fmt::format(
+          "; off-CP readback a frame: batches {:.1f}, wait ms {:.2f}, overlap waits {:.1f}",
+          double(readback_counters.async_batches) / frames,
+          double(readback_counters.async_wait_ticks) * ms_per_tick / frames,
+          double(readback_counters.async_overlap_waits) / frames);
+    }
+    if (fast_clear_stats_.quad_candidates) {
+      detail += fmt::format(
+          "; indexed clear quads total: candidates {}, state {}, geometry {}, destination {}, "
+          "cleared {}, exact query contributions {}",
+          fast_clear_stats_.quad_candidates, fast_clear_stats_.quad_state,
+          fast_clear_stats_.quad_geometry, fast_clear_stats_.quad_destination,
+          fast_clear_stats_.quads, fast_clear_stats_.quad_query_counts);
+    }
     if (stats_submission_splits_) {
       detail += fmt::format("; submissions ended for vulkan_submission_draw_limit a frame {:.1f}",
                             double(stats_submission_splits_) / frames);
@@ -821,6 +1049,14 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
             double(resolve_stats.lazy_flushed_age) / frames,
             double(resolve_stats.lazy_written_at_once) / frames,
             double(resolve_stats.lazy_lost) / frames);
+        if (resolve_stats.lazy_scaled_converting || resolve_stats.lazy_scaled_depth ||
+            resolve_stats.lazy_scaled_depth_buffered) {
+          detail += fmt::format("; scaled resolve memory snapshots a frame: converting {:.1f}, "
+                                "uniform-stencil depth {:.1f}, buffered-stencil depth {:.1f}",
+                                double(resolve_stats.lazy_scaled_converting) / frames,
+                                double(resolve_stats.lazy_scaled_depth) / frames,
+                                double(resolve_stats.lazy_scaled_depth_buffered) / frames);
+        }
       }
       if (texture_cache_->resolve_image_sharing_enabled()) {
         const auto sharing = texture_cache_->TakeResolveSharingStats();
@@ -930,6 +1166,17 @@ void NativeCommandProcessor::CollectRendererFrameCounters(RendererFrameCounters&
   stats_vertex_range_batches_ = 0;
   stats_scaled_view_lookups_ = 0;
   stats_scaled_view_computed_ = 0;
+  stats_exact_texture_variant_candidates_ = 0;
+  stats_exact_texture_variant_draws_ = 0;
+  stats_exact_pipeline_memo_requests_ = 0;
+  stats_exact_pipeline_memo_hits_ = 0;
+  stats_detailed_geometry_candidates_ = 0;
+  stats_detailed_geometry_draws_ = 0;
+  stats_depth_texture_candidates_ = 0;
+  stats_depth_texture_draws_ = 0;
+  stats_depth_texture_dynamic_fetch_draws_ = 0;
+  stats_depth_bounds_candidates_ = 0;
+  stats_depth_bounds_draws_ = 0;
   stats_large_coverage_ = {};
   deferred_stats_ = {};
   stats_submission_splits_ = 0;
@@ -1044,6 +1291,13 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   pipeline_storage_.OnFrameEnd();
   memexport_readback_.EndFrame(frame_ + 1);
   readback_.EndFrame(frame_ + 1);
+  // The submission above ended the render pass and with it any twin group.
+  twin_draws_.EndFrame(frame_end_submission);
+  // native_shadow_maps_1x: learned surfaces change scale between frames only
+  // (not with temporal scene consumers, which have a scene scale of their own).
+  render_targets_.EndFrameDepthOnly();
+  render_targets_.SetDepthOnly1x(REXCVAR_GET(native_shadow_maps_1x) && !SceneFramesEnabled() &&
+                                 !scene_frames_);
   if (render_targets_.scale4() != kScale4Min && (frame_ + 1) % 300 == 0) {
     LogScaledFetchSummary();
   }
@@ -1055,7 +1309,35 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   shared_memory_->AdvanceHotPageFrame();
   ++frame_;
   frame_draws_recorded_ = 0;
-  primitive_processor_->BeginFrame(frame_ + 1, CompletedFrame());
+  const uint64_t completed_frame = CompletedFrame();
+  if (integrated_gpu_ && REXCVAR_GET(native_recycle_texture_variants) && frame_ % 4 == 0) {
+    const uint32_t pipeline_budgets[5][2] = {
+        {texture_format_pipeline_budget_[0], texture_format_pipeline_budget_[1]},
+        {texture_scaled_view_pipeline_budget_[0], texture_scaled_view_pipeline_budget_[1]},
+        {0, detailed_geometry_pipeline_budget_},
+        {0, depth_texture_pipeline_budget_},
+        {0, depth_bounds_pipeline_budget_}};
+    uint32_t retired_pipelines = 0;
+    const uint32_t retired = shaders_.ReclaimTextureFormatVariants(
+        completed_frame, pipelines_, pipeline_budgets, retired_pipelines);
+    if (retired) {
+      // Vulkan may reuse freed module and pipeline handles. The ordinary draw
+      // memo must not return a pipeline that was just erased from the cache.
+      pipeline_memo_ = {};
+      exact_pipeline_memos_ = {};
+      bound_pipeline_ = VK_NULL_HANDLE;
+      recycled_texture_variants_ += retired;
+      recycled_texture_variant_pipelines_ += retired_pipelines;
+    }
+    if (recycled_texture_variants_ && frame_ % 1800 == 0) {
+      REXGPU_INFO("Native renderer: reclaimed {} unused texture variants and {} pipelines in the "
+                  "last 1800 frames",
+                  recycled_texture_variants_, recycled_texture_variant_pipelines_);
+      recycled_texture_variants_ = 0;
+      recycled_texture_variant_pipelines_ = 0;
+    }
+  }
+  primitive_processor_->BeginFrame(frame_ + 1, completed_frame);
 }
 
 void NativeCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
@@ -1472,16 +1754,28 @@ VkImageView NativeCommandProcessor::ComputeScaledRenderTextureView(
     ++stats_large_coverage_[std::min<size_t>(composite_pieces_.size(), 3)];
     if (covered) ++stats_large_coverage_[covered_by_union ? 5 : 4];
   }
-  if (composite_pieces_.size() == 1 && !any_mismatch && !any_not_placed && all_hosts_valid) {
+  bool single_piece_covers = false;
+  if (composite_pieces_.size() == 1 && all_hosts_valid) {
     const auto& piece = composite_pieces_.front();
     const Rect destination{piece.dest_x, piece.dest_y,
                            piece.dest_x + piece.source.right - piece.source.left,
                            piece.dest_y + piece.source.bottom - piece.source.top};
-    full_coverage = DeferredSingleResolveCovers(piece.source, destination, width, height,
-                                               piece.texture->host_width, piece.texture->host_height,
-                                               scale4);
+    single_piece_covers = DeferredSingleResolveCovers(
+        piece.source, destination, width, height, piece.texture->host_width,
+        piece.texture->host_height, scale4);
+    full_coverage = single_piece_covers && !any_mismatch && !any_not_placed;
   }
-  if (full_only && !full_coverage) {
+  // The eager path selects the same single D24S8 piece even when another
+  // format overlaps it. A direct, exact-size view of that piece has no
+  // dependency on the ordinary base texture. Only allow the metadata-only
+  // path if the same direct view can actually be prepared below.
+  const bool aliased_depth = !full_coverage && single_piece_covers && covered &&
+                             bound.format == VK_FORMAT_R32_SFLOAT &&
+                             REXCVAR_GET(native_bind_full_scaled_resolve_eager_depth);
+  const bool defer_aliased_depth = aliased_depth && any_mismatch && !any_not_placed &&
+                                   !texture_replacement::GetIndex() &&
+                                   REXCVAR_GET(native_defer_aliased_depth_resolve_loads);
+  if (full_only && !full_coverage && !defer_aliased_depth) {
     // Never form a composite which reads an uninitialized/stale ordinary base.
     // The eager retry may use the existing, more general partial/union path.
     return VK_NULL_HANDLE;
@@ -1493,7 +1787,11 @@ VkImageView NativeCommandProcessor::ComputeScaledRenderTextureView(
     return VK_NULL_HANDLE;
   }
   const uint32_t host_swizzle = texture_cache_->GetActiveTextureHostSwizzle(fetch_constant);
-  if (full_coverage && scale4 == 2 * kScale4Min && REXCVAR_GET(native_bind_full_scaled_resolve)) {
+  if (frame_stats_enabled() && !full_coverage && !aliased_depth) {
+    ++direct_resolve_counts_[kDirectResolveCoverage];
+  }
+  if ((full_coverage || aliased_depth) && scale4 > kScale4Min &&
+      REXCVAR_GET(native_bind_full_scaled_resolve)) {
     const Composites::Piece& piece = composite_pieces_.front();
     ResolvedTexture& texture = *piece.texture;
     // The usual composite would copy every texel at the same coordinate
@@ -1503,12 +1801,27 @@ VkImageView NativeCommandProcessor::ComputeScaledRenderTextureView(
     // them back with the fetch's swizzle (GetSampledView, as the composite's
     // copy does), which needs view swizzles.
     const bool view_swizzles = submitter_.vulkan_device()->properties().imageViewFormatSwizzle;
-    if (piece.source == Rect{0, 0, int32_t(width), int32_t(height)} &&
-        texture.host_width == ScaleSize(width, scale4) &&
-        texture.host_height == ScaleSize(height, scale4) &&
-        (!texture.red_blue_swapped || view_swizzles) &&
-        (bound.format == VK_FORMAT_R8G8B8A8_UNORM ||
-         (bound.format == VK_FORMAT_R32_SFLOAT && texture.from_depth))) {
+    const bool direct_fp16 = bound.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+                             !texture.from_depth &&
+                             REXCVAR_GET(native_bind_full_scaled_resolve_fp16);
+    const bool direct_depth = bound.format == VK_FORMAT_R32_SFLOAT && texture.from_depth &&
+                              (!aliased_depth || texture.source_format ==
+                                                     uint32_t(xenos::DepthRenderTargetFormat::kD24S8));
+    // RGB10A2 is a normalized format with exact float round trips. For R32F
+    // color the single channel must remain red (a composite with R/B swap
+    // would discard the blue output). The layout, format, extent and newest
+    // resolve's coverage have been proven above.
+    const bool direct_color32 = full_coverage && !texture.from_depth &&
+        REXCVAR_GET(native_bind_full_scaled_resolve_color32) &&
+        (bound.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+         (bound.format == VK_FORMAT_R32_SFLOAT && !texture.red_blue_swapped));
+    const bool exact_extent = piece.source == Rect{0, 0, int32_t(width), int32_t(height)} &&
+                              texture.host_width == ScaleSize(width, scale4) &&
+                              texture.host_height == ScaleSize(height, scale4);
+    const bool swizzle_supported = !texture.red_blue_swapped || view_swizzles;
+    const bool format_supported = bound.format == VK_FORMAT_R8G8B8A8_UNORM || direct_depth ||
+                                  direct_fp16 || direct_color32;
+    if (exact_extent && swizzle_supported && format_supported) {
       VkImageView view = resolver_.GetSampledView(texture, host_swizzle);
       const uint32_t view_swizzle =
           (texture.red_blue_swapped ? TextureCache::SwapRedAndBlueSources(host_swizzle)
@@ -1524,11 +1837,48 @@ VkImageView NativeCommandProcessor::ComputeScaledRenderTextureView(
           }
         }
         if (texture.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+          if (direct_fp16 && !logged_full_scaled_fp16_) {
+            logged_full_scaled_fp16_ = true;
+            REXGPU_INFO("Native renderer: first complete scaled RGBA16F resolve bound directly, "
+                        "{:08X} {}x{} at {:.2f}x",
+                        base, width, height, float(scale4) / 4.0f);
+          }
+          if (aliased_depth && !full_only && !logged_full_scaled_eager_depth_) {
+            logged_full_scaled_eager_depth_ = true;
+            REXGPU_INFO("Native renderer: first complete eager scaled depth resolve bound "
+                        "directly, {:08X} {}x{} at {:.2f}x, mismatch {}, unplaced {}",
+                        base, width, height, float(scale4) / 4.0f, any_mismatch, any_not_placed);
+          }
+          if (defer_aliased_depth) {
+            // The description of the bound view is now sufficient to skip the
+            // ordinary load. A failed view creation above still requires the
+            // eager retry, and other readers materialize guest memory as usual.
+            full_coverage = true;
+            if (full_only && !logged_deferred_aliased_depth_) {
+              logged_deferred_aliased_depth_ = true;
+              REXGPU_INFO("Native renderer: first aliased scaled depth resolve load deferred "
+                          "directly, {:08X} {}x{} at {:.2f}x",
+                          base, width, height, float(scale4) / 4.0f);
+            }
+          }
           CountScaledFetch(kScaledFetchServed);
+          if (frame_stats_enabled()) {
+            ++direct_resolve_counts_[kDirectResolveBound];
+            direct_resolve_counts_[kDirectResolveColor32] += direct_color32;
+          }
           return view;
         }
       }
     }
+    if (frame_stats_enabled()) {
+      ++direct_resolve_counts_[!exact_extent ? kDirectResolveExtent
+                               : !swizzle_supported ? kDirectResolveSwizzle
+                               : !format_supported ? kDirectResolveFormat
+                                                   : kDirectResolveView];
+    }
+  }
+  if (full_only && !full_coverage) {
+    return VK_NULL_HANDLE;
   }
   Composites::Key composite_key;
   composite_key.base = base;
@@ -1560,6 +1910,17 @@ void NativeCommandProcessor::LogScaledFetchSummary() {
         c[kScaledFetchOutside], c[kScaledFetchComposeFailed]);
   }
   scaled_fetch_counts_ = {};
+  const auto& direct = direct_resolve_counts_;
+  if (frame_stats_enabled() &&
+      std::any_of(direct.begin(), direct.end(), [](uint64_t count) { return count != 0; })) {
+    REXGPU_INFO(
+        "Native renderer: exact scaled resolve decisions over 300 frames: bound {} (color32 {}), "
+        "coverage {}, extent {}, swizzle {}, format {}, view/layout {}",
+        direct[kDirectResolveBound], direct[kDirectResolveColor32], direct[kDirectResolveCoverage],
+        direct[kDirectResolveExtent], direct[kDirectResolveSwizzle], direct[kDirectResolveFormat],
+        direct[kDirectResolveView]);
+  }
+  direct_resolve_counts_ = {};
 }
 
 bool NativeCommandProcessor::IsResolvedTextureFetchable(const ResolvedTexture& texture,
@@ -1749,10 +2110,25 @@ bool NativeCommandProcessor::IssueCopy() {
     const bool timed = frame_stats_enabled();
     uint64_t start = timed ? rex::chrono::Clock::QueryHostTickCount() : 0;
     uint32_t written_start, written_length;
-    // native_resolve_memory_lazy: not while the CPU gets resolves back (it
-    // reads them from the memory right after).
-    resolver_.SetDeferredWritesAllowed(GetReadbackResolveMode(false) ==
-                                       ReadbackResolveMode::kDisabled);
+    if (readback_.async_pending()) {
+      // The old staging copy is immutable while its CPU reader is waiting.
+      // Preserve the guest destination's metadata and read watch until that
+      // access has completed. Other destinations need not wait.
+      draw_util::ResolveInfo info;
+      if (draw_util::GetResolveInfo(*register_file_, *memory_, 1, 1, render_targets_.tile_count(),
+                                    false, false, info) &&
+          info.copy_dest_extent_length) {
+        readback_.WaitForAsyncReadbacks(info.copy_dest_extent_start, info.copy_dest_extent_length);
+      } else {
+        readback_.WaitForAsyncReadbacks();
+      }
+    }
+    // The readback-aware variant materializes the pending memory write only
+    // when the guest reads it. GPU readers already flush through the shared
+    // memory's deferred write handler.
+    resolver_.SetDeferredWritesAllowed(
+        GetReadbackResolveMode(false) == ReadbackResolveMode::kDisabled ||
+        REXCVAR_GET(native_resolve_memory_lazy_readback));
     resolver_.Resolve(*register_file_, *memory_, frame_, written_start, written_length);
     if (auto* commands = submitter_.open_command_buffer()) {
       // With the resolve's own commands and whatever came since the last draw.
@@ -1805,6 +2181,10 @@ void NativeCommandProcessor::ReadbackResolve(uint32_t written_start, uint32_t wr
                              pixel_size_log2, false)) {
     return;
   }
+  if (!resolver_.FlushDeferredWrites(written_start, length)) {
+    REXGPU_ERROR("Native renderer: could not materialize resolve memory before CPU readback");
+    return;
+  }
   readback_ranges_.assign(1, {written_start, length});
   // readback_resolve_full_deferred: the copy recorded now, the GPU waited for
   // only when the guest reads it (CompleteDeferredReadbacks), usually long
@@ -1831,9 +2211,32 @@ void NativeCommandProcessor::CompleteDeferredReadbacks(const ResolveFetch* fetch
   }
   readback_ranges_.clear();
   for (size_t i = 0; i < count; ++i) {
+    readback_.WaitForAsyncReadbacks(fetches[i].address, fetches[i].length);
     readback_ranges_.emplace_back(fetches[i].address, fetches[i].length);
   }
   readback_.CompleteDeferred(readback_ranges_.data(), count, data_out, frame_stats_enabled());
+}
+
+bool NativeCommandProcessor::QueueDeferredReadbackCompletion(const ResolveFetch* fetches,
+                                                             size_t count) {
+  if (!context_ready_ || !submitter_.async_waits_available() || trace_playback_ ||
+      TraceWriter::active()) {
+    return false;
+  }
+  readback_ranges_.clear();
+  for (size_t i = 0; i < count; ++i) {
+    readback_ranges_.emplace_back(fetches[i].address, fetches[i].length);
+  }
+  const bool queued = readback_.QueueDeferredCompletion(
+      readback_ranges_.data(), count,
+      [this, batch = std::vector<ResolveFetch>(fetches, fetches + count)](
+          const std::vector<const uint8_t*>& data) {
+        FinishResolveFetches(batch.data(), batch.size(), data);
+      });
+  if (queued) {
+    readback_first_submission_ = submitter_.current();
+  }
+  return queued;
 }
 
 void NativeCommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, size_t count,
@@ -1845,7 +2248,13 @@ void NativeCommandProcessor::ReadBackResolvesNow(const ResolveFetch* fetches, si
   // Scale 1: no downscale, the bytes as the resolves wrote them.
   readback_ranges_.clear();
   for (size_t i = 0; i < count; ++i) {
-    readback_ranges_.emplace_back(fetches[i].address, fetches[i].length);
+    readback_.WaitForAsyncReadbacks(fetches[i].address, fetches[i].length);
+    const bool ready = resolver_.FlushDeferredWrites(fetches[i].address, fetches[i].length);
+    if (!ready) {
+      REXGPU_ERROR("Native renderer: could not materialize watched resolve at {:08X}",
+                   fetches[i].address);
+    }
+    readback_ranges_.emplace_back(fetches[i].address, ready ? fetches[i].length : 0);
   }
   readback_.ReadNow(readback_ranges_.data(), count, data_out);
 }
@@ -2281,7 +2690,8 @@ bool NativeCommandProcessor::TryClearDepthRectangle(const RegisterFile& regs,
                                                     const Shader& vertex_shader,
                                                     RenderTarget& target, const Rect& scissor,
                                                     const Rect& claim,
-                                                    reg::RB_DEPTHCONTROL depth) {
+                                                    reg::RB_DEPTHCONTROL depth,
+                                                    bool depth_float24_convert) {
   if (!vertex_shader.is_ucode_analyzed() || vertex_shader.vertex_bindings().size() != 1 ||
       !depth.z_enable || !depth.z_write_enable || depth.zfunc != xenos::CompareFunction::kAlways ||
       !depth.stencil_enable || depth.stencilfunc != xenos::CompareFunction::kAlways ||
@@ -2311,8 +2721,8 @@ bool NativeCommandProcessor::TryClearDepthRectangle(const RegisterFile& regs,
     return false;
   }
   const Rect written{std::max(scissor.left, 0), std::max(scissor.top, 0),
-                     std::min(scissor.right, int32_t(target.host_width)),
-                     std::min(scissor.bottom, int32_t(target.host_height))};
+                     std::min(scissor.right, int32_t(target.surface.width)),
+                     std::min(scissor.bottom, int32_t(target.surface.height))};
   if (written.empty() || written.left < claim.left || written.top < claim.top ||
       written.right > claim.right || written.bottom > claim.bottom) {
     return false;
@@ -2326,12 +2736,36 @@ bool NativeCommandProcessor::TryClearDepthRectangle(const RegisterFile& regs,
   }
   draw_util::ViewportInfo viewport;
   const auto& limits = GetVulkanDevice()->properties().maxViewportDimensions;
-  draw_util::GetHostViewportInfo(regs, 1, 1, false, limits[0], limits[1],
-                                 REXCVAR_GET(vulkan_reverse_depth_range), depth, false, true,
-                                 false, viewport);
+  const uint32_t scale4 = target.scale4;
+  const bool scale_whole = !(scale4 & 3);
+  // Match the normal draw's viewport, including the fractional-scale rounding
+  // and bounds. Prove coverage in host pixels before using the guest rectangle
+  // for EDRAM ownership and the native clear (which scales its edges itself).
+  draw_util::GetHostViewportInfo(
+      regs, scale_whole ? scale4 >> 2 : 1, scale_whole ? scale4 >> 2 : 1, false,
+      scale_whole ? limits[0] : limits[0] * kScale4Min / scale4 - 1,
+      scale_whole ? limits[1] : limits[1] * kScale4Min / scale4 - 1,
+      REXCVAR_GET(vulkan_reverse_depth_range), depth, depth_float24_convert, true, false,
+      viewport);
+  if (!scale_whole) {
+    ScaleViewportInfo(viewport, scale4);
+  }
+  Rect host_written = ScaleRect(written, scale4);
+  host_written.right = std::min(host_written.right, int32_t(target.host_width));
+  host_written.bottom = std::min(host_written.bottom, int32_t(target.host_height));
+  if (host_written.empty()) {
+    return false;
+  }
   const auto depth_value = GetDepthClearRectangleValue(regs, *memory_, vertex_shader, viewport,
-                                                       written);
+                                                       host_written);
   if (!depth_value) {
+    return false;
+  }
+  const auto format = xenos::DepthRenderTargetFormat(target.format);
+  // Zero is exactly representable in both D32 and the guest's 20e4 depth
+  // encoding, including when a depth-only fragment shader converts to 20e4.
+  // The D24S8 endpoint proof above remains unchanged for its usual clears.
+  if (format == xenos::DepthRenderTargetFormat::kD24FS8 && *depth_value != 0.0f) {
     return false;
   }
   constexpr uint32_t parts = kEdramPartMain | kEdramPartStencil;
@@ -2342,13 +2776,314 @@ bool NativeCommandProcessor::TryClearDepthRectangle(const RegisterFile& regs,
     return false;
   }
   render_targets_.edram().Cleared(target, written, parts,
-                                  (EncodeDepth24(*depth_value, xenos::DepthRenderTargetFormat::kD24S8)
-                                   << 8) | stencil);
-  if (!(draw_logged_ & kDrawLogDepthClear1x)) {
-    draw_logged_ |= kDrawLogDepthClear1x;
-    REXGPU_INFO("Native renderer: first depth-only rectangle cleared at 1x, {}x{}, depth {}, "
-                "stencil {}", written.right - written.left, written.bottom - written.top,
-                *depth_value, stencil);
+                                  (EncodeDepth24(*depth_value, format) << 8) | stencil);
+  const uint32_t log_bit = format == xenos::DepthRenderTargetFormat::kD24FS8
+                               ? kDrawLogDepthClearFloat24 : kDrawLogDepthClear;
+  if (!(draw_logged_ & log_bit)) {
+    draw_logged_ |= log_bit;
+    REXGPU_INFO("Native renderer: first depth-only rectangle cleared at {:.2f}x, {}x{}, depth {}, "
+                "stencil {}, guest format {}", float(scale4) / 4.0f, written.right - written.left,
+                written.bottom - written.top, *depth_value, stencil, uint32_t(format));
+  }
+  return true;
+}
+
+bool NativeCommandProcessor::TryClearDepthQuad(
+    const RegisterFile& regs, const Shader& vertex_shader, const IndexBufferInfo* indices,
+    RenderTarget& target, const Rect& scissor, reg::RB_DEPTHCONTROL depth,
+    bool depth_float24_convert) {
+  const auto initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  const auto raster = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  const auto clip = regs.Get<reg::PA_CL_CLIP_CNTL>();
+  const auto color = regs.Get<reg::RB_COLORCONTROL>();
+  const bool strip = initiator.prim_type == xenos::PrimitiveType::kTriangleStrip;
+  const bool list = initiator.prim_type == xenos::PrimitiveType::kTriangleList;
+  const bool rectangle = initiator.prim_type == xenos::PrimitiveType::kRectangleList;
+  const uint32_t count = initiator.num_indices;
+  const bool indexed = initiator.source_select == xenos::SourceSelect::kDMA;
+  if ((!strip || count != 4) && (!list || count != 6) && (!rectangle || count != 3)) {
+    return false;
+  }
+  ++fast_clear_stats_.quad_candidates;
+  if ((indexed ? (!indices || indices->count != count)
+               : initiator.source_select != xenos::SourceSelect::kAutoIndex) ||
+      raster.multi_prim_ib_ena ||
+      !clip.clip_disable || clip.ucp_ena || clip.boundary_edge_flag_ena ||
+      raster.cull_front || raster.cull_back ||
+      (raster.poly_mode == xenos::PolygonModeEnable::kDualMode &&
+       (raster.polymode_front_ptype != xenos::PolygonType::kTriangles ||
+        raster.polymode_back_ptype != xenos::PolygonType::kTriangles)) ||
+      (color.alpha_test_enable && color.alpha_func != xenos::CompareFunction::kAlways) ||
+      color.alpha_to_mask_enable || (regs[XE_GPU_REG_PA_SC_AA_MASK] & 0xFFFF) != 0xFFFF ||
+      !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
+    return false;
+  }
+  if ((depth.z_enable && depth.zfunc != xenos::CompareFunction::kAlways) ||
+      !depth.stencil_enable || depth.stencilfunc != xenos::CompareFunction::kAlways ||
+      (depth.stencilzpass != xenos::StencilOp::kReplace &&
+       depth.stencilzpass != xenos::StencilOp::kZero)) {
+    return false;
+  }
+  const bool write_depth = depth.z_enable && depth.z_write_enable;
+  if (write_depth &&
+      ((raster.poly_offset_front_enable &&
+        (regs.Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET) != 0.0f ||
+         regs.Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE) != 0.0f)) ||
+       (raster.poly_offset_back_enable &&
+        (regs.Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_OFFSET) != 0.0f ||
+         regs.Get<float>(XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_SCALE) != 0.0f)))) {
+    return false;
+  }
+  const auto front = regs.Get<reg::RB_STENCILREFMASK>();
+  const auto back = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+  if (front.stencilwritemask != 0xFF ||
+      (depth.backface_enable &&
+       (depth.stencilfunc_bf != depth.stencilfunc || depth.stencilzpass_bf != depth.stencilzpass ||
+        back.stencilwritemask != 0xFF || front.stencilref != back.stencilref))) {
+    return false;
+  }
+  ++fast_clear_stats_.quad_state;
+  const uint32_t stencil = depth.stencilzpass == xenos::StencilOp::kZero ? 0 : front.stencilref;
+  // The interpreter reads guest memory, so only use it with CPU-current
+  // vertex and index data (never a buffer containing GPU exports).
+  for (const auto& binding : vertex_shader.vertex_bindings()) {
+    const auto fetch = regs.GetVertexFetch(binding.fetch_constant);
+    const uint64_t address = uint64_t(fetch.address) * sizeof(uint32_t);
+    const uint32_t length = fetch.size * sizeof(uint32_t);
+    if (fetch.type != xenos::FetchConstantType::kVertex || !length ||
+        address + length > SharedMemory::kBufferSize ||
+        shared_memory_->IsRangeWrittenByGpu(uint32_t(address), length)) {
+      return false;
+    }
+  }
+  bool index16 = false;
+  xenos::Endian endian = xenos::Endian::kNone;
+  const uint8_t* data = nullptr;
+  if (indexed) {
+    index16 = indices->format == xenos::IndexFormat::kInt16;
+    const uint32_t index_bytes = count * (index16 ? 2 : 4);
+    if (indices->length < index_bytes || uint64_t(indices->guest_base) + index_bytes >
+                                            SharedMemory::kBufferSize ||
+        shared_memory_->IsRangeWrittenByGpu(indices->guest_base, index_bytes)) {
+      return false;
+    }
+    endian = indices->endianness;
+    if (index16) {
+      if (endian == xenos::Endian::k8in32) {
+        endian = xenos::Endian::k8in16;
+      } else if (endian == xenos::Endian::k16in32) {
+        endian = xenos::Endian::kNone;
+      }
+    }
+    data = memory_->TranslatePhysical(indices->guest_base);
+  }
+  const auto& limits = GetVulkanDevice()->properties().maxViewportDimensions;
+  const uint32_t scale4 = target.scale4;
+  const bool scale_whole = !(scale4 & 3);
+  draw_util::ViewportInfo viewport;
+  draw_util::GetHostViewportInfo(
+      regs, scale_whole ? scale4 >> 2 : 1, scale_whole ? scale4 >> 2 : 1, false,
+      scale_whole ? limits[0] : limits[0] * kScale4Min / scale4 - 1,
+      scale_whole ? limits[1] : limits[1] * kScale4Min / scale4 - 1,
+      REXCVAR_GET(vulkan_reverse_depth_range), depth, depth_float24_convert, true, false,
+      viewport);
+  if (!scale_whole) {
+    ScaleViewportInfo(viewport, scale4);
+  }
+  const uint32_t offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  if (min_index > max_index || !viewport.xy_extent[0] || !viewport.xy_extent[1]) {
+    return false;
+  }
+  std::array<int32_t, 2> vertices[6];
+  std::array<float, 3> rectangle_depths{};
+  ShaderInterpreter interpreter(regs, *memory_);
+  interpreter.SetShader(vertex_shader);
+  PositionExportSink sink;
+  interpreter.SetExportSink(&sink);
+  float host_depth = 0.0f;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t index = i;
+    if (indexed && index16) {
+      uint16_t raw;
+      std::memcpy(&raw, data + i * sizeof(raw), sizeof(raw));
+      index = xenos::GpuSwap(raw, endian);
+    } else if (indexed) {
+      uint32_t raw;
+      std::memcpy(&raw, data + i * sizeof(raw), sizeof(raw));
+      index = xenos::GpuSwap(raw, endian);
+    }
+    std::fill_n(interpreter.temp_registers(), xenos::kMaxShaderTempRegisters * 4, 0.0f);
+    interpreter.temp_registers()[0] =
+        float(std::clamp((index + offset) & 0xFFFFFF, min_index, max_index));
+    sink.Reset();
+    if (!interpreter.Execute() || sink.killed || sink.written != 0b1111 ||
+        sink.position[3] != 1.0f || !std::isfinite(sink.position[2])) {
+      return false;
+    }
+    if (rectangle) {
+      rectangle_depths[i] = sink.position[2];
+    }
+    for (uint32_t axis = 0; axis < 2; ++axis) {
+      // W = 1, including the reciprocal-W guest convention. Require exact
+      // arithmetic and integral edges at both the host and guest scales.
+      const double scaled = double(sink.position[axis]) * viewport.ndc_scale[axis];
+      const double ndc = scaled + viewport.ndc_offset[axis];
+      const double pixel =
+          viewport.xy_offset[axis] + (ndc + 1.0) * (viewport.xy_extent[axis] * 0.5);
+      const double guest = pixel * kScale4Min / scale4;
+      if (float(scaled) != scaled || float(ndc) != ndc || !(ndc >= -1.0 && ndc <= 1.0) ||
+          pixel != std::trunc(pixel) || guest != std::trunc(guest) ||
+          !(guest >= 0.0 && guest <= xenos::kTexture2DCubeMaxWidthHeight)) {
+        return false;
+      }
+      vertices[i][axis] = int32_t(guest);
+    }
+    const double scaled = double(sink.position[2]) * viewport.ndc_scale[2];
+    const double ndc = scaled + viewport.ndc_offset[2];
+    const double rounded_ndc = double(float(scaled)) + viewport.ndc_offset[2];
+    if (!std::isfinite(ndc) || !std::isfinite(rounded_ndc)) {
+      return false;
+    }
+    // With clip_disable the draw pipeline enables depth clamping if the
+    // device supports it. Light-buffer clears can have negative clip Z.
+    // Require both fused and separately rounded arithmetic to reach the
+    // same clamp endpoint. Without depth clamping, outside Z may be clipped.
+    const bool depth_clamp = GetVulkanDevice()->properties().depthClamp;
+    if (!depth_clamp && (ndc < 0.0 || ndc > 1.0 || rounded_ndc < 0.0 || rounded_ndc > 1.0)) {
+      return false;
+    }
+    if (write_depth) {
+      const bool at_min = ndc <= 0.0 && rounded_ndc <= 0.0;
+      const bool at_max = ndc >= 1.0 && rounded_ndc >= 1.0;
+      if (!at_min && !at_max) {
+        return false;
+      }
+      const float z = at_min ? viewport.z_min : viewport.z_max;
+      if ((z != 0.0f && z != 1.0f) || (i && z != host_depth)) {
+        return false;
+      }
+      host_depth = z;
+    }
+  }
+  // The host rectangle-list vertex epilogue extrapolates the fourth clip
+  // position. With unequal input depths it could cross a clamp or clip plane,
+  // even when every one of the three guest vertices passed the tests above.
+  if (rectangle && !ClearRectangleDepthIsUniform(rectangle_depths)) {
+    return false;
+  }
+  Rect rect;
+  if (!GetClearQuadRect(std::span(vertices, count), rect)) {
+    return false;
+  }
+  rect = {std::max(rect.left, scissor.left), std::max(rect.top, scissor.top),
+          std::min({rect.right, scissor.right, int32_t(target.surface.width)}),
+          std::min({rect.bottom, scissor.bottom, int32_t(target.surface.height)})};
+  if (rect.empty()) {
+    return false;
+  }
+  const bool counted = active_segment_.report_measuring();
+  uint64_t guest_samples = 0;
+  if (counted) {
+    if (zpd_current_report_.handle == kInvalidReportHandle ||
+        !GetVulkanDevice()->properties().occlusionQueryPrecise) {
+      return false;
+    }
+    // The full sample mask, occlusion state and integral rectangle have
+    // already been proven. Count exactly the samples the original draw
+    // would contribute, including the actual host MSAA and scale. Do not
+    // split a fractional rounding residue away from its host query segment.
+    const auto exact = ExactClearGuestSamples(rect, scale4, uint32_t(target.samples));
+    if (!exact) {
+      return false;
+    }
+    guest_samples = *exact;
+  }
+  const auto format = xenos::DepthRenderTargetFormat(target.format);
+  if (write_depth && format == xenos::DepthRenderTargetFormat::kD24FS8 && host_depth != 0.0f) {
+    return false;
+  }
+  ++fast_clear_stats_.quad_geometry;
+  const uint32_t depth24 = EncodeDepth24(host_depth, format);
+  const uint32_t raw = (depth24 << 8) | stencil;
+  const uint32_t parts = kEdramPartStencil | (write_depth ? kEdramPartMain : 0);
+  RenderTarget* destination = &target;
+  Rect destination_rect = rect;
+  if (target.msaa == xenos::MsaaSamples::k4X) {
+    // Sample-to-pixel mapping is exact for whole EDRAM tiles, even at
+    // fractional scales. Do not redirect a quad that touches a partial tile.
+    const uint32_t tile_width = TileWidthPixels(target.surface);
+    const uint32_t tile_height = TileHeightPixels(target.surface);
+    if (rect.left % tile_width || rect.right % tile_width ||
+        rect.top % tile_height || rect.bottom % tile_height) {
+      return false;
+    }
+    const uint32_t pitch = target.pitch * 2;
+    destination_rect = {rect.left * 2, rect.top * 2, rect.right * 2, rect.bottom * 2};
+    destination = render_targets_.Find(target.base_tiles, target.format, true, pitch,
+                                       xenos::MsaaSamples::k1X, scale4);
+    // Fuse also clears its 7e3 light buffers through a D24S8 alias.
+    // Zeroing the entire 32-bit cell is invariant under the depth/color
+    // half-tile swap; a stencil-only clear must preserve the depth bits.
+    if (write_depth && raw == 0 && format == xenos::DepthRenderTargetFormat::kD24S8) {
+      RenderTarget* light = render_targets_.Find(
+          target.base_tiles, uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT),
+          false, pitch, xenos::MsaaSamples::k1X, scale4);
+      if (light && light->image) {
+        destination = light;
+      }
+    }
+  } else if (target.msaa != xenos::MsaaSamples::k1X) {
+    return false;
+  }
+  if (!destination || !destination->image ||
+      destination_rect.right > int32_t(destination->surface.width) ||
+      destination_rect.bottom > int32_t(destination->surface.height)) {
+    ++fast_clear_stats_.no_twin;
+    return false;
+  }
+  ++fast_clear_stats_.quad_destination;
+  if (destination->depth) {
+    destination->stencil_used = true;
+    render_targets_.Claim(*destination, destination_rect, parts,
+                          RenderTargets::ClaimCaller::kDrawClearRect);
+    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (write_depth) {
+      aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    if (!render_targets_.ClearDepthStencil(*destination, std::vector<Rect>{destination_rect},
+                                            host_depth, stencil, aspects)) {
+      return false;
+    }
+    render_targets_.edram().Cleared(*destination, destination_rect, parts, raw);
+  } else {
+    render_targets_.Claim(*destination, destination_rect, kEdramPartMain,
+                          RenderTargets::ClaimCaller::kDrawClearRect);
+    const float zero[4] = {};
+    if (!render_targets_.ClearColor(*destination, destination_rect, zero)) {
+      return false;
+    }
+    render_targets_.edram().Cleared(*destination, destination_rect, kEdramPartMain, 0);
+  }
+  if (counted) {
+    // BeginClear ended the draw render pass and its query segment. Keep
+    // the report pending on the clear's submission, so a guest polling
+    // ZPD cannot observe completion ahead of the actual GPU write.
+    const uint64_t submission = submitter_.current();
+    ++zpd_current_report_.pending_segments;
+    zpd_current_report_.last_segment_end_submission = submission;
+    clear_query_resolves_in_flight_.push_back(
+        {submission, zpd_current_report_.handle, guest_samples});
+    ++fast_clear_stats_.quad_query_counts;
+  }
+  const uint64_t cleared_count = ++fast_clear_stats_.quads;
+  if (cleared_count <= 8 || (frame_stats_enabled() && !(cleared_count % 1000))) {
+    REXGPU_INFO("Native renderer: indexed clear quad {} at tile {}, pitch {} -> {}, "
+                "rect {},{}-{},{}; depth {}, stencil {}, color alias {}",
+                cleared_count, target.base_tiles, target.pitch, destination->pitch, destination_rect.left,
+                destination_rect.top, destination_rect.right, destination_rect.bottom, write_depth,
+                stencil, !destination->depth);
   }
   return true;
 }
@@ -2701,7 +3436,6 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                        bool major_mode_explicit) {
   (void)prim_type;
   (void)index_count;
-  (void)index_buffer_info;
   (void)major_mode_explicit;
   const RegisterFile& regs = *register_file_;
   // VIZ survey geometry (occlusion_query_viz): drawn without any writes (the
@@ -2738,11 +3472,13 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     draws_in_submission_of_ = submitter_.current();
     draws_in_submission_ = 0;
   }
+  uint32_t draw_limit = vulkan::submission_watch::DrawLimit(
+      REXCVAR_GET(vulkan_submission_draw_limit), integrated_gpu_);
+  if (readback_.async_pending() && readback_first_submission_ == submitter_.current()) {
+    draw_limit = draw_limit ? std::min(draw_limit, 128u) : 128u;
+  }
   if (submitter_.is_open() &&
-      vulkan::submission_watch::ShouldSplit(
-          draws_in_submission_,
-          vulkan::submission_watch::DrawLimit(REXCVAR_GET(vulkan_submission_draw_limit),
-                                              integrated_gpu_)) &&
+      vulkan::submission_watch::ShouldSplit(draws_in_submission_, draw_limit) &&
       submitter_.Submit()) {
     ++stats_submission_splits_;
     draws_in_submission_of_ = submitter_.current();
@@ -2829,6 +3565,20 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         return true;
       }
       draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+    }
+    // Drain overlapping guest-memory readers before preparing resources for
+    // this draw. The wait may submit the preceding command buffer, so it
+    // must happen before indexing, uploads and descriptor preparation.
+    if (memexport_ranges_.empty()) {
+      readback_.InvalidateDeferredCopies(0, SharedMemory::kBufferSize);
+    } else {
+      for (const draw_util::MemExportRange& range : memexport_ranges_) {
+        readback_.InvalidateDeferredCopies(range.base_address_dwords << 2, range.size_bytes);
+      }
+    }
+    if (draws_in_submission_of_ != submitter_.current()) {
+      draws_in_submission_of_ = submitter_.current();
+      draws_in_submission_ = 1;
     }
   }
 
@@ -2922,6 +3672,23 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       draw_scale4 = render_targets_.scene_scale4();
       for (uint32_t i = 0; i < scene_key_count; ++i) {
         render_targets_.MarkScene(scene_keys[i]);
+      }
+    }
+  }
+  // Shadow maps at 1x (native_shadow_maps_1x): a depth-only draw into a
+  // surface learned as depth-only (only ever drawn without colour and
+  // resolved) runs at 1x; any draw with colour into it ends that.
+  if (render_targets_.depth_only_1x_enabled() && rasterization_done && draw_scale4 == scale4_ &&
+      (normalized_depth_control.z_enable || normalized_depth_control.stencil_enable)) {
+    const auto depth_surface = regs.Get<reg::RB_SURFACE_INFO>();
+    if (depth_surface.msaa_samples == xenos::MsaaSamples::k1X) {
+      const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+      const uint64_t depth_key = RenderTargets::SurfaceKey(
+          depth_info.depth_base % render_targets_.tile_count(), uint32_t(depth_info.depth_format),
+          true, depth_surface.surface_pitch, depth_surface.msaa_samples);
+      render_targets_.NoteDepthUse(depth_key, color_mask != 0);
+      if (!color_mask && render_targets_.IsDepthOnly1x(depth_key)) {
+        draw_scale4 = kScale4Min;
       }
     }
   }
@@ -3067,7 +3834,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       };
       add_dimensions(*vertex_shader);
       if (pixel_shader) add_dimensions(*pixel_shader);
-      defer_shader_mask_ = dimensions.candidates();
+      defer_shader_mask_ = dimensions.candidates(REXCVAR_GET(native_defer_stacked_resolve_loads));
+      defer_shader_inactive_3d_mask_ = dimensions.sampled_3d & defer_shader_mask_;
       defer_vertex_shader_ = vertex_shader;
       defer_pixel_shader_ = pixel_shader;
     }
@@ -3201,13 +3969,20 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                    surface_info.surface_pitch, surface_info.msaa_samples,
                                    draw_scale4);
       for (uint32_t j = 0; target && j < i; ++j) {
-        if (color_targets[j] == target) {
+        if (!color_targets[j]) {
+          continue;
+        }
+        if (RenderTargets::SurfaceKey(*color_targets[j]) == RenderTargets::SurfaceKey(*target)) {
           // One image can't be two attachments; the shader picks one by flow
           // control in such passes (as in 4D5307E6's lighting).
           LogDrawOnce(kDrawLogAliasedTargets,
                       "a draw writes one surface through two render targets, the second is "
                       "dropped");
           target = nullptr;
+        } else if (color_targets[j]->image == target->image) {
+          // Two distinct guest formats used together must have separate
+          // attachments, even if they normally share a mutable image.
+          target = render_targets_.IndependentColor(*target);
         }
       }
       if (!target) {
@@ -3300,18 +4075,68 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     end_at(depth_target);
     return rect;
   };
-  if (integrated_gpu_ && draw_scale4 == kScale4Min && depth_target && !color_attachments &&
+  if (integrated_gpu_ && depth_target && !color_attachments &&
       !pixel_shader && !memexport_used && rasterization_done && !viz_survey &&
       !trace_playback_ && !TraceWriter::active() && active_query_index_ == UINT32_MAX &&
       !scene_jitter_.armed && !render_targets_.scene_interval() &&
-      depth_target->scale4 == kScale4Min && depth_target->samples == VK_SAMPLE_COUNT_1_BIT &&
-      depth_target->format == uint32_t(xenos::DepthRenderTargetFormat::kD24S8) &&
+      depth_target->scale4 == draw_scale4 && depth_target->samples == VK_SAMPLE_COUNT_1_BIT &&
+      (depth_target->format == uint32_t(xenos::DepthRenderTargetFormat::kD24S8) ||
+       (depth_target->format == uint32_t(xenos::DepthRenderTargetFormat::kD24FS8) &&
+        depth_target->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        !SceneFramesEnabled() && !scene_frames_)) &&
       primitive_processing_result.index_buffer_type == PrimitiveProcessor::kHostBuiltinForAuto &&
       primitive_processing_result.host_vertex_shader_type ==
           Shader::HostVertexShaderType::kRectangleListAsTriangleStrip &&
-      REXCVAR_GET(native_fast_depth_clear_1x) &&
+      (draw_scale4 == kScale4Min ? REXCVAR_GET(native_fast_depth_clear_1x)
+                                : REXCVAR_GET(native_fast_depth_clear_scaled)) &&
       TryClearDepthRectangle(regs, *vertex_shader, *depth_target, draw_rect, claim_rect(*depth_target),
-                             normalized_depth_control)) {
+                             normalized_depth_control, depth_float24_convert)) {
+    return true;
+  }
+  if (REXCVAR_GET(native_fast_clear_quads) && depth_target && !color_attachments &&
+      surface_info.msaa_samples == xenos::MsaaSamples::k4X &&
+      primitive_processing_result.host_draw_vertex_count <= 6 &&
+      frame_stats_enabled() &&
+      fast_clear_stats_.quad_survey < fast_clear_stats_.quad_survey_keys.size()) {
+    const uint32_t state[] = {
+        depth_target->base_tiles, regs[XE_GPU_REG_VGT_DRAW_INITIATOR],
+        uint32_t(primitive_processing_result.host_vertex_shader_type),
+        normalized_depth_control.value, regs[XE_GPU_REG_PA_CL_CLIP_CNTL],
+        regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL], regs[XE_GPU_REG_PA_SC_AA_MASK],
+        regs[XE_GPU_REG_RB_STENCILREFMASK], uint32_t(pixel_shader != nullptr),
+        uint32_t(zpd_counted), uint32_t(IsVIZPredicateArmed()), uint32_t(SceneFramesEnabled())};
+    const uint64_t key = XXH3_64bits(state, sizeof(state));
+    auto& seen = fast_clear_stats_.quad_survey_keys;
+    if (std::find(seen.begin(), seen.begin() + fast_clear_stats_.quad_survey, key) ==
+        seen.begin() + fast_clear_stats_.quad_survey) {
+      seen[fast_clear_stats_.quad_survey++] = key;
+      REXGPU_INFO("Native renderer: clear candidate tile {}, primitive {} -> {}, guest indices {}, "
+                  "source {}, VS type {}, PS {}, depth control {:08X}, clip {:08X}, raster {:08X}, "
+                  "sample mask {:08X}, stencil {:08X}, query {}, counted {}, VIZ {}, scene {}",
+                  depth_target->base_tiles, uint32_t(primitive_processing_result.guest_primitive_type),
+                  uint32_t(primitive_processing_result.host_primitive_type),
+                  primitive_processing_result.guest_draw_vertex_count,
+                  uint32_t(regs.Get<reg::VGT_DRAW_INITIATOR>().source_select),
+                  uint32_t(primitive_processing_result.host_vertex_shader_type), pixel_shader != nullptr,
+                  normalized_depth_control.value, regs[XE_GPU_REG_PA_CL_CLIP_CNTL],
+                  regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL], regs[XE_GPU_REG_PA_SC_AA_MASK],
+                  regs[XE_GPU_REG_RB_STENCILREFMASK], active_query_index_, zpd_counted,
+                  IsVIZPredicateArmed(), SceneFramesEnabled());
+    }
+  }
+  if (REXCVAR_GET(native_fast_clear_quads) && depth_target && !color_attachments &&
+      !pixel_shader && !memexport_used && rasterization_done && !viz_survey &&
+      !trace_playback_ && !TraceWriter::active() &&
+      active_segment_.viz.generation == kInvalidVIZGeneration &&
+      !(REXCVAR_GET(occlusion_query_viz) && regs.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena) &&
+      !IsVIZPredicateArmed() && !SceneFramesEnabled() && !scene_frames_ &&
+      !scene_jitter_.armed && !render_targets_.scene_interval() &&
+      ((primitive_processing_result.host_vertex_shader_type == Shader::HostVertexShaderType::kVertex &&
+        primitive_processing_result.host_primitive_type == primitive_processing_result.guest_primitive_type) ||
+       primitive_processing_result.host_vertex_shader_type ==
+           Shader::HostVertexShaderType::kRectangleListAsTriangleStrip) &&
+      TryClearDepthQuad(regs, *vertex_shader, index_buffer_info, *depth_target, draw_rect,
+                        normalized_depth_control, depth_float24_convert)) {
     return true;
   }
   // The Direct3D library's fast clear (native_fast_clear_redirect): a clear
@@ -3467,7 +4292,13 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         (depth_written & kEdramPartStencil) &&
         depth_target->uniform_stencil && REXCVAR_GET(native_resolve_uniform_stencil) &&
         !stencil_may_change(depth_target->uniform_stencil->value);
-    render_targets_.edram().Written(*depth_target, depth_rect, depth_written, stencil_keeps_value);
+    const bool depth_only_increases =
+        depth_target->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        dc.z_enable && dc.z_write_enable &&
+        (dc.zfunc == xenos::CompareFunction::kGreater ||
+         dc.zfunc == xenos::CompareFunction::kGreaterEqual);
+    render_targets_.edram().Written(*depth_target, depth_rect, depth_written, stencil_keeps_value,
+                                    depth_only_increases);
   }
   if (render_targets_.transfer_use_on()) {
     // native_log_transfer_use: how this draw uses what transfers brought into
@@ -3717,50 +4548,74 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // The last draw's pipeline for the same shaders, render pass, layout and
   // state (a created one; a new one may need storing, a pending one waiting).
   auto get_pipeline = [&](VkShaderModule fragment, bool allow_async, uint32_t wait_ms,
-                          bool& pending, bool* requested_first, uint32_t* variant_budget = nullptr) {
+                          bool& pending, bool* requested_first, uint32_t* variant_budget = nullptr,
+                          PipelineMemo* exact_memo = nullptr) {
+    PipelineMemo& memo = exact_memo ? *exact_memo : pipeline_memo_;
     const VkShaderModule modules[4] = {vertex_translation->shader_module(), fragment,
                                        tessellation_vertex_shader, tessellation_control_shader};
-    if (pipeline_memo_.pipeline != VK_NULL_HANDLE && pipeline_memo_.render_pass == render_pass &&
-        pipeline_memo_.pipeline_layout == layout->pipeline_layout &&
-        !std::memcmp(pipeline_memo_.modules, modules, sizeof(modules)) &&
-        !std::memcmp(&pipeline_memo_.state, &pipeline_state, sizeof(pipeline_state))) {
+    if (exact_memo) {
+      ++stats_exact_pipeline_memo_requests_;
+    }
+    if (memo.pipeline != VK_NULL_HANDLE && memo.render_pass == render_pass &&
+        memo.pipeline_layout == layout->pipeline_layout &&
+        !std::memcmp(memo.modules, modules, sizeof(modules)) &&
+        !std::memcmp(&memo.state, &pipeline_state, sizeof(pipeline_state))) {
+      if (exact_memo) {
+        ++stats_exact_pipeline_memo_hits_;
+      }
       pending = false;
       if (requested_first) {
         *requested_first = false;
       }
-      return pipeline_memo_.pipeline;
+      return memo.pipeline;
     }
     VkPipeline result = pipelines_.GetPipeline(modules[0], modules[1], modules[2], modules[3],
                                                render_pass_key, *layout, pipeline_state,
                                                allow_async, wait_ms, pending, requested_first,
                                                variant_budget);
     if (result != VK_NULL_HANDLE) {
-      std::memcpy(pipeline_memo_.modules, modules, sizeof(modules));
-      pipeline_memo_.render_pass = render_pass;
-      pipeline_memo_.pipeline_layout = layout->pipeline_layout;
-      pipeline_memo_.state = pipeline_state;
-      pipeline_memo_.pipeline = result;
+      std::memcpy(memo.modules, modules, sizeof(modules));
+      memo.render_pass = render_pass;
+      memo.pipeline_layout = layout->pipeline_layout;
+      memo.state = pipeline_state;
+      memo.pipeline = result;
     }
     return result;
   };
 
   VkPipeline pipeline = VK_NULL_HANDLE;
+  std::optional<SpirvShader::TextureFormatSpecialization> scaled_view_formats;
+  std::optional<SpirvShader::TextureFormatSpecialization> detailed_geometry_formats;
+  uint64_t scaled_view_modification = 0;
+  bool specialize_draw_state = false;
   const bool texture_variant_1x = draw_scale4 == kScale4Min;
-  const bool texture_variant_2x =
-      draw_scale4 == 2 * kScale4Min && REXCVAR_GET(native_specialize_texture_formats_2x);
+  const bool texture_variant_scaled_formats =
+      draw_scale4 > kScale4Min && REXCVAR_GET(native_specialize_texture_formats_scaled) &&
+      (draw_scale4 != 2 * kScale4Min || REXCVAR_GET(native_specialize_texture_formats_2x));
+  const bool simple_pass =
+      !depth_target && primitive_processing_result.host_draw_vertex_count <= 6;
+  const bool geometry_formats =
+      integrated_gpu_ && !simple_pass && REXCVAR_GET(native_specialize_texture_formats_geometry);
+  const bool depth_texture_variant =
+      geometry_formats && !color_attachments && depth_target &&
+      pipeline_state.depth_test && pipeline_state.depth_write &&
+      render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT &&
+      REXCVAR_GET(native_specialize_texture_depth_only);
+  const bool texture_variant_scaled_lod =
+      draw_scale4 > kScale4Min && REXCVAR_GET(native_specialize_texture_lod_zero) &&
+      REXCVAR_GET(native_specialize_texture_lod_zero_scaled) &&
+      (simple_pass || (geometry_formats && REXCVAR_GET(native_specialize_texture_lod_zero_geometry)));
   const bool texture_variant_candidate =
-      pixel_shader && integrated_gpu_ && (texture_variant_1x || texture_variant_2x) && async_pipeline &&
-      !memexport_used && color_attachments && primitive_polygonal &&
+      pixel_shader && integrated_gpu_ &&
+      (texture_variant_1x || texture_variant_scaled_formats || texture_variant_scaled_lod) &&
+      async_pipeline &&
+      !memexport_used && (color_attachments || depth_texture_variant) && primitive_polygonal &&
       uint64_t(extent.width) * extent.height >= 256 * 256;
   if (texture_variant_candidate) {
     const uint32_t sampled = pixel_shader->GetUsedTextureMaskAfterTranslation();
-    const bool simple_pass =
-        !depth_target && primitive_processing_result.host_draw_vertex_count <= 6;
     const bool long_shader = pixel_shader->ucode_dword_count() >= 96;
     const bool large_scissor =
         uint64_t(draw_scissor.extent[0]) * draw_scissor.extent[1] >= 256 * 256;
-    const bool geometry_formats =
-        !simple_pass && REXCVAR_GET(native_specialize_texture_formats_geometry);
     const bool large_multitexture_draw =
         large_scissor && std::popcount(sampled) >= (simple_pass ? 3 : 4);
     const bool blend_pass = geometry_formats && large_scissor && sampled &&
@@ -3768,14 +4623,31 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                             pipeline_state.color[0].blend && !pipeline_state.depth_write;
     const bool short_blend = blend_pass && !long_shader && !large_multitexture_draw &&
                              REXCVAR_GET(native_specialize_texture_formats_blend);
+    // Texture format and fetch constants do not depend on the attachment's
+    // sample count. Keep the original multisample pipeline state, and leave
+    // derivative-based LOD selection intact for these post-processing draws.
+    const bool multisampled_post = render_pass_key.samples != VK_SAMPLE_COUNT_1_BIT &&
+                                   simple_pass && large_scissor &&
+                                   REXCVAR_GET(native_specialize_texture_formats_msaa);
     const bool specialize_formats =
-        render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT &&
-        (long_shader || large_multitexture_draw || short_blend) &&
+        (texture_variant_1x || texture_variant_scaled_formats) &&
+        (render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT || multisampled_post) &&
+        (long_shader || large_multitexture_draw || short_blend ||
+         (depth_texture_variant && sampled && large_scissor)) &&
         REXCVAR_GET(native_specialize_texture_formats) &&
         (simple_pass || geometry_formats);
+    // Both the ordinary texture and any scaled resolve view have one mip for
+    // the qualified slots: the texture cache checks host level counts, and
+    // scaled resolves require mip_max_level == 0. Keep this true even if a
+    // deferred load falls back to the ordinary view after pipeline selection.
+    // With a replacement pack that fallback may acquire a new mip chain.
+    const bool specialize_lod_scaled =
+        texture_variant_scaled_lod &&
+        (!deferred_mask || !texture_replacement::GetIndex());
     const bool specialize_lod =
-        texture_variant_1x && pixel_shader->GetLodZeroCandidateMaskAfterTranslation() &&
-        render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT && !deferred_mask &&
+        (texture_variant_1x || specialize_lod_scaled) &&
+        pixel_shader->GetLodZeroCandidateMaskAfterTranslation() &&
+        render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT &&
         !REXCVAR_GET(native_sample_resolved_images) &&
         REXCVAR_GET(native_specialize_texture_lod_zero) &&
         (simple_pass ? (long_shader || large_multitexture_draw)
@@ -3784,7 +4656,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     auto variant_modification = pixel_shader_modification;
     // The texture cache has already updated the same swizzled signs and
     // format bits that this draw will upload in its system constants.
-    if (long_shader && sampled && simple_pass &&
+    if ((texture_variant_1x || texture_variant_scaled_formats) && long_shader && sampled &&
+        simple_pass &&
         REXCVAR_GET(native_specialize_unsigned_texture_shaders)) {
       uint8_t signs = 0;
       bool exponents_zero = true;
@@ -3798,6 +4671,17 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         variant_modification.pixel.texture_exponents_zero = exponents_zero;
       }
     }
+    if (specialize_formats && depth_texture_variant && sampled &&
+        REXCVAR_GET(native_specialize_unsigned_texture_shaders)) {
+      // The exponent adjustment is independent of the sampled texture signs.
+      // Qualify the existing zero-exponent modification across every slot,
+      // including depth-only materials with different texture dimensions.
+      bool exponents_zero = true;
+      for (uint32_t remaining = sampled; remaining && exponents_zero; remaining &= remaining - 1) {
+        exponents_zero = regs.GetTextureFetch(std::countr_zero(remaining)).exp_adjust == 0;
+      }
+      variant_modification.pixel.texture_exponents_zero = exponents_zero;
+    }
     if (specialize_formats || specialize_lod) {
       SpirvShader::TextureFormatSpecialization formats;
       if (specialize_lod) {
@@ -3807,6 +4691,23 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         }
       }
       if (specialize_formats) {
+        auto add_fetch_sizes = [&](SpirvShader::TextureFormatSpecialization& variant) {
+          uint32_t remaining = pixel_shader->GetTextureSizeMaskAfterTranslation() & sampled;
+          for (size_t i = 0; remaining && i < variant.size_words.size(); ++i) {
+            const uint32_t index = std::countr_zero(remaining);
+            variant.size_slots |= UINT32_C(1) << index;
+            variant.size_words[i] = regs.GetTextureFetch(index).dword_2;
+            remaining &= remaining - 1;
+          }
+        };
+        auto add_fetch_parameters = [&](SpirvShader::TextureFormatSpecialization& variant) {
+          uint32_t remaining = sampled;
+          for (size_t i = 0; remaining && i < variant.fetch_parameters.size(); ++i) {
+            const uint32_t index = std::countr_zero(remaining);
+            variant.AddFetchParameters(index, regs.GetTextureFetch(index));
+            remaining &= remaining - 1;
+          }
+        };
         for (uint32_t remaining = sampled; remaining; remaining &= remaining - 1) {
           uint32_t index = std::countr_zero(remaining);
           formats.Set(index, texture_cache_->GetActiveIntegerScaleBits(index));
@@ -3819,57 +4720,107 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         if (simple_pass && !formats.signed_slots) {
           formats.sign_slots = 0;
         }
-        // The size constant describes the guest fetch. At 2x the shader still
+        // The size constant describes the guest fetch. At a scaled resolution the shader still
         // selects host dimensions per slot from the dynamic scaled-view mask.
-        if ((simple_pass || blend_pass) && large_scissor && (!deferred_mask || texture_variant_2x) &&
+        if ((simple_pass || blend_pass || depth_texture_variant) && large_scissor &&
+            (!deferred_mask || texture_variant_scaled_formats) &&
             !REXCVAR_GET(native_sample_resolved_images) &&
             REXCVAR_GET(native_specialize_texture_fetch_sizes)) {
-          uint32_t remaining = pixel_shader->GetTextureSizeMaskAfterTranslation() & sampled;
-          for (uint32_t i = 0; remaining && i < formats.size_words.size(); ++i) {
-            const uint32_t index = std::countr_zero(remaining);
-            formats.size_slots |= UINT32_C(1) << index;
-            formats.size_words[i] = regs.GetTextureFetch(index).dword_2;
-            remaining &= remaining - 1;
+          add_fetch_sizes(formats);
+        }
+        // The specialized fields are guest fetch words. They remain valid at
+        // any host scale, including if a deferred scaled view falls back to
+        // its ordinary texture. The scaled-view mask stays dynamic.
+        const bool fetch_parameters_for_scale =
+            (texture_variant_1x && !deferred_mask) ||
+            (texture_variant_scaled_formats &&
+             REXCVAR_GET(native_specialize_texture_fetch_parameters_scaled));
+        if (large_scissor && !REXCVAR_GET(native_sample_resolved_images) &&
+            REXCVAR_GET(native_specialize_texture_fetch_parameters) &&
+            fetch_parameters_for_scale) {
+          const auto& texture_bindings = pixel_shader->GetTextureBindingsAfterTranslation();
+          const bool stacked_geometry =
+              geometry_formats && (long_shader || blend_pass) &&
+              std::any_of(texture_bindings.begin(), texture_bindings.end(), [](const auto& binding) {
+                return binding.dimension == xenos::FetchOpDimension::k3DOrStacked;
+              });
+          if ((simple_pass && long_shader && (formats.signed_slots || multisampled_post)) ||
+              stacked_geometry ||
+              depth_texture_variant) {
+            add_fetch_parameters(formats);
           }
         }
-        const auto& texture_bindings = pixel_shader->GetTextureBindingsAfterTranslation();
-        if (texture_variant_1x && long_shader && large_scissor && !deferred_mask &&
+        // Multi-texture materials can spend much more time evaluating the dynamic
+        // texture fetch parameters than their draw count suggests. Keep the more
+        // specific combinations separate from the ordinary and exact-state variants.
+        // Long three-slot materials can also include a mipmapped anisotropic
+        // texture and several resolve views. Their dynamic fetch calculations
+        // are expensive even when a shader uses fewer than four slots.
+        const bool detailed_geometry = geometry_formats && !depth_texture_variant && large_scissor &&
+                                       (large_multitexture_draw ||
+                                        (long_shader && std::popcount(sampled) >= 3));
+        if (detailed_geometry &&
             !REXCVAR_GET(native_sample_resolved_images) &&
-            REXCVAR_GET(native_specialize_texture_fetch_parameters) &&
-            ((simple_pass && formats.signed_slots) ||
-             (blend_pass && std::any_of(texture_bindings.begin(), texture_bindings.end(),
-                                       [](const auto& binding) {
-                                         return binding.dimension ==
-                                                xenos::FetchOpDimension::k3DOrStacked;
-                                       })))) {
-          uint32_t remaining = sampled;
-          for (size_t i = 0; remaining && i < formats.fetch_parameters.size(); ++i) {
-            const uint32_t index = std::countr_zero(remaining);
-            formats.AddFetchParameters(index, regs.GetTextureFetch(index));
-            remaining &= remaining - 1;
+            REXCVAR_GET(native_specialize_texture_multitexture_geometry)) {
+          auto detailed = formats;
+          if (!detailed.size_slots && (!deferred_mask || texture_variant_scaled_formats) &&
+              REXCVAR_GET(native_specialize_texture_fetch_sizes)) {
+            add_fetch_sizes(detailed);
+          }
+          if (!detailed.fetch_parameter_slots && fetch_parameters_for_scale &&
+              REXCVAR_GET(native_specialize_texture_fetch_parameters)) {
+            add_fetch_parameters(detailed);
+          }
+          if (detailed != formats) {
+            detailed_geometry_formats = detailed;
           }
         }
       }
       // Repeated blends can cover most of a target using one texture. The
       // other geometry paths need two known slots to amortize a variant.
       VkShaderModule module = VK_NULL_HANDLE;
-      if (simple_pass || (short_blend && formats.slots) || formats.fetch_parameter_slots ||
-          std::popcount(formats.slots | formats.lod_zero | formats.size_slots) >= 2) {
-        module = shaders_.GetTextureFormatVariant(
-            *pixel_shader, variant_modification.value, formats, !simple_pass);
+      if (simple_pass || (depth_texture_variant && sampled && large_scissor) ||
+          (short_blend && formats.slots) || formats.fetch_parameter_slots ||
+          std::popcount(formats.slots | formats.lod_zero | formats.size_slots) >= 2 ||
+          detailed_geometry_formats) {
+        // Depth-only materials use their own exact-state budget, keeping the
+        // ordinary pipeline as their fallback while the variant builds.
+        if (!depth_texture_variant) {
+          module = shaders_.GetTextureFormatVariant(
+              *pixel_shader, variant_modification.value, formats, !simple_pass, frame_ + 1);
+        }
+        const bool specialize_scaled_view =
+            texture_variant_scaled_formats && sampled && large_scissor &&
+            REXCVAR_GET(draw_resolution_scaled_texture_offsets) &&
+            REXCVAR_GET(native_specialize_texture_scaled_view_mask);
+        specialize_draw_state = large_scissor && REXCVAR_GET(native_specialize_texture_draw_state);
+        if (specialize_scaled_view || specialize_draw_state || detailed_geometry_formats ||
+            depth_texture_variant) {
+          scaled_view_formats = formats;
+          scaled_view_formats->scaled_slots = specialize_scaled_view ? sampled : 0;
+          scaled_view_modification = variant_modification.value;
+          if (detailed_geometry_formats) {
+            detailed_geometry_formats->scaled_slots = scaled_view_formats->scaled_slots;
+          }
+        }
       }
       if (module != VK_NULL_HANDLE) {
         bool pending;
         pipeline = get_pipeline(module, true, 0, pending, nullptr,
                                 &texture_format_pipeline_budget_[!simple_pass]);
-        const uint32_t fetch_log_bit = simple_pass ? kDrawLogFetchParameters
-                                                   : kDrawLogBlendFetchParameters;
+        const uint32_t fetch_log_bit =
+            texture_variant_scaled_formats ? kDrawLogScaledFetchParameters
+            : simple_pass                 ? kDrawLogFetchParameters
+                                          : kDrawLogBlendFetchParameters;
         if (pipeline != VK_NULL_HANDLE && formats.fetch_parameter_slots &&
             !(draw_logged_ & fetch_log_bit)) {
           draw_logged_ |= fetch_log_bit;
           REXGPU_INFO("Native renderer: first {}fetch parameter pixel shader variant {:016X}, "
                       "slots {:08X}",
-                      simple_pass ? "fullscreen " : "blend ", pixel_shader->ucode_data_hash(),
+                      texture_variant_scaled_formats ? "scaled "
+                          : simple_pass              ? "fullscreen "
+                                                     : "geometry ",
+                      pixel_shader->ucode_data_hash(),
                       formats.fetch_parameter_slots);
         }
         const uint32_t log_bit = simple_pass ? kDrawLogTextureFormatShader
@@ -3883,11 +4834,16 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                       pixel_shader->ucode_data_hash(), formats.slots,
                       formats.normalized, formats.point, formats.size_slots);
         }
-        const uint32_t lod_log_bit = simple_pass ? kDrawLogLodZero : kDrawLogGeometryLodZero;
+        const uint32_t lod_log_bit = specialize_lod_scaled
+                                         ? (simple_pass ? kDrawLogScaledLodZero
+                                                        : kDrawLogScaledGeometryLodZero)
+                                         : (simple_pass ? kDrawLogLodZero : kDrawLogGeometryLodZero);
         if (pipeline != VK_NULL_HANDLE && formats.lod_zero && !(draw_logged_ & lod_log_bit)) {
           draw_logged_ |= lod_log_bit;
           REXGPU_INFO("Native renderer: first {}LOD-zero pixel shader variant {:016X}, slots {:08X}",
-                      simple_pass ? "" : "geometry ", pixel_shader->ucode_data_hash(),
+                      specialize_lod_scaled ? (simple_pass ? "scaled " : "scaled geometry ")
+                                            : (simple_pass ? "" : "geometry "),
+                      pixel_shader->ucode_data_hash(),
                       formats.lod_zero);
         }
       }
@@ -4152,7 +5108,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // export to it.
   phase_timer.Next(DrawPhase::kLayouts);
   for (RenderTarget* target : color_targets) {
-    if (target && target->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+    if (target && target->ImageLayout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
       CommandRecorder* command_buffer =
           submitter_.OpenOutsideRenderPass(RenderPassEnd::kTargetLayout);
       if (command_buffer == nullptr) {
@@ -4161,7 +5117,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       render_targets_.Transition(command_buffer, *target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     }
   }
-  if (depth_target && depth_target->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+  if (depth_target && depth_target->ImageLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
     CommandRecorder* command_buffer = submitter_.OpenOutsideRenderPass(RenderPassEnd::kTargetLayout);
     if (command_buffer == nullptr) {
       return false;
@@ -4193,6 +5149,11 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     draw_textures_memo_.valid = false;
   }
   if (deferred_mask) deferred_stats_.served += std::popcount(deferred_mask);
+  if ((deferred_mask & defer_shader_inactive_3d_mask_) && !logged_deferred_stacked_resolve_) {
+    logged_deferred_stacked_resolve_ = true;
+    REXGPU_INFO("Native renderer: first full-resolve texture load deferred with an inactive "
+                "3D descriptor (native_defer_stacked_resolve_loads)");
+  }
   for (uint32_t remaining = deferred_mask; remaining; remaining &= remaining - 1) {
     const uint32_t index = uint32_t(std::countr_zero(remaining));
     const uint64_t bytes = texture_cache_->DeferredLoadGuestBytes(index);
@@ -4274,7 +5235,9 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     };
     auto texture_view = [&](const SpirvShader::TextureBinding& binding) -> VkImageView {
       const uint32_t deferred_slot = binding.fetch_constant & 31;
-      if (deferred_mask & (uint32_t(1) << deferred_slot)) {
+      if ((deferred_mask & (uint32_t(1) << deferred_slot)) &&
+          (binding.dimension == xenos::FetchOpDimension::k1D ||
+           binding.dimension == xenos::FetchOpDimension::k2D)) {
         scaled_texture_mask_ |= uint32_t(1) << deferred_slot;
         return deferred_views[deferred_slot];
       }
@@ -4353,6 +5316,191 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
     }
     draw_textures_memo_ = textures_from;
+  }
+
+  // The actual scaled mask is only known here, after the deferred-load
+  // generation guard, view lookup (including eager fallbacks) and binding
+  // memoization. The fragment state is from the exact system constants of
+  // the draw. Keep the ordinary pipeline available while this variant builds.
+  if (scaled_view_formats) {
+    phase_timer.Next(DrawPhase::kPipeline);
+    ++stats_exact_texture_variant_candidates_;
+    scaled_view_formats->scaled_mask = scaled_texture_mask_ & scaled_view_formats->scaled_slots;
+    if (specialize_draw_state) {
+      scaled_view_formats->draw_state_known = true;
+      // The flags before PrimitivePolygonal are vertex index, vertex position
+      // and compute memexport state. They cannot affect a fragment translation.
+      // Retain every fragment flag, including the alpha and depth fields.
+      constexpr uint32_t kFragmentFlags =
+          ~((UINT32_C(1) << SpirvShaderTranslator::kSysFlag_PrimitivePolygonal_Shift) - 1);
+      scaled_view_formats->draw_flags = system_constants.flags & kFragmentFlags;
+      scaled_view_formats->draw_alpha_to_mask = system_constants.alpha_to_mask;
+      // System constants also include vertex texture slots. Keep every slot
+      // the fragment shader samples or uses to calculate texture coordinates.
+      scaled_view_formats->draw_stacked_layer_wrap =
+          system_constants.textures_stacked_layer_wrap &
+          (pixel_shader->GetUsedTextureMaskAfterTranslation() |
+           pixel_shader->GetTextureSizeMaskAfterTranslation());
+    }
+    auto get_exact_pipeline = [&](const SpirvShader::TextureFormatSpecialization& formats,
+                                  bool detailed, uint32_t& budget) {
+      VkShaderModule module = shaders_.GetTextureFormatVariant(
+          *pixel_shader, scaled_view_modification, formats, !simple_pass, frame_ + 1,
+          detailed, depth_texture_variant);
+      if (module == VK_NULL_HANDLE) {
+        return VkPipeline(VK_NULL_HANDLE);
+      }
+      bool pending;
+      // Remember ready pipelines separately from the ordinary path. Module
+      // lookup above still updates the variant's last requested frame.
+      const size_t memo_index =
+          formats.depth_bounds ? 3 : depth_texture_variant ? 2 : detailed ? 1 : 0;
+      return get_pipeline(module, true, 0, pending, nullptr, &budget,
+                          &exact_pipeline_memos_[memo_index]);
+    };
+    VkPipeline exact_pipeline = VK_NULL_HANDLE;
+    if (detailed_geometry_formats) {
+      ++stats_detailed_geometry_candidates_;
+      auto& detailed = *detailed_geometry_formats;
+      detailed.scaled_mask = scaled_view_formats->scaled_mask;
+      detailed.draw_state_known = scaled_view_formats->draw_state_known;
+      detailed.draw_flags = scaled_view_formats->draw_flags;
+      detailed.draw_alpha_to_mask = scaled_view_formats->draw_alpha_to_mask;
+      detailed.draw_stacked_layer_wrap = scaled_view_formats->draw_stacked_layer_wrap;
+      exact_pipeline = get_exact_pipeline(detailed, true, detailed_geometry_pipeline_budget_);
+      if (exact_pipeline != VK_NULL_HANDLE) {
+        ++stats_detailed_geometry_draws_;
+        if (!(draw_logged_ & kDrawLogDetailedThreeSlotGeometry) &&
+            std::popcount(pixel_shader->GetUsedTextureMaskAfterTranslation()) == 3) {
+          draw_logged_ |= kDrawLogDetailedThreeSlotGeometry;
+          REXGPU_INFO("Native renderer: first detailed three-texture geometry variant {:016X}, "
+                      "size slots {:08X}, fetch parameter slots {:08X}",
+                      pixel_shader->ucode_data_hash(), detailed.size_slots,
+                      detailed.fetch_parameter_slots);
+        }
+        if (!(draw_logged_ & kDrawLogDetailedGeometry)) {
+          draw_logged_ |= kDrawLogDetailedGeometry;
+          REXGPU_INFO("Native renderer: first detailed multi-texture geometry variant {:016X}, "
+                      "size slots {:08X}, fetch parameter slots {:08X}",
+                      pixel_shader->ucode_data_hash(), detailed.size_slots,
+                      detailed.fetch_parameter_slots);
+        }
+      }
+    }
+    if (depth_texture_variant) {
+      ++stats_depth_texture_candidates_;
+      auto depth_formats = *scaled_view_formats;
+      exact_pipeline = get_exact_pipeline(depth_formats, false,
+                                          depth_texture_pipeline_budget_);
+      if (exact_pipeline == VK_NULL_HANDLE &&
+          (depth_formats.size_slots || depth_formats.fetch_parameter_slots)) {
+        // A single alpha-tested shadow material often samples many textures
+        // with different dimensions and mip counts. Keep exact signs, integer
+        // format and draw state while reading their fetch parameters normally.
+        // Prefer the fully specialized version whenever it is ready.
+        depth_formats.size_slots = 0;
+        depth_formats.size_words = {};
+        depth_formats.fetch_parameter_slots = 0;
+        depth_formats.fetch_parameters = {};
+        exact_pipeline = get_exact_pipeline(depth_formats, false,
+                                            depth_texture_pipeline_budget_);
+        if (exact_pipeline != VK_NULL_HANDLE) {
+          ++stats_depth_texture_dynamic_fetch_draws_;
+        }
+      }
+      if (exact_pipeline != VK_NULL_HANDLE) {
+        ++stats_depth_texture_draws_;
+        if (!(draw_logged_ & kDrawLogDepthTextureVariant)) {
+          draw_logged_ |= kDrawLogDepthTextureVariant;
+          REXGPU_INFO("Native renderer: first exact depth-only texture variant {:016X}, "
+                      "size slots {:08X}, fetch parameter slots {:08X}",
+                      pixel_shader->ucode_data_hash(), depth_formats.size_slots,
+                      depth_formats.fetch_parameter_slots);
+        }
+      }
+    } else if (exact_pipeline == VK_NULL_HANDLE &&
+        (scaled_view_formats->scaled_slots || scaled_view_formats->draw_state_known)) {
+      exact_pipeline = get_exact_pipeline(*scaled_view_formats, false,
+                                          texture_scaled_view_pipeline_budget_[!simple_pass]);
+    }
+    // The usual biased depth output forces the expensive texture shader to
+    // run before its depth test. An immutable lower bound of the current
+    // D32 surface can prove failure for an entire quad. Stencil actions
+    // on either kind of failure must keep the original byte.
+    // The detailed family already qualifies large draws with either a long
+    // guest shader or at least four sampled texture slots. Texture fetches
+    // expand into substantial host shader work even in short guest programs.
+    // In particular a four-fetch material may cost several milliseconds
+    // before late depth testing despite having fewer than 96 guest dwords.
+    const bool stencil_failure_keeps =
+        !pipeline_state.stencil_test ||
+        (pipeline_state.stencil_front[0] == VK_STENCIL_OP_KEEP &&
+         pipeline_state.stencil_front[2] == VK_STENCIL_OP_KEEP &&
+         pipeline_state.stencil_back[0] == VK_STENCIL_OP_KEEP &&
+         pipeline_state.stencil_back[2] == VK_STENCIL_OP_KEEP);
+    if (depth_bounds_.buffer() != VK_NULL_HANDLE && REXCVAR_GET(native_depth_bounds_pretest) &&
+        detailed_geometry_formats && depth_target && !simple_pass &&
+        depth_target->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        render_pass_key.samples == VK_SAMPLE_COUNT_1_BIT &&
+        polygon_offset_in_shader && !pipeline_state.depth_clamp &&
+        pixel_shader_modification.pixel.depth_stencil_mode ==
+            SpirvShaderTranslator::Modification::DepthStencilMode::kPolygonOffset &&
+        pipeline_state.depth_test && !pipeline_state.depth_write &&
+        (pipeline_state.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL ||
+         pipeline_state.depth_compare == VK_COMPARE_OP_GREATER) &&
+        stencil_failure_keeps &&
+        primitive_processing_result.host_draw_vertex_count >= 4096 &&
+        !memexport_used && !viz_survey && !zpd_counted && !IsVIZPredicateArmed() &&
+        !TraceWriter::active() && !scene_jitter_.armed && !render_targets_.scene_interval() &&
+        !SceneFramesEnabled() && !scene_frames_) {
+      ++stats_depth_bounds_candidates_;
+      auto formats = *detailed_geometry_formats;
+      formats.depth_bounds = true;
+      VkPipeline bounds_pipeline =
+          get_exact_pipeline(formats, true, depth_bounds_pipeline_budget_);
+      if (bounds_pipeline != VK_NULL_HANDLE &&
+          depth_bounds_.Prepare(render_targets_, *depth_target, extent, frame_ + 1,
+                                REXCVAR_GET(native_depth_bounds_monotone_reuse))) {
+        exact_pipeline = bounds_pipeline;
+        ++stats_depth_bounds_draws_;
+        if (!(draw_logged_ & kDrawLogDepthBoundsVariant)) {
+          draw_logged_ |= kDrawLogDepthBoundsVariant;
+          REXGPU_INFO("Native renderer: first conservative depth bounds variant {:016X}, "
+                      "{} guest dwords, {} sampled slots, stencil {}, {}x{} at {:.2f}x",
+                      pixel_shader->ucode_data_hash(), pixel_shader->ucode_dword_count(),
+                      std::popcount(pixel_shader->GetUsedTextureMaskAfterTranslation()),
+                      bool(pipeline_state.stencil_test), extent.width, extent.height,
+                      double(draw_scale4) * 0.25);
+        }
+      }
+    }
+    if (exact_pipeline != VK_NULL_HANDLE) {
+      pipeline = exact_pipeline;
+      ++stats_exact_texture_variant_draws_;
+      if (render_pass_key.samples != VK_SAMPLE_COUNT_1_BIT &&
+          !(draw_logged_ & kDrawLogMsaaTextureVariant)) {
+        draw_logged_ |= kDrawLogMsaaTextureVariant;
+        REXGPU_INFO("Native renderer: first exact MSAA post texture variant {:016X}, "
+                    "{}x MSAA, fetch slots {:08X}, scaled slots {:08X}",
+                    pixel_shader->ucode_data_hash(), uint32_t(render_pass_key.samples),
+                    scaled_view_formats->fetch_parameter_slots, scaled_view_formats->scaled_slots);
+      }
+      if (scaled_view_formats->scaled_slots && !(draw_logged_ & kDrawLogScaledViewMask)) {
+        draw_logged_ |= kDrawLogScaledViewMask;
+        REXGPU_INFO("Native renderer: first exact scaled-view mask pixel shader variant {:016X}, "
+                    "slots {:08X}, scaled {:08X}",
+                    pixel_shader->ucode_data_hash(), scaled_view_formats->scaled_slots,
+                    scaled_view_formats->scaled_mask);
+      }
+      if (scaled_view_formats->draw_state_known && !(draw_logged_ & kDrawLogTextureDrawState)) {
+        draw_logged_ |= kDrawLogTextureDrawState;
+        REXGPU_INFO("Native renderer: first exact fragment state pixel shader variant {:016X}, "
+                    "flags {:08X}, alpha-to-mask {:08X}, stacked wrap {:08X}",
+                    pixel_shader->ucode_data_hash(), scaled_view_formats->draw_flags,
+                    scaled_view_formats->draw_alpha_to_mask,
+                    scaled_view_formats->draw_stacked_layer_wrap);
+      }
+    }
   }
 
   // A draw under a VIZ ID whose survey is still in flight runs under its
@@ -4472,9 +5620,225 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     return false;
   }
 
+  // Twin draw culling (native_twin_draw_culling, TwinDraws): a source draw
+  // rejects samples by depth only; a target draw changes nothing when no
+  // sample passes. Both against reversed D32 depth, with the geometry and
+  // the fragment depth computation in the signature.
+  phase_timer.Next(DrawPhase::kRecord);
+  bool twin_source = false, twin_target = false;
+  TwinDraws::DrawKey twin_key;
+  std::array<std::pair<uint32_t, uint32_t>, 8> twin_ranges;
+  if (twin_draws_.initialized() && REXCVAR_GET(native_twin_draw_culling) && depth_target &&
+      depth_target->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT && pipeline_state.depth_test &&
+      (pipeline_state.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL ||
+       pipeline_state.depth_compare == VK_COMPARE_OP_GREATER) &&
+      !pipeline_state.rasterizer_discard && !memexport_used && !viz_survey &&
+      !primitive_processing_result.IsTessellated() &&
+      !vertex_shader->GetUsedTextureMaskAfterTranslation() &&
+      !(pixel_shader && pixel_shader->writes_depth()) && !TraceWriter::active() &&
+      !scene_jitter_.armed && !render_targets_.scene_interval() && !SceneFramesEnabled() &&
+      !scene_frames_ && draw_read_ranges_.size() < twin_ranges.size()) {
+    const auto colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+    twin_source =
+        (!pixel_shader ||
+         (!pixel_shader->kills_pixels() &&
+          !(colorcontrol.alpha_test_enable &&
+            colorcontrol.alpha_func != xenos::CompareFunction::kAlways) &&
+          !draw_util::DoesCoverageDependOnAlpha(colorcontrol))) &&
+        (!pipeline_state.stencil_test ||
+         (pipeline_state.stencil_front[3] == VK_COMPARE_OP_ALWAYS &&
+          pipeline_state.stencil_back[3] == VK_COMPARE_OP_ALWAYS)) &&
+        (regs[XE_GPU_REG_PA_SC_AA_MASK] & 0xFFFF) == 0xFFFF;
+    twin_target = !pipeline_state.stencil_test ||
+                  (pipeline_state.stencil_front[0] == VK_STENCIL_OP_KEEP &&
+                   pipeline_state.stencil_front[2] == VK_STENCIL_OP_KEEP &&
+                   pipeline_state.stencil_back[0] == VK_STENCIL_OP_KEEP &&
+                   pipeline_state.stencil_back[2] == VK_STENCIL_OP_KEEP);
+    // The vertex shader's position computation: its slice where the analysis
+    // found one (passes drawing the same meshes use different guest shaders
+    // for their other exports), else the whole shader.
+    const Shader::PositionSlice& position_slice = vertex_shader->position_slice();
+    const uint64_t vs_position =
+        position_slice.valid ? position_slice.hash : vertex_shader->ucode_data_hash();
+    if (twin_source || twin_target) {
+      const uint32_t geometry[] = {uint32_t(vs_position),
+                                   uint32_t(vs_position >> 32),
+                                   index_range.first,
+                                   index_range.second,
+                                   primitive_processing_result.host_draw_vertex_count,
+                                   uint32_t(primitive_processing_result.host_primitive_type),
+                                   uint32_t(depth_target->id),
+                                   uint32_t(depth_target->id >> 32)};
+      twin_key.geometry_key = XXH3_64bits(geometry, sizeof(geometry));
+      if (!twin_draws_.WantsSignature(twin_key.geometry_key)) {
+        twin_source = false;
+        twin_target = false;
+      }
+    }
+    if (twin_source || twin_target) {
+      // Gathered and hashed at once (a hash update a field costs more).
+      std::vector<uint8_t>& twin_bytes = twin_signature_bytes_;
+      twin_bytes.clear();
+      auto add = [&twin_bytes](const void* data, size_t size) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        twin_bytes.insert(twin_bytes.end(), bytes, bytes + size);
+      };
+      // The position-relevant part of the translation (Position is Invariant,
+      // vertex shaders NoContraction: the interpolators a pixel shader needs
+      // don't change it, nor, with a slice, the dynamically addressable
+      // registers it doesn't use).
+      const uint32_t vs_identity[3] = {uint32_t(vs_position), uint32_t(vs_position >> 32),
+                                       uint32_t(position_slice.valid)};
+      add(vs_identity, sizeof(vs_identity));
+      SpirvShaderTranslator::Modification vs_position_modification = vertex_shader_modification;
+      vs_position_modification.vertex.interpolator_mask = 0;
+      if (position_slice.valid) {
+        vs_position_modification.vertex.dynamic_addressable_register_count = 0;
+      }
+      add(&vs_position_modification.value, sizeof(vs_position_modification.value));
+      // The fragment depth the pixel shader outputs (float24 conversion,
+      // shader polygon offset); early tests change when, not what.
+      using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
+      DepthStencilMode depth_mode = pixel_shader_modification.pixel.depth_stencil_mode;
+      if (depth_mode == DepthStencilMode::kEarlyHint) {
+        depth_mode = DepthStencilMode::kNoModifiers;
+      }
+      const uint32_t depth_output[3] = {
+          pixel_shader ? uint32_t(depth_mode) : 0xFFu,
+          pixel_shader ? uint32_t(pixel_shader_modification.pixel.contraction_allowed) : 0u,
+          uint32_t(polygon_offset_in_shader)};
+      add(depth_output, sizeof(depth_output));
+      const uint32_t primitive[5] = {
+          uint32_t(primitive_processing_result.host_primitive_type),
+          uint32_t(primitive_processing_result.host_vertex_shader_type),
+          primitive_processing_result.host_draw_vertex_count,
+          uint32_t(primitive_processing_result.index_buffer_type), draw_scale4};
+      add(primitive, sizeof(primitive));
+      static constexpr uint32_t kTwinRegisters[] = {
+          XE_GPU_REG_VGT_DRAW_INITIATOR,         XE_GPU_REG_VGT_DMA_BASE,
+          XE_GPU_REG_VGT_DMA_SIZE,               XE_GPU_REG_VGT_INDX_OFFSET,
+          XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX, XE_GPU_REG_VGT_MIN_VTX_INDX,
+          XE_GPU_REG_VGT_MAX_VTX_INDX,           XE_GPU_REG_PA_SU_SC_MODE_CNTL,
+          XE_GPU_REG_PA_CL_CLIP_CNTL,            XE_GPU_REG_PA_CL_VTE_CNTL,
+          XE_GPU_REG_PA_SU_VTX_CNTL,             XE_GPU_REG_PA_SC_WINDOW_OFFSET,
+          XE_GPU_REG_PA_SU_POINT_SIZE,           XE_GPU_REG_PA_SU_POINT_MINMAX,
+          XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE, XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET,
+          XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_SCALE, XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_OFFSET,
+          XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL,    XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR,
+          XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL,    XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR};
+      for (uint32_t register_index : kTwinRegisters) {
+        const uint32_t value = regs[register_index];
+        add(&value, sizeof(value));
+      }
+      // The constants and vertex fetch constants the position computation (or
+      // the whole vertex shader) reads.
+      const Shader::ConstantRegisterMap& constant_map = vertex_shader->constant_register_map();
+      const bool float_dynamic = position_slice.valid ? position_slice.float_dynamic_addressing
+                                                      : constant_map.float_dynamic_addressing;
+      const uint64_t* float_bitmap =
+          position_slice.valid ? position_slice.float_bitmap : constant_map.float_bitmap;
+      const uint32_t* fetch_bitmap = position_slice.valid ? position_slice.vertex_fetch_bitmap
+                                                          : constant_map.vertex_fetch_bitmap;
+      if (float_dynamic) {
+        add(&regs.values[XE_GPU_REG_SHADER_CONSTANT_000_X], sizeof(uint32_t) * 4 * 256);
+      } else {
+        for (uint32_t word = 0; word < 4; ++word) {
+          for (uint64_t bits = float_bitmap[word]; bits; bits &= bits - 1) {
+            const uint32_t i = word * 64 + uint32_t(std::countr_zero(bits));
+            add(&i, sizeof(i));
+            add(&regs.values[XE_GPU_REG_SHADER_CONSTANT_000_X + i * 4], sizeof(uint32_t) * 4);
+          }
+        }
+      }
+      if (position_slice.valid) {
+        // Only the bool constants the slice's conditions read (no loops).
+        for (uint32_t word = 0; word < 8; ++word) {
+          const uint32_t bools =
+              regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + word] &
+              position_slice.bool_bitmap[word];
+          add(&bools, sizeof(bools));
+        }
+      } else {
+        add(&regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+            sizeof(uint32_t) * (XE_GPU_REG_SHADER_CONSTANT_LOOP_31 -
+                                XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + 1));
+      }
+      for (uint32_t word = 0; word < 3; ++word) {
+        for (uint32_t bits = fetch_bitmap[word]; bits; bits &= bits - 1) {
+          const uint32_t i = word * 32 + uint32_t(std::countr_zero(bits));
+          add(&i, sizeof(i));
+          add(&regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + i * 2], sizeof(uint32_t) * 2);
+        }
+      }
+      // Host rasterization state, viewport, scissor and depth bias.
+      const uint8_t raster[9] = {
+          pipeline_state.topology,     pipeline_state.primitive_restart,
+          pipeline_state.patch_control_points, pipeline_state.polygon_mode,
+          pipeline_state.cull_mode,    pipeline_state.front_face,
+          pipeline_state.depth_clamp,  pipeline_state.rasterizer_discard,
+          pipeline_state.depth_bias};
+      add(raster, sizeof(raster));
+      add(&dynamic_state.viewport, sizeof(dynamic_state.viewport));
+      add(&dynamic_state.scissor, sizeof(dynamic_state.scissor));
+      const float depth_bias[2] = {dynamic_state.depth_bias_constant,
+                                   dynamic_state.depth_bias_slope};
+      add(depth_bias, sizeof(depth_bias));
+      add(&dynamic_state.depth_bias_force_unorm, sizeof(dynamic_state.depth_bias_force_unorm));
+      // System constants of the vertex position and the fragment depth (field
+      // by field: the structure has padding).
+      const uint32_t depth_flags =
+          system_constants.flags &
+          ((UINT32_C(1) << (SpirvShaderTranslator::kSysFlag_DepthFloat24_Shift + 1)) - 1);
+      add(&depth_flags, sizeof(depth_flags));
+      add(&system_constants.vertex_index_load_address,
+          sizeof(system_constants.vertex_index_load_address));
+      add(&system_constants.vertex_index_endian, sizeof(system_constants.vertex_index_endian));
+      add(&system_constants.line_loop_closing_index,
+          sizeof(system_constants.line_loop_closing_index));
+      add(&system_constants.vertex_base_index, sizeof(system_constants.vertex_base_index));
+      add(&system_constants.vertex_index_reset, sizeof(system_constants.vertex_index_reset));
+      add(system_constants.user_clip_planes, sizeof(system_constants.user_clip_planes));
+      add(system_constants.ndc_scale, sizeof(system_constants.ndc_scale));
+      add(system_constants.ndc_offset, sizeof(system_constants.ndc_offset));
+      add(&system_constants.point_vertex_diameter_min,
+          sizeof(system_constants.point_vertex_diameter_min));
+      add(&system_constants.point_vertex_diameter_max,
+          sizeof(system_constants.point_vertex_diameter_max));
+      add(system_constants.point_constant_diameter,
+          sizeof(system_constants.point_constant_diameter));
+      add(system_constants.point_screen_diameter_to_ndc_radius,
+          sizeof(system_constants.point_screen_diameter_to_ndc_radius));
+      const float poly_offset[4] = {system_constants.edram_poly_offset_front_scale,
+                                    system_constants.edram_poly_offset_back_scale,
+                                    system_constants.edram_poly_offset_front_offset,
+                                    system_constants.edram_poly_offset_back_offset};
+      add(poly_offset, sizeof(poly_offset));
+      twin_key.signature = XXH3_64bits(twin_bytes.data(), twin_bytes.size());
+      twin_key.depth_target = depth_target;
+      twin_key.depth_target_id = depth_target->id;
+      twin_key.depth_lower_bound_version = depth_target->depth_lower_bound_version;
+      twin_key.depth_compare = pipeline_state.depth_compare;
+      size_t twin_range_count = 0;
+      for (const std::pair<uint32_t, uint32_t>& range : draw_read_ranges_) {
+        twin_ranges[twin_range_count++] = range;
+      }
+      twin_ranges[twin_range_count++] = index_range;
+      twin_key.ranges = twin_ranges.data();
+      twin_key.range_count = twin_range_count;
+    }
+  }
+  // Other occlusion queries this draw has or may open (only one may be
+  // active), or a VIZ predicate (conditional rendering doesn't nest).
+  const bool twin_other_queries =
+      zpd_counted || viz_survey || active_segment_.report || active_segment_.segment_active ||
+      IsVIZPredicateArmed() ||
+      (REXCVAR_GET(occlusion_query_viz) && regs.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena);
+  if (twin_draws_.group_open() && twin_other_queries) {
+    twin_draws_.CloseGroup(*command_buffer);
+  }
+
   // Counted by the occlusion query of the open report (a segment of it per
   // render pass; samples at the scale, normalised by its area).
-  phase_timer.Next(DrawPhase::kRecord);
   UpdateQuerySegment(draw_scale4 * draw_scale4, false, viz_survey);
   if (viz_survey) {
     // Measured if the segment carries its ID (else the base falls back).
@@ -4487,6 +5851,19 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     conditional_rendering_info.buffer = viz_predicate_buffer;
     conditional_rendering_info.offset = viz_predicate_offset;
     command_buffer->CmdVkBeginConditionalRenderingEXT(conditional_rendering_info.buffer, conditional_rendering_info.offset, conditional_rendering_info.flags);
+  }
+  // A twin target under its group's result; a source counted in a group.
+  TwinDraws::Predicate twin_predicate;
+  if (twin_source || twin_target) {
+    const bool twin_queries =
+        !twin_other_queries && !active_segment_.segment_active && viz_predicate_buffer == VK_NULL_HANDLE;
+    twin_predicate = twin_draws_.BeforeDraw(twin_key, twin_source, twin_target, twin_queries,
+                                            uint32_t(REXCVAR_GET(native_twin_draw_group)),
+                                            *command_buffer);
+    if (twin_predicate.buffer != VK_NULL_HANDLE) {
+      command_buffer->CmdVkBeginConditionalRenderingEXT(twin_predicate.buffer,
+                                                        twin_predicate.offset, 0);
+    }
   }
 
   // Device-loss breadcrumbs (ReIGlue 1100): the work recorded for this draw
@@ -4550,6 +5927,12 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   if (viz_predicate_buffer != VK_NULL_HANDLE) {
     command_buffer->CmdVkEndConditionalRenderingEXT();
+  }
+  if (twin_predicate.buffer != VK_NULL_HANDLE) {
+    command_buffer->CmdVkEndConditionalRenderingEXT();
+  }
+  if (twin_source || twin_target) {
+    twin_draws_.AfterDraw(*command_buffer);
   }
   // The draw command itself is not work recorded before the next draw.
   command_buffer->TakeBreadcrumbWork();
@@ -4630,6 +6013,11 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 void NativeCommandProcessor::OnDrawRenderPassEnding() {
   // The report and VIZ ID stay open: the next draw opens a new segment.
   CloseQuerySegment();
+  if (twin_draws_.group_open()) {
+    if (CommandRecorder* command_buffer = submitter_.open_command_buffer()) {
+      twin_draws_.CloseGroup(*command_buffer);
+    }
+  }
 }
 
 void NativeCommandProcessor::RecordQueryResolves() {
@@ -4841,11 +6229,20 @@ bool NativeCommandProcessor::CloseQuery(ReportHandle report_handle, const VIZQue
 }
 
 void NativeCommandProcessor::PumpQueryResolves() {
-  if (!query_pool_ || query_resolves_in_flight_.empty()) {
+  if (clear_query_resolves_in_flight_.empty() &&
+      (!query_pool_ || query_resolves_in_flight_.empty())) {
     return;
   }
   uint64_t completed = submitter_.completed();
-  if (query_resolves_in_flight_.front().submission > completed) {
+  while (!clear_query_resolves_in_flight_.empty() &&
+         clear_query_resolves_in_flight_.front().submission <= completed) {
+    const auto resolve = clear_query_resolves_in_flight_.front();
+    clear_query_resolves_in_flight_.pop_front();
+    OnZPDQueryResolved(resolve.report_handle,
+                       XenosZPDReport::FromNativeQuery(resolve.guest_samples), 1);
+  }
+  if (!query_pool_ || query_resolves_in_flight_.empty() ||
+      query_resolves_in_flight_.front().submission > completed) {
     return;
   }
   query_pool_->InvalidateReadback();

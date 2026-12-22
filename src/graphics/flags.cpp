@@ -14,8 +14,9 @@
 #include <rex/platform.h>
 #include <rex/ui/renderdoc_api.h>
 
-REXCVAR_DEFINE_BOOL(gpu_allow_invalid_fetch_constants, false, "GPU",
-                    "Allow invalid fetch constants");
+REXCVAR_DEFINE_BOOL(gpu_allow_invalid_fetch_constants, true, "GPU",
+                    "Draw with vertex and texture fetch constants whose type is not the expected "
+                    "one, as the console does, instead of skipping the draw or the texture");
 REXCVAR_DEFINE_BOOL(gpu_allow_invalid_upload_range, false, "GPU",
                     "Allows games to read data from pages that are marked as no access.");
 REXCVAR_DEFINE_BOOL(native_2x_msaa, true, "GPU", "Enable native 2x MSAA");

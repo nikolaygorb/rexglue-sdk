@@ -68,6 +68,19 @@ REXCVAR_DEFINE_BOOL(native_transfer_specialize_2x, true, "GPU",
                     "Specialize EDRAM transfers involving depth between 32-bit single-sample "
                     "surfaces at 2x for their formats and use integer tile addressing.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_transfer_specialize_scaled, true, "GPU",
+                    "Use integer tile addressing for EDRAM transfers involving depth between "
+                    "32-bit single-sample surfaces at the same scale above 1x, including "
+                    "fractional scales.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_transfer_specialize_color, true, "GPU",
+                    "Also specialize the existing same-layout 32-bit single-sample colour "
+                    "format conversions for their exact source and destination formats.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(native_transfer_specialize_msaa_alias, true, "GPU",
+                    "Use direct integer sample addressing for matching RGBA8 1x/4x EDRAM "
+                    "aliases at integer resolution scales.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::native {
 
@@ -79,6 +92,13 @@ namespace shaders {
 namespace util = ui::vulkan::util;
 
 namespace {
+
+// The specialization word uses bits 0-7 for formats and 8-12 for scale4.
+// The next bit selects the matching-layout MSAA transfer. The biased word
+// must also fit in the 15 high bits of the pipeline cache key.
+constexpr uint32_t kTransferMsaaAliasBit = 1u << 13;
+static_assert(kScale4Max < 32);
+static_assert(1 + ((31u << 8) | 255u | kTransferMsaaAliasBit) < (1u << 15));
 
 // Native renderer (rexgpu-native): EDRAM tiles one host render target leaves,
 // brought into another one over the same tiles, as the EDRAM would read them:
@@ -128,7 +148,8 @@ layout(push_constant) uniform Constants {
   uint tile_count;
 } c;
 
-// Low nibble: source format. Next nibble: destination format. Bit 8: 2x.
+// Low nibble: source format. Next nibble: destination format. Bits 8-12:
+// the common scale in quarters. Bit 13 selects the matching 1x/4x RGBA8 alias.
 layout(constant_id = 0) const uint transfer_variant = 0xFFFFFFFFu;
 #define SRC_FORMAT (transfer_variant == 0xFFFFFFFFu ? c.src_format : transfer_variant & 15u)
 #define DST_FORMAT (transfer_variant == 0xFFFFFFFFu ? c.dst_format : (transfer_variant >> 4u) & 15u)
@@ -283,16 +304,33 @@ void SourceTexel(uint dst_sample, out ivec2 src_pixel, out uint src_sample) {
   return;
 #endif
   if (transfer_variant != 0xFFFFFFFFu) {
-    // Both surfaces have the same integer scale, so the subpixel within the
-    // guest pixel stays at the same host offset after the tile is moved.
-    const uint scale_shift = (transfer_variant >> 8u) & 1u;
-    const uint tile_width = 80u << scale_shift;
-    const uint half_width = 40u << scale_shift;
-    const uint tile_height_shift = 4u + scale_shift;
-    const uint tile_height_mask = (1u << tile_height_shift) - 1u;
+    if ((transfer_variant & 0x2000u) != 0u) {
+      // Same tile rows and columns, and the 4x tile is half as wide and tall
+      // as the 1x tile. Tile dimensions are multiples of the interleave
+      // period, so the existing sample mapping applies to global pixels.
+      // Keep the host subpixel within the guest pixel at every integer scale.
+      const uint scale = (transfer_variant >> 10u) & 7u;
+      uvec2 pixel = uvec2(gl_FragCoord.xy);
+      uvec2 guest = pixel / scale;
+#if SRC_MS
+      uvec2 source = FromTileSample(guest, 2u, src_sample);
+#else
+      uvec2 source = ToTileSample(guest, dst_sample, 2u);
+      src_sample = 0u;
+#endif
+      src_pixel = ivec2(source * scale + pixel % scale);
+      return;
+    }
+    // Both surfaces have the same quarter-step scale. The 80x16 tile and
+    // its 40-pixel halves have integer host extents at every such scale,
+    // so the host pixel's offset within the tile is preserved exactly.
+    const uint scale4 = transfer_variant >> 8u;
+    const uint tile_width = 20u * scale4;
+    const uint half_width = 10u * scale4;
+    const uint tile_height = 4u * scale4;
     uvec2 pixel = uvec2(gl_FragCoord.xy);
     uint column = pixel.x / tile_width;
-    uint row = pixel.y >> tile_height_shift;
+    uint row = pixel.y / tile_height;
     uint relative =
         (c.dst_base + column + row * c.dst_pitch_tiles + c.tile_count - c.src_base) % c.tile_count;
     uint source_row = relative / c.src_pitch_tiles;
@@ -302,7 +340,7 @@ void SourceTexel(uint dst_sample, out ivec2 src_pixel, out uint src_sample) {
     x = x < half_width ? x + half_width : x - half_width;
 #endif
     src_pixel = ivec2(source_column * tile_width + x,
-                      (source_row << tile_height_shift) + (pixel.y & tile_height_mask));
+                      source_row * tile_height + (pixel.y - row * tile_height));
     src_sample = 0u;
     return;
   }
@@ -391,6 +429,12 @@ void main() {
 #else
   vec4 color = FETCH(src_color, src_pixel, src_sample);
 #if !DST_DEPTH
+  if (transfer_variant != 0xFFFFFFFFu && (transfer_variant & 0x2000u) != 0u) {
+    // Both views are RGBA8 UNORM, whose sampled values round back to the
+    // same eight-bit components when written to the destination.
+    out_color = color;
+    return;
+  }
   if (dst_64bpp != 0u) {
     out_color = color;
     return;
@@ -434,6 +478,8 @@ enum LogReason : uint32_t {
   kLogDescriptors = 1u << 2,
   kLogSameLayoutCopy = 1u << 3,
   kLogSameLayoutDraw = 1u << 4,
+  kLogSpecializedColor = 1u << 5,
+  kLogSpecializedMsaaAlias = 1u << 6,
 };
 
 // As kEdramTransferShaderBody's push constants.
@@ -1008,24 +1054,47 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
                      (uint32_t(dst.depth) << 2) |
                      (uint32_t(src.samples != VK_SAMPLE_COUNT_1_BIT) << 1) |
                      uint32_t(dst.samples != VK_SAMPLE_COUNT_1_BIT);
-  const bool scale_2x = src.scale4 == 2 * kScale4Min && src.scale4 == dst.scale4;
-  const bool integer_tile_variant =
-      specialize && (src.depth || dst.depth) && !src.surface.is_64bpp && !dst.surface.is_64bpp &&
-      src.msaa == xenos::MsaaSamples::k1X && dst.msaa == xenos::MsaaSamples::k1X &&
-      src.samples == VK_SAMPLE_COUNT_1_BIT &&
-      dst.samples == VK_SAMPLE_COUNT_1_BIT && src.format < 16 && dst.format < 16 &&
-      ((src.scale4 == kScale4Min && dst.scale4 == kScale4Min &&
-        REXCVAR_GET(native_transfer_specialize_1x)) ||
-       (scale_2x && REXCVAR_GET(native_transfer_specialize_2x)));
-  const uint32_t transfer_variant = src.format | (dst.format << 4) | (uint32_t(scale_2x) << 8);
+  const bool scale_2x = src.scale4 == 2 * kScale4Min;
+  const bool specialize_scale =
+      src.scale4 == dst.scale4 &&
+      ((src.scale4 == kScale4Min && REXCVAR_GET(native_transfer_specialize_1x)) ||
+       (src.scale4 > kScale4Min && src.scale4 <= kScale4Max &&
+        REXCVAR_GET(native_transfer_specialize_scaled) &&
+        (!scale_2x || REXCVAR_GET(native_transfer_specialize_2x))));
+  const bool color_conversion = same_layout && !src.depth && !dst.depth &&
+                                src.format != dst.format &&
+                                REXCVAR_GET(native_transfer_specialize_color);
+  const bool integer_msaa_scale = src.scale4 == dst.scale4 &&
+                                  src.scale4 >= kScale4Min && src.scale4 <= kScale4Max &&
+                                  src.scale4 % 4 == 0;
+  const RenderTarget& single = src.samples == VK_SAMPLE_COUNT_1_BIT ? src : dst;
+  const RenderTarget& multi = src.samples == VK_SAMPLE_COUNT_1_BIT ? dst : src;
+  const bool msaa_alias = specialize && REXCVAR_GET(native_transfer_specialize_msaa_alias) &&
+                          integer_msaa_scale && !src.depth && !dst.depth &&
+                          src.format == uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8) &&
+                          dst.format == src.format &&
+                          src.vk_format == VK_FORMAT_R8G8B8A8_UNORM &&
+                          dst.vk_format == src.vk_format &&
+                          single.samples == VK_SAMPLE_COUNT_1_BIT &&
+                          multi.samples == VK_SAMPLE_COUNT_4_BIT &&
+                          HasEquivalentMsaaAliasLayout(single.surface, multi.surface,
+                                                       render_targets_->tile_count());
+  const bool specialized_variant =
+      msaa_alias || (specialize && (src.depth || dst.depth || color_conversion) &&
+                     !src.surface.is_64bpp && !dst.surface.is_64bpp &&
+                     src.msaa == xenos::MsaaSamples::k1X && dst.msaa == xenos::MsaaSamples::k1X &&
+                     src.samples == VK_SAMPLE_COUNT_1_BIT && dst.samples == VK_SAMPLE_COUNT_1_BIT &&
+                     src.format < 16 && dst.format < 16 && specialize_scale);
+  const uint32_t transfer_variant = src.format | (dst.format << 4) | (src.scale4 << 8) |
+                                    (msaa_alias ? kTransferMsaaAliasBit : 0u);
   uint64_t key = uint64_t(uint32_t(dst.vk_format)) | (uint64_t(variant) << 32) |
                  (uint64_t(kind) << 40) | (uint64_t(dst.samples) << 42);
-  if (integer_tile_variant) {
+  if (specialized_variant) {
     key |= uint64_t(1 + transfer_variant) << 49;
   }
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
-    if (integer_tile_variant && it->second == VK_NULL_HANDLE) {
+    if (specialized_variant && it->second == VK_NULL_HANDLE) {
       return GetPipeline(src, dst, kind, sample_shading, stencil_sample_mask, same_layout, false);
     }
     return it->second;
@@ -1051,7 +1120,7 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
     const VkSpecializationMapEntry transfer_entry = {0, 0, sizeof(transfer_variant)};
     const VkSpecializationInfo transfer_spec = {1, &transfer_entry, sizeof(transfer_variant),
                                                 &transfer_variant};
-    if (integer_tile_variant) {
+    if (specialized_variant) {
       stages[1].pSpecializationInfo = &transfer_spec;
     }
     VkPipelineVertexInputStateCreateInfo vertex_input = {};
@@ -1145,8 +1214,20 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
     }
   }
   pipelines_.emplace(key, pipeline);
+  if (pipeline != VK_NULL_HANDLE && msaa_alias && !(logged_ & kLogSpecializedMsaaAlias)) {
+    logged_ |= kLogSpecializedMsaaAlias;
+    REXGPU_INFO("Native renderer: first specialized RGBA8 MSAA alias transfer at tile {}, "
+                "{}x to {}x MSAA, scale {:.2f}", src.surface.base_tiles, uint32_t(src.samples),
+                uint32_t(dst.samples), float(src.scale4) / 4.0f);
+  }
+  if (pipeline != VK_NULL_HANDLE && specialized_variant && color_conversion &&
+      !(logged_ & kLogSpecializedColor)) {
+    logged_ |= kLogSpecializedColor;
+    REXGPU_INFO("Native renderer: first specialized same-layout colour transfer, "
+                "format {} -> {} at {:.2f}x", src.format, dst.format, float(src.scale4) / 4.0f);
+  }
   if (pipeline == VK_NULL_HANDLE) {
-    if (integer_tile_variant) {
+    if (specialized_variant) {
       return GetPipeline(src, dst, kind, sample_shading, stencil_sample_mask, same_layout, false);
     }
     LogOnce(kLogPipeline, "failed to create an EDRAM transfer pipeline");

@@ -116,15 +116,24 @@ bool Pipelines::Initialize(Submitter& submitter) {
   shared_memory_binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   shared_memory_binding.descriptorCount = shared_memory_binding_count_;
   shared_memory_binding.stageFlags = guest_stages_;
-  VkDescriptorSetLayoutBinding shared_memory_bindings[2] = {shared_memory_binding, {}};
+  VkDescriptorSetLayoutBinding shared_memory_bindings[3] = {shared_memory_binding, {}, {}};
+  uint32_t shared_binding_count = 1;
   if (motion_capture_binding_) {
     // Object motion: the vertex shaders' position capture.
-    shared_memory_bindings[1].binding = SpirvShaderTranslator::kMotionCaptureBinding;
-    shared_memory_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    shared_memory_bindings[1].descriptorCount = 1;
-    shared_memory_bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    VkDescriptorSetLayoutBinding& binding = shared_memory_bindings[shared_binding_count++];
+    binding.binding = SpirvShaderTranslator::kMotionCaptureBinding;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
   }
-  layout_info.bindingCount = motion_capture_binding_ ? 2 : 1;
+  if (depth_bounds_binding_) {
+    VkDescriptorSetLayoutBinding& binding = shared_memory_bindings[shared_binding_count++];
+    binding.binding = SpirvShaderTranslator::kNativeDepthBoundsBinding;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  }
+  layout_info.bindingCount = shared_binding_count;
   layout_info.pBindings = shared_memory_bindings;
   if (dfn.vkCreateDescriptorSetLayout(device, &layout_info, nullptr, &shared_memory_set_layout_) !=
       VK_SUCCESS) {
@@ -382,7 +391,9 @@ void Pipelines::Shutdown() {
                                shared_memory_set_layout_);
     util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device, empty_set_layout_);
   }
+  variant_pipelines_.clear();
   pipelines_.clear();
+  pipeline_request_count_ = 0;
   tessellation_vertex_shader_attempted_[0] = false;
   tessellation_vertex_shader_attempted_[1] = false;
   tessellation_control_shaders_.clear();
@@ -614,8 +625,13 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
       *requested_first_out = true;
     }
     auto new_entry = std::make_unique<Entry>();
+    new_entry->variant_budget = variant_budget;
     entry = new_entry.get();
-    pipelines_.emplace(key, std::move(new_entry));
+    auto inserted = pipelines_.emplace(key, std::move(new_entry)).first;
+    if (variant_budget) {
+      variant_pipelines_[pixel_shader].push_back(&inserted->first);
+    }
+    ++pipeline_request_count_;
     if ((allow_async || variant_budget) && !workers_.empty()) {
       {
         std::lock_guard<std::mutex> lock(jobs_mutex_);
@@ -653,6 +669,37 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
     }
   }
   return entry->pipeline.load(std::memory_order_relaxed);
+}
+
+bool Pipelines::RetireTextureVariant(VkShaderModule module, uint32_t& retired_pipelines) {
+  if (module == VK_NULL_HANDLE) {
+    return true;
+  }
+  auto variant = variant_pipelines_.find(module);
+  if (variant == variant_pipelines_.end()) {
+    return true;
+  }
+  // A queued or running creation still holds the module and Entry pointer.
+  // Acquire the worker's done flag before reading or destroying its pipeline.
+  for (const PipelineKey* key : variant->second) {
+    if (!pipelines_.find(*key)->second->done.load(std::memory_order_acquire)) {
+      return false;
+    }
+  }
+  const auto* device = submitter_->vulkan_device();
+  for (const PipelineKey* key : variant->second) {
+    auto it = pipelines_.find(*key);
+    Entry& entry = *it->second;
+    VkPipeline pipeline = entry.pipeline.load(std::memory_order_relaxed);
+    if (pipeline != VK_NULL_HANDLE) {
+      device->functions().vkDestroyPipeline(device->device(), pipeline, nullptr);
+    }
+    ++*entry.variant_budget;
+    ++retired_pipelines;
+    pipelines_.erase(it);
+  }
+  variant_pipelines_.erase(variant);
+  return true;
 }
 
 VkShaderModule Pipelines::GetTessellationVertexShader(bool adaptive) {

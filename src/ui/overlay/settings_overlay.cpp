@@ -100,14 +100,17 @@ static rex::ui::VirtualKey ImGuiKeyToVirtualKey(ImGuiKey key) {
     case ImGuiKey_DownArrow:
       return VK::kDown;
     case ImGuiKey_LeftShift:
+      return VK::kLShift;
     case ImGuiKey_RightShift:
-      return VK::kShift;
+      return VK::kRShift;
     case ImGuiKey_LeftCtrl:
+      return VK::kLControl;
     case ImGuiKey_RightCtrl:
-      return VK::kControl;
+      return VK::kRControl;
     case ImGuiKey_LeftAlt:
+      return VK::kLMenu;
     case ImGuiKey_RightAlt:
-      return VK::kMenu;
+      return VK::kRMenu;
     case ImGuiKey_CapsLock:
       return VK::kCapital;
     case ImGuiKey_NumLock:

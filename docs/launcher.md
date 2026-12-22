@@ -167,7 +167,8 @@ its own.
 
 Controls > Edit bindings opens a picture of an Xbox 360 style pad (drawn by the launcher, no artwork) with a box per
 button showing its keys. Pick a button, then **+ Add** and press a key, a combination (Shift, Ctrl, Alt + a key),
-a mouse button or the wheel; × removes a key, Esc cancels, Delete clears the row. A key bound to two buttons is
+a mouse button or the wheel; × removes a key, Esc cancels, Delete clears the row. Shift, Ctrl or Alt alone binds the
+key of the side pressed (`LShift`, `RCtrl`); in a combination either side works. A key bound to two buttons is
 marked. These are the 25 `keybind_*` settings of the mouse and keyboard driver (Reset uses the release reference), in
 `settings/mapping.toml`; the title's own `keybind` rows are under PC actions. Gamepad buttons themselves are not
 remapped (the SDK has no such setting).

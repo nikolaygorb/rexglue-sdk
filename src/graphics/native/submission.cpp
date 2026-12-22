@@ -23,6 +23,8 @@
 #include <rex/perf/counter.h>
 #include <rex/ui/vulkan/instance.h>
 
+REXCVAR_DECLARE(bool, native_readback_wait_off_cp);
+
 REXCVAR_DEFINE_BOOL(native_gpu_time_by_kind, false, "GPU",
                     "Native renderer: the graphics card's time also by kind of work (draws, EDRAM "
                     "transfers, resolves, texture loads, uploads, the swap, composites, other), from a "
@@ -115,7 +117,7 @@ const char* GpuKindName(GpuKind kind) {
       "resolve dump",   "resolve dump MSAA", "resolve dump depth", "resolve memory",
       "resolve image",  "resolve texture",  "readback",           "resolve layouts",
       "texture loads",  "uploads",          "swap",               "composite",
-      "other",
+      "depth bounds",   "other",
   };
   static_assert(sizeof(kNames) / sizeof(kNames[0]) == size_t(GpuKind::kCount));
   return uint32_t(kind) < uint32_t(GpuKind::kCount) ? kNames[uint32_t(kind)] : "?";
@@ -160,7 +162,36 @@ Submitter::~Submitter() {
 
 bool Submitter::Initialize(ui::vulkan::VulkanDevice* vulkan_device) {
   vulkan_device_ = vulkan_device;
+  submission_failed_ = false;
   timeline_ = std::make_unique<ui::vulkan::VulkanGPUCompletionTimeline>(vulkan_device);
+  if (REXCVAR_GET(native_readback_wait_off_cp) && vulkan_device->properties().timelineSemaphore) {
+    const auto get_proc = vulkan_device->vulkan_instance()->functions().vkGetDeviceProcAddr;
+    wait_async_semaphores_ = reinterpret_cast<PFN_vkWaitSemaphores>(
+        get_proc(vulkan_device->device(), "vkWaitSemaphores"));
+    if (!wait_async_semaphores_) {
+      wait_async_semaphores_ = reinterpret_cast<PFN_vkWaitSemaphores>(
+          get_proc(vulkan_device->device(), "vkWaitSemaphoresKHR"));
+    }
+    if (wait_async_semaphores_) {
+      VkSemaphoreTypeCreateInfo type = {};
+      type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+      type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+      VkSemaphoreCreateInfo info = {};
+      info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+      info.pNext = &type;
+      if (vulkan_device->functions().vkCreateSemaphore(vulkan_device->device(), &info, nullptr,
+                                                       &async_completion_semaphore_) != VK_SUCCESS) {
+        async_completion_semaphore_ = VK_NULL_HANDLE;
+      }
+    }
+    if (async_waits_available()) {
+      REXGPU_INFO("Native renderer: independent deferred readback timeline enabled");
+    }
+  }
+  if (REXCVAR_GET(native_readback_wait_off_cp) && !async_waits_available()) {
+    REXGPU_WARN("Native renderer: deferred readback timeline unavailable; using synchronous "
+                "completion");
+  }
   recorder_ = std::make_unique<CommandRecorder>(vulkan_device);
   InitializeGpuTime();
   {
@@ -463,6 +494,12 @@ void Submitter::Shutdown() {
   ShutdownSubmissionThread();
   if (timeline_) {
     timeline_->AwaitAllSubmissions();
+  }
+  if (async_completion_semaphore_ != VK_NULL_HANDLE) {
+    vulkan_device_->functions().vkDestroySemaphore(vulkan_device_->device(),
+                                                   async_completion_semaphore_, nullptr);
+    async_completion_semaphore_ = VK_NULL_HANDLE;
+    wait_async_semaphores_ = nullptr;
   }
   gpu_time_submitted_.clear();
   gpu_time_slots_used_ = 0;
@@ -828,6 +865,15 @@ bool Submitter::Submit() {
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &buffer.buffer;
+    VkTimelineSemaphoreSubmitInfo signal = {};
+    if (async_waits_available()) {
+      signal.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+      signal.signalSemaphoreValueCount = 1;
+      signal.pSignalSemaphoreValues = &submission;
+      submit_info.pNext = &signal;
+      submit_info.signalSemaphoreCount = 1;
+      submit_info.pSignalSemaphores = &async_completion_semaphore_;
+    }
     VkResult result = timeline_->AcquireFenceAndSubmit(
         vulkan_device_->queue_family_graphics_compute(), 0, 1, &submit_info);
     if (result != VK_SUCCESS) {
@@ -891,6 +937,15 @@ void Submitter::SubmissionThread() {
         submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit_info.commandBufferCount = 1;
         submit_info.pCommandBuffers = &job.command_buffer.buffer;
+        VkTimelineSemaphoreSubmitInfo signal = {};
+        if (async_waits_available()) {
+          signal.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+          signal.signalSemaphoreValueCount = 1;
+          signal.pSignalSemaphoreValues = &job.submission;
+          submit_info.pNext = &signal;
+          submit_info.signalSemaphoreCount = 1;
+          submit_info.pSignalSemaphores = &async_completion_semaphore_;
+        }
         ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
             vulkan_device_->AcquireQueue(queue_family, 0);
         VkResult result = vulkan_device_->SubmitAndUpdateLost(queue_acquisition.queue(), 1,
@@ -1001,6 +1056,40 @@ bool Submitter::Await(uint64_t submission) {
 
 bool Submitter::AwaitAll() {
   return Await(current());
+}
+
+bool Submitter::PrepareAsyncWait(uint64_t submission) {
+  if (!async_waits_available() || !submission || submission > current()) {
+    return false;
+  }
+  if (submission == current() && (!is_open() || !Submit())) {
+    return false;
+  }
+  return true;
+}
+
+bool Submitter::WaitAsync(uint64_t submission, uint64_t timeout_ns) const {
+  VkSemaphoreWaitInfo info = {};
+  info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+  info.semaphoreCount = 1;
+  info.pSemaphores = &async_completion_semaphore_;
+  info.pValues = &submission;
+  // A failed threaded submission may never signal this value. Check the
+  // failure flag between short waits, without touching the fence timeline.
+  constexpr uint64_t kPollNs = 50'000'000;
+  while (timeout_ns && !submission_failed_.load(std::memory_order_acquire) &&
+         !vulkan_device_->IsLost()) {
+    const uint64_t wait = std::min(timeout_ns, kPollNs);
+    const VkResult result = wait_async_semaphores_(vulkan_device_->device(), &info, wait);
+    if (result == VK_SUCCESS) {
+      return true;
+    }
+    if (result != VK_TIMEOUT) {
+      return false;
+    }
+    timeout_ns -= wait;
+  }
+  return false;
 }
 
 void Submitter::DestroyAfter(std::function<void()> fn) {

@@ -104,7 +104,8 @@ SpirvShaderTranslator::Features::Features(bool all)
       demote_to_helper_invocation(all),
       sample_rate_shading(all),
       fragment_shader_barycentric(all),
-      subgroup_vote(all) {}
+      subgroup_vote(all),
+      quad_control(all) {}
 
 SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const vulkan_device)
     : max_storage_buffer_range(vulkan_device->properties().maxStorageBufferRange),
@@ -137,6 +138,7 @@ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const 
   // OpGroupNonUniformAll / Any are SPIR-V 1.3.
   subgroup_vote = REXCVAR_GET(spirv_subgroup_vote_control_flow) &&
                   vulkan_device->properties().subgroupVote && spirv_version >= spv::Spv_1_3;
+  quad_control = vulkan_device->properties().shaderQuadControl && spirv_version >= spv::Spv_1_5;
   fast_zero_products_by_default =
       vulkan_device->properties().vendorID == uint32_t(ui::GraphicsProvider::GpuVendorID::kIntel);
 }
@@ -201,6 +203,9 @@ void SpirvShaderTranslator::Reset() {
 
   uniform_float_constants_ = spv::NoResult;
   buffer_motion_capture_ = spv::NoResult;
+  native_depth_bounds_buffer_ = spv::NoResult;
+  native_depth_bounds_helper_ = spv::NoResult;
+  main_native_biased_depth_ = spv::NoResult;
 
   input_vertex_index_ = spv::NoResult;
   input_primitive_id_ = spv::NoResult;
@@ -681,13 +686,23 @@ void SpirvShaderTranslator::StartTranslation() {
       builder_->makeFunctionEntry(spv::NoPrecision, type_void_, "main", main_param_types,
                                   main_precisions, &function_main_entry);
 
-  // Load the flags system constant since it may be used in many places.
-  id_vector_temp_.clear();
-  id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantFlags));
-  main_system_constant_flags_ =
-      builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
-                                                       uniform_system_constants_, id_vector_temp_),
-                           spv::NoPrecision);
+  // The flags system constant may be used in many places.
+  main_system_constant_flags_ = spv::NoResult;
+  if (is_pixel_shader() && !is_depth_only_fragment_shader_ && !edram_fragment_shader_interlock_) {
+    const auto& formats =
+        static_cast<const SpirvShader::SpirvTranslation&>(current_translation()).texture_formats();
+    if (formats.draw_state_known) {
+      main_system_constant_flags_ = builder_->makeUintConstant(formats.draw_flags);
+    }
+  }
+  if (main_system_constant_flags_ == spv::NoResult) {
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantFlags));
+    main_system_constant_flags_ =
+        builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
+                                                         uniform_system_constants_, id_vector_temp_),
+                             spv::NoPrecision);
+  }
 
   if (!is_depth_only_fragment_shader_) {
     // Begin ucode translation. Initialize everything, even without defined
@@ -1454,6 +1469,12 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
   if (is_pixel_shader()) {
     execution_model = spv::ExecutionModelFragment;
     builder_->addExecutionMode(function_main_, spv::ExecutionModeOriginUpperLeft);
+    if (UseNativeDepthBounds()) {
+      // These enums are defined by SPV_KHR_quad_control. The explicit modes
+      // guarantee quad derivatives and active helper lanes at entry.
+      builder_->addExecutionMode(function_main_, spv::ExecutionMode(5088));
+      builder_->addExecutionMode(function_main_, spv::ExecutionMode(5089));
+    }
     if (output_fragment_depth_ != spv::NoResult) {
       builder_->addExecutionMode(function_main_, spv::ExecutionModeDepthReplacing);
       if (!current_shader().writes_depth() &&
@@ -3471,6 +3492,30 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
     main_interface_.push_back(input_front_facing_);
   }
 
+  if (UseNativeDepthBounds()) {
+    builder_->addExtension("SPV_KHR_quad_control");
+    builder_->addCapability(spv::Capability(5087));  // QuadControlKHR.
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeRuntimeArray(type_uint_));
+    builder_->addDecoration(id_vector_temp_.back(), spv::DecorationArrayStride, sizeof(uint32_t));
+    spv::Id type_bounds = builder_->makeStructType(id_vector_temp_, "XeNativeDepthBounds");
+    builder_->addMemberDecoration(type_bounds, 0, spv::DecorationOffset, 0);
+    builder_->addMemberDecoration(type_bounds, 0, spv::DecorationNonWritable);
+    builder_->addDecoration(type_bounds, spv::DecorationBlock);
+    native_depth_bounds_buffer_ = builder_->createVariable(
+        spv::NoPrecision, spv::StorageClassStorageBuffer, type_bounds, "xe_native_depth_bounds");
+    builder_->addDecoration(native_depth_bounds_buffer_, spv::DecorationDescriptorSet,
+                            int(kDescriptorSetSharedMemoryAndEdram));
+    builder_->addDecoration(native_depth_bounds_buffer_, spv::DecorationBinding,
+                            int(kNativeDepthBoundsBinding));
+    main_interface_.push_back(native_depth_bounds_buffer_);
+    native_depth_bounds_helper_ = builder_->createVariable(
+        spv::NoPrecision, spv::StorageClassInput, type_bool_, "gl_HelperInvocation");
+    builder_->addDecoration(native_depth_bounds_helper_, spv::DecorationBuiltIn,
+                            spv::BuiltInHelperInvocation);
+    main_interface_.push_back(native_depth_bounds_helper_);
+  }
+
   // Sample mask input.
   if (edram_fragment_shader_interlock_ || shader_modification.pixel.zpd_total || IsSampleRate() ||
       (alpha_to_coverage_possible && features_.sample_rate_shading)) {
@@ -3601,6 +3646,11 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
         builder_->createUnaryOp(spv::OpDPdxCoarse, type_float_, main_fbo_depth_unbiased_);
     main_fbo_depth_derivatives_[1] =
         builder_->createUnaryOp(spv::OpDPdyCoarse, type_float_, main_fbo_depth_unbiased_);
+  }
+
+  if (UseNativeDepthBounds()) {
+    main_native_biased_depth_ = ComputeFramebufferPolygonOffsetDepth();
+    EmitNativeDepthBoundsTest();
   }
 
   if (edram_fragment_shader_interlock_) {

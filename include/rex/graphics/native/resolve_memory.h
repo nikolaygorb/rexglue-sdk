@@ -73,14 +73,15 @@ class ResolveMemory {
     ResolveWriteCoverage coverage;
     bool valid = false;
     // A copy the SDK's full shader converts (from another image: the texture
-    // write shader, packing the destination format; from the target: the
-    // dump and that copy), else native_resolve_direct's.
+    // write shader, packing the destination format; from the target: a
+    // qualified direct conversion, or the dump and that copy), else native_resolve_direct's.
     bool converting = false;
     // A depth copy (native_resolve_direct's depth shader from the target; from
     // the texture and a stencil snapshot: ExecuteDeferredDepth).
     bool depth = false;
     // The direct shader's push constants (DirectConstants in the .cpp); for
-    // a converting copy its first five words.
+    // a converting copy its first five words and the height, with the source
+    // scale and dimensions filled in when the write is recorded.
     uint32_t constants[12] = {};
     // A converting copy done from the target: the dump's span, and the SDK's
     // copy (shader index, constants, groups).
@@ -110,7 +111,7 @@ class ResolveMemory {
   // Records a prepared copy reading `view` (a 2D view of a single-sampled
   // image of the target's host format, the copy's pixel (x, y) at its texel
   // (x, y), at least the copy's size, in the shader read-only layout).
-  // scale4 above kScale4Min (a raw colour copy only): the image at that
+  // scale4 above kScale4Min (a raw or source-preserving converting colour copy): the image at that
   // resolution scale, the copy's pixel (x, y) at host texel (x, y) scaled, as
   // the target held it (a resolve image the copy went into from the origin).
   bool ExecuteDeferred(const DeferredWrite& write, VkImageView view, uint32_t view_width,
@@ -122,14 +123,14 @@ class ResolveMemory {
     explicit operator bool() const { return buffer != VK_NULL_HANDLE || uniform_byte_plus_one; }
   };
   // Depth: the target's stencil over a prepared copy (from its (0, 0), one
-  // sample, at 1x) kept for later. The previous snapshot at this destination
-  // has been consumed or superseded.
-  StencilSnapshot SnapshotStencil(RenderTarget& source, const DeferredWrite& write,
-                                  uint32_t dest_base);
+  // sample) kept for later, at guest pixel centres. The previous snapshot
+  // for the same written range start has been consumed or superseded.
+  StencilSnapshot SnapshotStencil(RenderTarget& source, const DeferredWrite& write);
   // A prepared depth copy from the texture the resolve pass drew it into
   // (`view`, R32 float, in the shader read layout) and that snapshot.
   bool ExecuteDeferredDepth(const DeferredWrite& write, VkImageView view, uint32_t view_width,
-                            uint32_t view_height, StencilSnapshot stencil, uint32_t first_row = 0);
+                            uint32_t view_height, StencilSnapshot stencil, uint32_t first_row = 0,
+                            uint32_t scale4 = kScale4Min);
 
  private:
   // The direct shader over the copy (8x8 pixels a group) into the shared

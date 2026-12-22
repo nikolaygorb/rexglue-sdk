@@ -59,27 +59,49 @@ TEST_CASE("The float16 EDRAM format replaces bits 26-29 only", "[graphics][nativ
 TEST_CASE("A deferred write from a scaled resolve image needs the scaled size",
           "[graphics][native][resolve]") {
   // 1280x720 at 2x and 3x: a whole image, and one a pixel short.
-  CHECK(DeferredWriteFitsImage(1280, 720, false, false, 2560, 1440, 8));
-  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, false, false, 2559, 1440, 8));
-  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, false, false, 2560, 1439, 8));
-  CHECK(DeferredWriteFitsImage(1280, 720, false, false, 3840, 2160, 12));
-  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, false, false, 2560, 1440, 12));
+  CHECK(DeferredWriteFitsImage(1280, 720, 2560, 1440, 8));
+  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, 2559, 1440, 8));
+  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, 2560, 1439, 8));
+  CHECK(DeferredWriteFitsImage(1280, 720, 3840, 2160, 12));
+  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, 2560, 1440, 12));
   // A fractional scale rounds the host size up.
-  CHECK(DeferredWriteFitsImage(1281, 721, false, false, ScaleSize(1281, 6), ScaleSize(721, 6), 6));
-  CHECK_FALSE(DeferredWriteFitsImage(1281, 721, false, false, ScaleSize(1281, 6) - 1,
+  CHECK(DeferredWriteFitsImage(1281, 721, ScaleSize(1281, 6), ScaleSize(721, 6), 6));
+  CHECK_FALSE(DeferredWriteFitsImage(1281, 721, ScaleSize(1281, 6) - 1,
                                      ScaleSize(721, 6), 6));
-  // Converting writes only at 1x, never depth, never empty.
-  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, true, false, 2560, 1440, 8));
-  CHECK(DeferredWriteFitsImage(1280, 720, true, false, 1280, 720, kScale4Min));
-  CHECK_FALSE(DeferredWriteFitsImage(1280, 720, false, true, 2560, 1440, 8));
-  CHECK_FALSE(DeferredWriteFitsImage(0, 720, false, false, 2560, 1440, 8));
+  CHECK(DeferredWriteFitsImage(1280, 720, 1280, 720, kScale4Min));
+  CHECK_FALSE(DeferredWriteFitsImage(0, 720, 2560, 1440, 8));
+  CHECK_FALSE(DeferredWriteFitsImage(1280, 0, 2560, 1440, 8));
+  for (uint32_t scale4 = kScale4Min; scale4 <= kScale4Max; ++scale4) {
+    uint32_t width = ScaleSize(1216, scale4);
+    uint32_t height = ScaleSize(640, scale4);
+    CHECK(DeferredWriteFitsImage(1216, 640, width, height, scale4));
+    CHECK_FALSE(DeferredWriteFitsImage(1216, 640, width - 1, height, scale4));
+    CHECK_FALSE(DeferredWriteFitsImage(1216, 640, width, height - 1, scale4));
+    CHECK(CenterPixel(1215, scale4) < width);
+    CHECK(CenterPixel(639, scale4) < height);
+  }
+}
+
+TEST_CASE("Scaled converting snapshots only use source-preserving 7e3 to RGBA16F copies",
+          "[graphics][native][resolve]") {
+  using Dest = xenos::ColorFormat;
+  CHECK(ScaledResolveConversionPreservesSource(ColorRtFormat::k_2_10_10_10_FLOAT,
+                                               Dest::k_16_16_16_16_FLOAT));
+  CHECK(ScaledResolveConversionPreservesSource(ColorRtFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16,
+                                               Dest::k_16_16_16_16_FLOAT));
+  CHECK_FALSE(ScaledResolveConversionPreservesSource(ColorRtFormat::k_16_16_16_16,
+                                                     Dest::k_16_16_16_16_FLOAT));
+  CHECK_FALSE(ScaledResolveConversionPreservesSource(ColorRtFormat::k_2_10_10_10_FLOAT,
+                                                     Dest::k_16_16_FLOAT));
+  CHECK_FALSE(ScaledResolveConversionPreservesSource(ColorRtFormat::k_8_8_8_8,
+                                                     Dest::k_16_16_16_16_FLOAT));
 }
 
 // native_scaled_newest_resolve_covers relies on this: the newest resolve
 // covers a texture alone (Perfect Dark Zero: a 1344x1344 shadow map).
-TEST_CASE("One resolve covers a texture at 1.5x, 2x and 3x", "[graphics][native][resolve]") {
+TEST_CASE("One resolve covers a texture at every supported scale above 1x", "[graphics][native][resolve]") {
   const Rect whole{0, 0, 1344, 1344};
-  for (uint32_t scale4 : {6u, 8u, 12u}) {
+  for (uint32_t scale4 = kScale4Min + 1; scale4 <= kScale4Max; ++scale4) {
     const uint32_t host = ScaleSize(1344, scale4);
     CHECK(DeferredSingleResolveCovers(whole, whole, 1344, 1344, host, host, scale4));
     // A host image a pixel short, a source offset, a destination elsewhere or
@@ -99,4 +121,20 @@ TEST_CASE("One resolve covers a texture at 1.5x, 2x and 3x", "[graphics][native]
   const Rect odd{0, 0, 1281, 720};
   CHECK_FALSE(DeferredSingleResolveCovers(odd, odd, 1281, 720, ScaleSize(1281, 6),
                                           ScaleSize(720, 6), 6));
+}
+
+TEST_CASE("A paired stacked descriptor can defer a single-layer 2D resolve load",
+          "[graphics][native][resolve]") {
+  using Dimension = xenos::FetchOpDimension;
+  DeferredTextureDimensions dimensions;
+  dimensions.Add(0, Dimension::k2D);
+  dimensions.Add(1, Dimension::k2D);
+  dimensions.Add(1, Dimension::k3DOrStacked);
+  dimensions.Add(2, Dimension::k3DOrStacked);
+  dimensions.Add(3, Dimension::k2D);
+  dimensions.Add(3, Dimension::kCube);
+  dimensions.Add(4, Dimension::k1D);
+  dimensions.Add(4, Dimension::k3DOrStacked);
+  CHECK(dimensions.candidates() == 0b00001);
+  CHECK(dimensions.candidates(true) == 0b10011);
 }

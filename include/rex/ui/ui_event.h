@@ -73,9 +73,11 @@ class KeyEvent : public UIEvent {
  public:
   explicit KeyEvent(Window* target, VirtualKey virtual_key, int repeat_count, bool prev_state,
                     bool modifier_shift_pressed, bool modifier_ctrl_pressed,
-                    bool modifier_alt_pressed, bool modifier_super_pressed)
+                    bool modifier_alt_pressed, bool modifier_super_pressed,
+                    VirtualKey side_key = VirtualKey::kNone)
       : UIEvent(target),
         virtual_key_(virtual_key),
+        side_key_(side_key != VirtualKey::kNone ? side_key : virtual_key),
         repeat_count_(repeat_count),
         prev_state_(prev_state),
         modifier_shift_pressed_(modifier_shift_pressed),
@@ -87,7 +89,11 @@ class KeyEvent : public UIEvent {
   bool is_handled() const { return handled_; }
   void set_handled(bool value) { handled_ = value; }
 
+  // Shift, Control and Alt are the same key on both sides here.
   VirtualKey virtual_key() const { return virtual_key_; }
+  // The same key, but Shift, Control and Alt as the left or right one
+  // (kLShift ... kRMenu) when the side is known.
+  VirtualKey side_key() const { return side_key_; }
 
   int repeat_count() const { return repeat_count_; }
   bool prev_state() const { return prev_state_; }
@@ -100,6 +106,7 @@ class KeyEvent : public UIEvent {
  private:
   bool handled_ = false;
   VirtualKey virtual_key_ = VirtualKey::kNone;
+  VirtualKey side_key_ = VirtualKey::kNone;
 
   int repeat_count_ = 0;
   bool prev_state_ = false;  // Key previously down(true) or up(false)

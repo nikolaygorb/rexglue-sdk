@@ -970,7 +970,7 @@ void PipelineCache::GetCurrentStateDescription(
         float(std::max(render_target_cache_.GetDrawScaleX(), render_target_cache_.GetDrawScaleY()));
   }
   description_out.depth_clip =
-      !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable && !REXCVAR_GET(force_depth_clamp);
+      draw_util::IsClippedByPlanes(regs) && !REXCVAR_GET(force_depth_clamp);
   // As d3d12_tessellation_wireframe.
   if (tessellated && REXCVAR_GET(d3d11_tessellation_wireframe)) {
     description_out.fill_mode_wireframe = 1;

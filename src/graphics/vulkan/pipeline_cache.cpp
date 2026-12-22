@@ -749,7 +749,7 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentVertexShaderM
   }
 
   auto pa_cl_clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
-  uint32_t user_clip_planes = pa_cl_clip_cntl.clip_disable ? 0 : pa_cl_clip_cntl.ucp_ena;
+  uint32_t user_clip_planes = draw_util::GetUserClipPlanes(regs);
   if (user_clip_planes) {
     if (pa_cl_clip_cntl.ucp_cull_only_ena && device_properties.shaderCullDistance) {
       modification.vertex.user_clip_plane_cull = 1;
@@ -1435,7 +1435,7 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
   // the clipper itself.
   description_out.depth_clamp_enable =
       device_properties.depthClamp &&
-      (regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable || REXCVAR_GET(force_depth_clamp));
+      (!draw_util::IsClippedByPlanes(regs) || REXCVAR_GET(force_depth_clamp));
 
   // Tessellated draws are patch-domain polygonal primitives regardless of guest
   // register ambiguity in non-explicit major mode configurations.

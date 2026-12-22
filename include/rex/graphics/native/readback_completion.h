@@ -6,9 +6,62 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace rex::graphics::native {
+
+// Before a later resolve or staging reuse, test the guest byte ranges with
+// widened end addresses. The read watch is page-granular, so callers may
+// require serialization even for disjoint byte ranges on the same host page.
+constexpr bool ReadbackRangesOverlap(uint32_t address, uint32_t length,
+                                     uint32_t other_address, uint32_t other_length,
+                                     uint32_t granularity = 1) {
+  if (!length || !other_length) {
+    return false;
+  }
+  const uint64_t first_page = address / granularity;
+  const uint64_t last_page = (uint64_t(address) + length - 1) / granularity;
+  const uint64_t other_first_page = other_address / granularity;
+  const uint64_t other_last_page = (uint64_t(other_address) + other_length - 1) / granularity;
+  return first_page <= other_last_page && other_first_page <= last_page;
+}
+
+// GPU readback storage is pinned by an exact destination key. Other copies,
+// including copies of different byte ranges on the same host page, can be
+// reclaimed independently once their GPU writes are done.
+constexpr uint64_t DeferredReadbackKey(uint32_t address, uint32_t length) {
+  return (uint64_t(address & 0x1FFFFFFF) << 32) | length;
+}
+
+inline bool DeferredReadbackPinned(uint64_t key,
+                                  std::span<const std::pair<uint32_t, uint32_t>> ranges) {
+  return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+    return DeferredReadbackKey(range.first, range.second) == key;
+  });
+}
+
+// Counts actual staging allocations, including retired buffers until their
+// deferred GPU destruction has run.
+struct DeferredReadbackBudget {
+  static constexpr uint64_t kMaxBytes = uint64_t(128) << 20;
+  static constexpr uint32_t kMaxBuffers = 256;
+  uint64_t bytes = 0;
+  uint32_t buffers = 0;
+
+  bool CanAllocate(uint64_t size) const {
+    return buffers < kMaxBuffers && bytes <= kMaxBytes && size <= kMaxBytes - bytes;
+  }
+  void Allocated(uint64_t size) {
+    bytes += size;
+    ++buffers;
+  }
+  void Released(uint64_t size) {
+    bytes -= size;
+    --buffers;
+  }
+};
 
 // Copy has submission and host_visible fields. Await covers all earlier
 // submissions; invalidate makes the listed mappings visible to the CPU.

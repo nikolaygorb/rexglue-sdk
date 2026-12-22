@@ -43,14 +43,28 @@ class SpirvShader : public Shader {
     uint32_t size_slots = 0;
     std::array<uint32_t, 8> size_words{};
 
+    // Exact scaled-view state for selected fetch slots, determined from the
+    // actual bound views of a draw. Other slots still read the system uniform.
+    uint32_t scaled_slots = 0;
+    uint32_t scaled_mask = 0;
+
+    // The native renderer may specialize draw-uniform fragment state after
+    // filling the same system constants that will be bound to the draw.
+    bool draw_state_known = false;
+    uint32_t draw_flags = 0;
+    uint32_t draw_alpha_to_mask = 0;
+    uint32_t draw_stacked_layer_wrap = 0;
+    // Conservative native pretest of the current immutable depth bounds.
+    bool depth_bounds = false;
+
     // Bits read by the translator for the layer clamp mode, result exponent,
-    // LOD and volume filters, and actual dimensionality. Addresses, swizzles
+    // LOD and volume filters, actual dimensionality and layer border color. Addresses, swizzles
     // and sampler state continue to come from the usual bindings.
     struct FetchParameters {
       uint32_t clamp = 0;
       uint32_t exponent = 0;
       uint32_t lod = 0;
-      uint32_t dimension = 0;
+      uint32_t dimension_and_border = 0;
 
       bool operator==(const FetchParameters&) const = default;
     };
@@ -58,7 +72,8 @@ class SpirvShader : public Shader {
     std::array<FetchParameters, 16> fetch_parameters{};
 
     bool empty() const {
-      return !(slots | lod_zero | sign_slots | size_slots | fetch_parameter_slots);
+      return !(slots | lod_zero | sign_slots | size_slots | scaled_slots | fetch_parameter_slots) &&
+             !draw_state_known && !depth_bounds;
     }
     uint32_t SizeWord(uint32_t slot_mask) const {
       return size_words[std::popcount(size_slots & (slot_mask - 1))];
@@ -70,7 +85,7 @@ class SpirvShader : public Shader {
     void AddFetchParameters(uint32_t slot, const xenos::xe_gpu_texture_fetch_t& fetch) {
       fetch_parameters[std::popcount(fetch_parameter_slots)] = {
           fetch.dword_0 & UINT32_C(0x00060000), fetch.dword_3 & UINT32_C(0x0007E000),
-          fetch.dword_4 & UINT32_C(0xFFFFF3FF), fetch.dword_5 & UINT32_C(0x00000600)};
+          fetch.dword_4 & UINT32_C(0xFFFFF3FF), fetch.dword_5 & UINT32_C(0x00000603)};
       fetch_parameter_slots |= UINT32_C(1) << slot;
     }
 

@@ -1,8 +1,8 @@
 # Profiling the native renderer's GPU work
 
 How to find where a frame of a title on the native renderer (`gpu_plugin = "native"`) spends
-graphics card time, which of the game's passes cost the most, and what can be removed. Everything
-here is off by default and works in every title that builds the native plugin; nothing in the
+graphics card time, which of the game's passes cost the most, and what can be removed. The profiling
+options are off by default and work in every title that builds the native plugin; nothing in the
 title has to change. Settings go in the title's settings file (`key = value`) or on the command
 line (`title.exe --frame_stats_interval=5 --native_gpu_time_by_pass=true`).
 
@@ -26,6 +26,27 @@ Measured examples (RTX 4080, scale 2, late 2026): RDR is bound by the command pr
 their frame caps (PDZ uncapped is GPU-bound at 6.5 ms). On an integrated GPU (UHD 770, scale 1)
 RDR is GPU-bound (62-69 ms). So GPU work matters most on weaker cards, at higher scales and
 uncapped.
+
+### Deferred resolve readback
+
+With `frame_stats_interval` enabled, `resolve fetch backlog` reports the number of primary and
+indirect PM4 packets remaining when a guest readback is requested. `off-CP readback a frame`
+reports handed-off batches, time spent waiting on the completion thread and waits for
+overlapping destinations. Compare these with the command processor's `GPU waits` and frame
+pacing. The completion thread's wait may overlap command processing and GPU work.
+
+`deferred readback storage` reports the current number and MiB of Vulkan staging allocations,
+including those pending GPU-safe destruction, plus budget fallbacks per frame. The deferred
+cache is limited to 128 MiB and 256 buffers. `staged MiB` in the earlier `deferred readback a
+frame` field is copy traffic per frame. The storage field measures allocated memory. With
+`native_readback_wait_off_cp`, only the referenced staging buffers remain pinned during a
+completion. A later overlapping resolve or memexport waits for the pending readback.
+
+`indexed clear quads total` counts fast-clear candidates, successful proofs and exact query
+contributions. `exact scaled resolve decisions` counts successful direct bindings and format,
+coverage, extent, swizzle and view fallback reasons. `mutable color EDRAM operations skipped`
+counts EDRAM operations eliminated by compatible shared-format colour targets. These counters
+are useful alongside capture timings and frame pacing when comparing the corresponding cvars.
 
 ## 2. Time by kind of work
 

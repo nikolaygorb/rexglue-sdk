@@ -947,6 +947,25 @@ class Shader {
            (alu_rounding_sensitive_results_[address] & 0b10);
   }
 
+  // A vertex shader's position computation (GatherPositionSlice): a hash of
+  // the expressions the position and the point size / edge flag / vertex kill
+  // exports are computed with, independent of register allocation and of the
+  // other exports, and the constants those expressions read. Shaders with the
+  // same hash, translated with the same position-relevant modification bits,
+  // compute the same position from the same constants and vertex data (the
+  // translator emits the position Invariant, without contraction). Not valid
+  // with loops, calls, jumps, predicated execs, relative register addressing
+  // or texture fetches reaching the position.
+  struct PositionSlice {
+    bool valid = false;
+    uint64_t hash = 0;
+    bool float_dynamic_addressing = false;
+    uint64_t float_bitmap[256 / 64] = {};
+    uint32_t bool_bitmap[256 / 32] = {};
+    uint32_t vertex_fetch_bitmap[96 / 32] = {};
+  };
+  const PositionSlice& position_slice() const { return position_slice_; }
+
   // Exclusive upper bound of the indexes of paired control flow instructions
   // (each corresponds to 3 dwords).
   uint32_t cf_pair_index_bound() const { return cf_pair_index_bound_; }
@@ -1100,6 +1119,7 @@ class Shader {
   // Per instruction address, bit 0 for the vector and bit 1 for the scalar
   // operation (see IsAluVectorResultRoundingSensitive).
   std::vector<uint8_t> alu_rounding_sensitive_results_;
+  PositionSlice position_slice_;
   uint32_t cf_pair_index_bound_ = 0;
   uint32_t register_static_address_bound_ = 0;
   uint32_t writes_interpolators_ = 0;
@@ -1157,6 +1177,7 @@ class Shader {
   void GatherOperandInformation(const InstructionOperand& operand);
   void GatherFetchResultInformation(const InstructionResult& result);
   void GatherAluRoundingSensitivity();
+  void GatherPositionSlice();
   void GatherAluResultInformation(const InstructionResult& result, uint32_t exec_cf_index);
 };
 

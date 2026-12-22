@@ -80,9 +80,12 @@ bool QueryFocusedPhysicalKeyboard(const Window& window, bool (&keys)[256]) {
     if (!state[scancode]) {
       continue;
     }
-    const auto key = static_cast<uint16_t>(TranslateSDLScancode(SDL_Scancode(scancode)));
-    if (IsPhysicalKeyboardKey(key)) {
-      keys[key] = true;
+    const VirtualKey virtual_key = TranslateSDLScancode(SDL_Scancode(scancode));
+    for (VirtualKey held : {virtual_key, GenericModifierKey(virtual_key)}) {
+      const auto key = static_cast<uint16_t>(held);
+      if (IsPhysicalKeyboardKey(key)) {
+        keys[key] = true;
+      }
     }
   }
 #endif
@@ -718,17 +721,17 @@ void WindowSDL::HandleDropEvent(SDL_Event& event) {
 }
 
 void WindowSDL::HandleKeyEvent(SDL_Event& event) {
-  VirtualKey virtual_key = TranslateSDLScancode(event.key.scancode);
-  if (virtual_key == VirtualKey::kNone) {
+  const VirtualKey side_key = TranslateSDLScancode(event.key.scancode);
+  if (side_key == VirtualKey::kNone) {
     return;
   }
   SDL_Keymod mod = event.key.mod;
-  KeyEvent e(this, virtual_key, /*repeat_count=*/1,
+  KeyEvent e(this, GenericModifierKey(side_key), /*repeat_count=*/1,
              /*prev_state=*/event.key.repeat,
              /*modifier_shift_pressed=*/(mod & SDL_KMOD_SHIFT) != 0,
              /*modifier_ctrl_pressed=*/(mod & SDL_KMOD_CTRL) != 0,
              /*modifier_alt_pressed=*/(mod & SDL_KMOD_ALT) != 0,
-             /*modifier_super_pressed=*/(mod & SDL_KMOD_GUI) != 0);
+             /*modifier_super_pressed=*/(mod & SDL_KMOD_GUI) != 0, side_key);
   WindowDestructionReceiver destruction_receiver(this);
   if (event.type == SDL_EVENT_KEY_DOWN) {
     OnKeyDown(e, destruction_receiver);

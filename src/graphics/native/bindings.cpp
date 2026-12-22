@@ -82,7 +82,7 @@ Bindings::~Bindings() {
 
 bool Bindings::Initialize(Submitter& submitter, Pipelines& pipelines,
                           VkBuffer shared_memory_buffer, uint32_t shared_memory_size,
-                          VkBuffer motion_capture_buffer) {
+                          VkBuffer motion_capture_buffer, VkBuffer depth_bounds_buffer) {
   profile_bind_enabled_ = REXCVAR_GET(native_profile_bind);
   profile_bind_random_ = 0x6D2B79F5u;
   submitter_ = &submitter;
@@ -136,6 +136,16 @@ bool Bindings::Initialize(Submitter& submitter, Pipelines& pipelines,
     write.dstBinding = SpirvShaderTranslator::kMotionCaptureBinding;
     write.descriptorCount = 1;
     write.pBufferInfo = &capture_info;
+    dfn.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+  }
+  if (pipelines.depth_bounds_binding()) {
+    if (depth_bounds_buffer == VK_NULL_HANDLE) {
+      return false;
+    }
+    VkDescriptorBufferInfo bounds_info = {depth_bounds_buffer, 0, VK_WHOLE_SIZE};
+    write.dstBinding = SpirvShaderTranslator::kNativeDepthBoundsBinding;
+    write.descriptorCount = 1;
+    write.pBufferInfo = &bounds_info;
     dfn.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
   }
 

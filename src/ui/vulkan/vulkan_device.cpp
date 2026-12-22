@@ -55,6 +55,10 @@ REXCVAR_DEFINE_BOOL(vulkan_internally_synchronized_queues, false, "UI/Vulkan",
                     "of routing AMD's queue calls through the renderer's queue locks. Intel XeSS SR "
                     "is then unavailable (its runtime gets queues with vkGetDeviceQueue).")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_readback_wait_off_cp, true, "GPU",
+                    "Native renderer: complete deferred resolve readbacks on a separate host "
+                    "thread using a submission timeline semaphore. Experimental.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
 REXCVAR_DECLARE(bool, gpu_device_lost_setup_breadcrumbs);
@@ -126,6 +130,11 @@ size_t FeatureStructSize(VkStructureType type) {
                               VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT)
     XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
                               VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR)
+    XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+                              VkPhysicalDeviceShaderQuadControlFeaturesKHR)
+    XE_UI_VULKAN_FEATURE_SIZE(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR)
     XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
                               VkPhysicalDeviceCustomBorderColorFeaturesEXT)
     XE_UI_VULKAN_FEATURE_SIZE(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
@@ -486,6 +495,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   bool ext_NV_fragment_shader_barycentric = false;
   bool ext_KHR_compute_shader_derivatives = false;
   bool ext_NV_compute_shader_derivatives = false;
+  bool ext_KHR_shader_maximal_reconvergence = false;
+  bool ext_KHR_shader_quad_control = false;
   if (with_gpu_emulation) {
     // #15.
     XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_sampler_mirror_clamp_to_edge, 1, 2)
@@ -522,6 +533,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       // interpolation.
       XE_UI_VULKAN_LOCAL_EXTENSION(KHR_fragment_shader_barycentric)
       XE_UI_VULKAN_LOCAL_EXTENSION(NV_fragment_shader_barycentric)
+      if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+          properties.apiVersion >= VK_API_VERSION_1_2) {
+        XE_UI_VULKAN_LOCAL_EXTENSION(KHR_shader_maximal_reconvergence)
+        XE_UI_VULKAN_LOCAL_EXTENSION(KHR_shader_quad_control)
+      }
       // Runtime FSR shaders use compute derivatives. Enable the advertised
       // extension and features before a provider is loaded or hot-switched.
       XE_UI_VULKAN_LOCAL_EXTENSION(KHR_compute_shader_derivatives)
@@ -574,6 +590,13 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         }
       }
     }
+  }
+
+  if (ext_KHR_shader_quad_control && !ext_KHR_shader_maximal_reconvergence) {
+    std::erase_if(enabled_extensions, [](const char* name) {
+      return std::strcmp(name, VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME) == 0;
+    });
+    ext_KHR_shader_quad_control = false;
   }
 
   if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
@@ -639,6 +662,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR>
       features_KHR_fragment_shader_barycentric;
+  VulkanFeatures<VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR>
+      features_KHR_shader_maximal_reconvergence;
+  VulkanFeatures<VkPhysicalDeviceShaderQuadControlFeaturesKHR,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR>
+      features_KHR_shader_quad_control;
   VulkanFeatures<VkPhysicalDeviceCustomBorderColorFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT>
       features_EXT_custom_border_color;
@@ -706,6 +735,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (ext_KHR_fragment_shader_barycentric || ext_NV_fragment_shader_barycentric) {
       features_KHR_fragment_shader_barycentric.Link(supported_features_2, device_create_info);
+    }
+    if (ext_KHR_shader_maximal_reconvergence && ext_KHR_shader_quad_control) {
+      features_KHR_shader_maximal_reconvergence.Link(supported_features_2, device_create_info);
+      features_KHR_shader_quad_control.Link(supported_features_2, device_create_info);
     }
     if (device->extensions_.ext_EXT_custom_border_color) {
       features_EXT_custom_border_color.Link(supported_features_2, device_create_info);
@@ -1035,7 +1068,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
     // AMD's replacement swapchain uses timeline semaphores even with FG disabled
     // for the current frame (menus and the first present included).
-    if (with_swapchain && VulkanFrameGeneration::Requested()) {
+    if ((with_swapchain && VulkanFrameGeneration::Requested()) ||
+        (with_gpu_emulation && REXCVAR_GET(native_readback_wait_off_cp))) {
       XE_UI_VULKAN_FEATURE_2(features_1_2, timelineSemaphore);
     }
     if (with_gpu_emulation) {
@@ -1117,6 +1151,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     device->properties_.subgroupVote =
         (properties_1_1_subgroup.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) &&
         (properties_1_1_subgroup.supportedStages & kSubgroupVoteStages) == kSubgroupVoteStages;
+    device->properties_.subgroupComputeArithmetic =
+        (properties_1_1_subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
+        (properties_1_1_subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
+  }
+
+  if (ext_KHR_shader_quad_control &&
+      features_KHR_shader_maximal_reconvergence.supported.shaderMaximalReconvergence &&
+      features_KHR_shader_quad_control.supported.shaderQuadControl) {
+    features_KHR_shader_maximal_reconvergence.enabled.shaderMaximalReconvergence = VK_TRUE;
+    XE_UI_VULKAN_FEATURE_2(features_KHR_shader_quad_control, shaderQuadControl)
   }
 
   if (ext_EXT_fragment_shader_interlock) {

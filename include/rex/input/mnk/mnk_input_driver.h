@@ -79,7 +79,10 @@ class MnkInputDriver final : public InputDriver,
 
  private:
   bool IsEnabled() const;
+  // A left or right Shift, Ctrl or Alt also moves the generic key, which is
+  // down while either side is.
   void SetKeyState(uint16_t vk, bool down);
+  void SetKeyLevel(uint16_t vk, bool down);
   void EnqueueKeystroke(uint16_t vk_pad, bool down);
   /// Appends to the keystroke queue, evicting the oldest entry once it is full.
   void PushKeystroke(const X_INPUT_KEYSTROKE& ks);

@@ -492,6 +492,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // to, with spirv_subgroup_vote_control_flow: predicated control flow is
     // decided for the whole subgroup, as the console does for its vector.
     bool subgroup_vote = false;
+    bool quad_control = false;
 
     // spirv_fast_zero_products when no config, environment, command line or
     // runtime sets it: on for Intel GPUs, where the operand check costs most.
@@ -538,6 +539,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // kMotionCaptureBinding while the motion_capture_mask system constant is not
   // 0. Needs vertexPipelineStoresAndAtomics; call before translating.
   static constexpr uint32_t kMotionCaptureBinding = 3;
+  static constexpr uint32_t kNativeDepthBoundsBinding = 4;
+  static constexpr uint32_t kNativeDepthBoundsTileShift = 3;
   void SetMotionCapture(bool enabled) {
     motion_capture_ = enabled && features_.vertex_pipeline_stores_and_atomics;
   }
@@ -709,6 +712,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
            depth_stencil_mode == Modification::DepthStencilMode::kFloat24TruncatingPolygonOffset ||
            depth_stencil_mode == Modification::DepthStencilMode::kFloat24RoundingPolygonOffset;
   }
+  bool UseNativeDepthBounds() const;
   bool IsSampleRate() const {
     assert_true(is_pixel_shader());
     return IsWritingFloat24Depth() && !current_shader().writes_depth();
@@ -745,6 +749,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   void StartFragmentShaderBeforeMain();
   void StartFragmentShaderInMain();
   void CompleteFragmentShaderInMain();
+  spv::Id ComputeFramebufferPolygonOffsetDepth();
+  void EmitNativeDepthBoundsTest();
 
   // Updates the current flow control condition (to be called in the beginning
   // of exec and in jumps), closing the previous conditionals if needed.
@@ -1242,6 +1248,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // RT decal path and the FSI depth / stencil test.
   spv::Id main_fbo_depth_unbiased_;
   std::array<spv::Id, 2> main_fbo_depth_derivatives_;
+  spv::Id native_depth_bounds_buffer_ = spv::NoResult;
+  spv::Id native_depth_bounds_helper_ = spv::NoResult;
+  spv::Id main_native_biased_depth_ = spv::NoResult;
   // For host render targets and only when needed - int[1].
   spv::Id output_fragment_sample_mask_;
 

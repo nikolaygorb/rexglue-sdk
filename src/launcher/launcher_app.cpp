@@ -1602,7 +1602,7 @@ void LauncherApp::OnKeyDown(rex::ui::KeyEvent& e) {
   }
   e.set_handled(true);
   using rex::ui::VirtualKey;
-  const VirtualKey key = e.virtual_key();
+  const VirtualKey key = e.side_key();
   // Its release is ours too (and only then: a key held from before the
   // capture, Enter on "+ Add", is released to ImGui).
   swallowed_keys_[size_t(key) & 0xFF] = true;
@@ -1615,7 +1615,9 @@ void LauncherApp::OnKeyDown(rex::ui::KeyEvent& e) {
     StopCapture();
     return;
   }
-  if (key == VirtualKey::kShift || key == VirtualKey::kControl || key == VirtualKey::kMenu) {
+  const VirtualKey generic = rex::ui::GenericModifierKey(key);
+  if (generic == VirtualKey::kShift || generic == VirtualKey::kControl ||
+      generic == VirtualKey::kMenu) {
     // Alone it binds when let go; with another key it is a prefix.
     pending_modifier_ = key;
     return;
@@ -1639,14 +1641,14 @@ void LauncherApp::OnKeyDown(rex::ui::KeyEvent& e) {
 
 void LauncherApp::OnKeyUp(rex::ui::KeyEvent& e) {
   Wake();
-  bool& swallowed = swallowed_keys_[size_t(e.virtual_key()) & 0xFF];
+  bool& swallowed = swallowed_keys_[size_t(e.side_key()) & 0xFF];
   if (!swallowed) {
     return;
   }
   swallowed = false;
   e.set_handled(true);
   if (capture_row_ != SIZE_MAX && pending_modifier_ != rex::ui::VirtualKey::kNone &&
-      e.virtual_key() == pending_modifier_) {
+      e.side_key() == pending_modifier_) {
     BindCaptured(rex::ui::VirtualKeyToString(pending_modifier_));
   }
 }

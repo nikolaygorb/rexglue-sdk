@@ -10,14 +10,72 @@
  */
 
 #include <utility>
+#include <limits>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/graphics/native/resolve_rect.h>
+#include <rex/graphics/native/clear_quad.h>
 #include <rex/graphics/xenos.h>
 
 using namespace rex::graphics;
 using namespace rex::graphics::native;
+
+TEST_CASE("Indexed clear quad covers both triangles of a rectangle",
+          "[graphics][native][clear]") {
+  const std::array<int32_t, 2> strip[] = {{560, 0}, {560, 352}, {0, 0}, {0, 352}};
+  const std::array<int32_t, 2> list[] = {
+      {0, 0}, {560, 0}, {0, 352}, {0, 352}, {560, 0}, {560, 352}};
+  const std::array<int32_t, 2> edge[] = {
+      {1152, 0}, {1152, 704}, {1120, 0}, {1120, 704}};
+  const std::array<int32_t, 2> rectangle[] = {{560, 0}, {560, 352}, {0, 0}};
+  Rect rect;
+  REQUIRE(GetClearQuadRect(rectangle, rect));
+  CHECK(rect == Rect{0, 0, 560, 352});
+  REQUIRE(GetClearQuadRect(strip, rect));
+  CHECK(rect == Rect{0, 0, 560, 352});
+  REQUIRE(GetClearQuadRect(list, rect));
+  CHECK(rect == Rect{0, 0, 560, 352});
+  REQUIRE(GetClearQuadRect(edge, rect));
+  CHECK(rect == Rect{1120, 0, 1152, 704});
+}
+
+TEST_CASE("Indexed clear rejects overlapping or nonrectangular triangles",
+          "[graphics][native][clear]") {
+  const std::array<int32_t, 2> crossed[] = {{0, 0}, {560, 0}, {560, 352}, {0, 352}};
+  const std::array<int32_t, 2> partial[] = {{0, 0}, {560, 0}, {0, 352}, {550, 352}};
+  const std::array<int32_t, 2> repeated[] = {
+      {0, 0}, {560, 0}, {0, 352}, {0, 0}, {560, 0}, {0, 352}};
+  Rect rect;
+  CHECK_FALSE(GetClearQuadRect(crossed, rect));
+  CHECK_FALSE(GetClearQuadRect(partial, rect));
+  CHECK_FALSE(GetClearQuadRect(repeated, rect));
+}
+
+TEST_CASE("Rectangle-list clear requires a known synthetic vertex depth",
+          "[graphics][native][clear]") {
+  const std::array<float, 3> zero{0.0f, 0.0f, 0.0f};
+  const std::array<float, 3> clamped{-2.0f, -2.0f, -2.0f};
+  const std::array<float, 3> crosses_min{-1.0f, -0.1f, -0.1f};
+  const std::array<float, 3> crosses_max{2.0f, 1.1f, 1.1f};
+  const float infinity = std::numeric_limits<float>::infinity();
+  const std::array<float, 3> nonfinite{infinity, infinity, infinity};
+  CHECK(ClearRectangleDepthIsUniform(zero));
+  CHECK(ClearRectangleDepthIsUniform(clamped));
+  CHECK_FALSE(ClearRectangleDepthIsUniform(crosses_min));
+  CHECK_FALSE(ClearRectangleDepthIsUniform(crosses_max));
+  CHECK_FALSE(ClearRectangleDepthIsUniform(nonfinite));
+}
+
+TEST_CASE("Clear query samples are exact at supported tile-aligned scales",
+          "[graphics][native][clear]") {
+  const Rect quad{0, 0, 560, 352};
+  for (uint32_t scale4 = 4; scale4 <= 16; ++scale4) {
+    CHECK(ExactClearGuestSamples(quad, scale4, 4) == 560u * 352u * 4u);
+    CHECK(ExactClearGuestSamples({1120, 0, 1152, 704}, scale4, 1) == 32u * 704u);
+  }
+  CHECK_FALSE(ExactClearGuestSamples({0, 0, 1, 1}, 5, 1).has_value());
+}
 
 namespace {
 

@@ -19,17 +19,15 @@ namespace rex::ui {
 class Window;
 
 // Keyboard keys among the 256 virtual keys. The pointer buttons (1, 2, 4-6)
-// and the MnK driver's wheel keys (0x0E, 0x0F) are not keyboard levels, and
-// the side-specific Shift, Ctrl and Alt (0xA0-0xA5) are never sent:
-// TranslateSDLScancode gives the generic ones, so a side-specific level would
-// never see its release.
+// and the MnK driver's wheel keys (0x0E, 0x0F) are not keyboard levels.
 constexpr bool IsPhysicalKeyboardKey(uint16_t key) {
   return key > 0 && key < 256 && key != 0x01 && key != 0x02 && key != 0x04 && key != 0x05 &&
-         key != 0x06 && key != 0x0E && key != 0x0F && !(key >= 0xA0 && key <= 0xA5);
+         key != 0x06 && key != 0x0E && key != 0x0F;
 }
 
 // UI thread only. The keyboard keys held now, by virtual key, while `window`
-// has the keyboard focus; false (and none held) otherwise. On Windows the
+// has the keyboard focus; false (and none held) otherwise. A held Shift, Ctrl
+// or Alt is held both as the key of its side and as the generic one. On Windows the
 // system's key state, which SDL does not read back when the focus returns
 // (its key state was reset at the loss); elsewhere SDL's. Levels only: a
 // caller must not turn them into presses, taps or clicks.

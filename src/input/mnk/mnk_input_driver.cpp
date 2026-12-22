@@ -196,12 +196,20 @@ uint8_t VirtualKeyToHIDUsage(rex::ui::VirtualKey vk_enum) {
       vk <= static_cast<uint32_t>(VirtualKey::kNumpad9)) {
     return static_cast<uint8_t>(vk - static_cast<uint32_t>(VirtualKey::kNumpad1) + 0x59);
   }
-  if (vk >= static_cast<uint32_t>(VirtualKey::kLShift) &&
-      vk <= static_cast<uint32_t>(VirtualKey::kLMenu)) {
-    return static_cast<uint8_t>(vk - static_cast<uint32_t>(VirtualKey::kLShift) + 0xE1);
-  }
 
   switch (vk_enum) {
+    case VirtualKey::kLControl:
+      return 0xE0;
+    case VirtualKey::kLShift:
+      return 0xE1;
+    case VirtualKey::kLMenu:
+      return 0xE2;
+    case VirtualKey::kRControl:
+      return 0xE4;
+    case VirtualKey::kRShift:
+      return 0xE5;
+    case VirtualKey::kRMenu:
+      return 0xE6;
     case VirtualKey::k0:
       return 0x27;
     case VirtualKey::kReturn:
@@ -751,7 +759,7 @@ void MnkInputDriver::EnqueueRawKeystroke(const rex::ui::KeyEvent& e, bool down) 
   ks.virtual_key = static_cast<uint16_t>(e.virtual_key());
   ks.unicode = 0;
   ks.user_index = 0;
-  ks.hid_code = VirtualKeyToHIDUsage(e.virtual_key());
+  ks.hid_code = VirtualKeyToHIDUsage(e.side_key());
 
   uint16_t flags = down ? X_INPUT_KEYSTROKE_KEYDOWN : X_INPUT_KEYSTROKE_KEYUP;
   // Already down, so this is the OS auto-repeat.
@@ -904,6 +912,16 @@ void MnkInputDriver::RecenterCursorFromUIThread(int32_t x, int32_t y) {
 }
 
 void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
+  SetKeyLevel(vk, down);
+  const auto generic =
+      static_cast<uint16_t>(rex::ui::GenericModifierKey(static_cast<VirtualKey>(vk)));
+  if (generic != vk) {
+    // The two sides are an even code and the next one.
+    SetKeyLevel(generic, key_down_[vk] || key_down_[vk ^ 1]);
+  }
+}
+
+void MnkInputDriver::SetKeyLevel(uint16_t vk, bool down) {
   if (vk < 256) {
     if (!down) {
       // Released: a press from now on is a real one.
@@ -923,11 +941,11 @@ void MnkInputDriver::OnKeyDown(rex::ui::KeyEvent& e) {
     return;
   std::lock_guard lock(state_mutex_);
   if (IsPassthroughEnabled()) {
-    raw_keys_down_.insert(static_cast<uint16_t>(e.virtual_key()));
+    raw_keys_down_.insert(static_cast<uint16_t>(e.side_key()));
     EnqueueRawKeystroke(e, true);
     return;
   }
-  uint16_t vk = static_cast<uint16_t>(e.virtual_key());
+  uint16_t vk = static_cast<uint16_t>(e.side_key());
   SetKeyState(vk, true);
   RefreshBoundKeystrokesLocked();
 }
@@ -937,11 +955,11 @@ void MnkInputDriver::OnKeyUp(rex::ui::KeyEvent& e) {
     return;
   std::lock_guard lock(state_mutex_);
   if (IsPassthroughEnabled()) {
-    raw_keys_down_.erase(static_cast<uint16_t>(e.virtual_key()));
+    raw_keys_down_.erase(static_cast<uint16_t>(e.side_key()));
     EnqueueRawKeystroke(e, false);
     return;
   }
-  uint16_t vk = static_cast<uint16_t>(e.virtual_key());
+  uint16_t vk = static_cast<uint16_t>(e.side_key());
   SetKeyState(vk, false);
   RefreshBoundKeystrokesLocked();
 }
@@ -1106,7 +1124,8 @@ void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
     RefreshBoundKeystrokesLocked();
     for (uint16_t vk : raw_keys_down_) {
       X_INPUT_KEYSTROKE ks = {};
-      ks.virtual_key = vk;
+      ks.virtual_key =
+          static_cast<uint16_t>(rex::ui::GenericModifierKey(static_cast<VirtualKey>(vk)));
       ks.flags = X_INPUT_KEYSTROKE_KEYUP;
       ks.hid_code = VirtualKeyToHIDUsage(static_cast<VirtualKey>(vk));
       PushKeystroke(ks);

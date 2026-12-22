@@ -682,6 +682,15 @@ class CommandProcessor {
                                          std::vector<const uint8_t*>& data_out) {
     data_out.assign(count, nullptr);
   }
+  // Optional backend handoff for a batch of deferred copies. The backend
+  // owns the fetch descriptions until it calls FinishResolveFetches, after
+  // the GPU data is available. The destination version must remain current.
+  virtual bool QueueDeferredReadbackCompletion(const ResolveFetch* /* fetches */,
+                                                size_t /* count */) {
+    return false;
+  }
+  void FinishResolveFetches(const ResolveFetch* fetches, size_t count,
+                            const std::vector<const uint8_t*>& data);
   // For the implementations, after a resolve ShouldReadbackResolve said to
   // copy back: copies the resolve's bytes (`data`, `length` of them) into
   // guest memory at `physical_address`, all of them or, for a destination in
@@ -699,10 +708,24 @@ class CommandProcessor {
 
   // Copies back the resolves guest threads are waiting for. On the command
   // processor thread between packets and while it waits; cheap when none.
-  void ProcessResolveFetches() {
+  void ProcessResolveFetches(bool at_wait_reg_mem = false) {
     if (resolve_fetch_requested_.load(std::memory_order_acquire)) {
-      ProcessResolveFetchesNow();
+      ProcessResolveFetchesNow(at_wait_reg_mem);
     }
+  }
+  struct ResolveBacklogStats {
+    uint64_t batches = 0;
+    uint64_t empty = 0;
+    uint64_t at_wait_reg_mem = 0;
+    uint64_t primary_bytes = 0;
+    uint64_t indirect_bytes = 0;
+    uint64_t packets = 0;
+    uint64_t max_bytes = 0;
+  };
+  ResolveBacklogStats TakeResolveBacklogStats() {
+    const auto stats = resolve_backlog_stats_;
+    resolve_backlog_stats_ = {};
+    return stats;
   }
 
   // For the implementations, on the command processor thread at the end of a
@@ -940,7 +963,16 @@ class CommandProcessor {
   std::pair<uint32_t, uint32_t> ResolveReadCallback(
       std::unique_lock<std::recursive_mutex>& global_lock, uint32_t physical_address_start,
       uint32_t length);
-  void ProcessResolveFetchesNow();
+  void ProcessResolveFetchesNow(bool at_wait_reg_mem);
+  void SampleResolveBacklog(bool at_wait_reg_mem);
+  struct ResolveBacklogReader {
+    const memory::RingBuffer& reader;
+    ResolveBacklogReader* parent;
+    bool primary;
+    bool first_packet = true;
+  };
+  ResolveBacklogReader* resolve_backlog_reader_ = nullptr;
+  ResolveBacklogStats resolve_backlog_stats_;
   // Writes a fetched destination into guest memory, the pages still
   // read-watched only (the others were written or freed since its resolve).
   void CopyResolveFetchToGuest(const ResolveFetch& fetch, const uint8_t* data);

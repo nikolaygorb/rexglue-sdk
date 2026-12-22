@@ -45,6 +45,12 @@ struct EdramTarget {
     uint8_t value;
   };
   std::optional<UniformStencil> uniform_stencil;
+  // Host depth contents, independent of stencil writes and tile ownership.
+  // A conservative increment for every possible depth write or transfer.
+  uint64_t depth_version = 0;
+  // A lower bound remains valid when a depth-tested write can only increase
+  // the existing depth. Clears, transfers and other writes invalidate it.
+  uint64_t depth_lower_bound_version = 0;
   std::optional<uint8_t> GetUniformStencil(const Rect& rect) const;
   // Changes to this target's tiles by others (EdramOwnership): one is
   // counted when another target takes tiles it owned or held a copy of, or a
@@ -151,8 +157,10 @@ class EdramOwnership {
   // no longer valid.
   // If stencil_keeps_value, the draw's stencil operations preserve the
   // stencil byte previously known in the host image.
+  // depth_only_increases is a proof about host depth writes (Greater or
+  // GreaterEqual with depth testing enabled), not about tile ownership.
   void Written(EdramTarget& target, const Rect& rect, uint32_t parts,
-               bool stencil_keeps_value = false);
+               bool stencil_keeps_value = false, bool depth_only_increases = false);
   // A clear of `parts` of `rect` to `raw` (as EdramOp::raw): the tiles it
   // covers completely become uniform (not for 64bpp surfaces or colour
   // formats without raw clears), the rest forgotten.

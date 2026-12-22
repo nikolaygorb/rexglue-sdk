@@ -73,13 +73,19 @@ constexpr uint32_t WithResolveEdramFormat(uint32_t edram_info,
   return (edram_info & ~(uint32_t(15) << 26)) | ((uint32_t(format) & 15) << 26);
 }
 
-// native_resolve_memory_lazy_scaled: a deferred memory write done later from
-// a resolve image at scale4 (raw, not converting, colour) needs the image's
-// host size to hold the write's guest rectangle scaled.
-constexpr bool DeferredWriteFitsImage(uint32_t width, uint32_t height, bool converting, bool depth,
-                                      uint32_t image_width, uint32_t image_height,
-                                      uint32_t scale4) {
-  return !depth && (scale4 == kScale4Min || !converting) && width && height &&
+// A 7e3 target is held in an RGBA16F host image. A plain copy into the same
+// host format preserves the values needed by the guest-memory conversion.
+constexpr bool ScaledResolveConversionPreservesSource(xenos::ColorRenderTargetFormat source,
+                                                      xenos::ColorFormat dest) {
+  return xenos::GetStorageColorFormat(source) == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT &&
+         dest == xenos::ColorFormat::k_16_16_16_16_FLOAT;
+}
+
+// A snapshot must contain every guest pixel of the prepared write at its
+// actual host scale. The caller also checks the snapshot's format and aspects.
+constexpr bool DeferredWriteFitsImage(uint32_t width, uint32_t height, uint32_t image_width,
+                                      uint32_t image_height, uint32_t scale4) {
+  return width && height &&
          image_width >= ScaleSize(width, scale4) && image_height >= ScaleSize(height, scale4);
 }
 

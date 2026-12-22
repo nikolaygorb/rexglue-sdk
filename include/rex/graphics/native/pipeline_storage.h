@@ -113,8 +113,8 @@ class PipelineStorage {
   std::filesystem::path pipeline_cache_path_;
   std::chrono::steady_clock::time_point last_save_;
   std::chrono::steady_clock::time_point last_description_flush_;
-  uint32_t saved_pipeline_count_ = 0;
-  uint32_t saving_pipeline_count_ = 0;
+  uint64_t saved_pipeline_count_ = 0;
+  uint64_t saving_pipeline_count_ = 0;
   // The bytes of the driver cache file, as loaded or last written: the warm-up
   // recreates every stored pipeline, which alone changes nothing to save.
   vulkan::PipelineCacheFileStamp saved_cache_stamp_;

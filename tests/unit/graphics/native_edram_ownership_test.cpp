@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/graphics/native/edram_ownership.h>
+#include <rex/graphics/native/render_targets.h>
 #include <rex/graphics/xenos.h>
 
 using namespace rex::graphics;
@@ -50,6 +51,67 @@ EdramOwnership Ownership() {
 }
 
 }  // namespace
+
+TEST_CASE("Mutable EDRAM views use their image owner's layout", "[graphics][native][edram]") {
+  RenderTarget owner;
+  RenderTarget alias;
+  RenderTarget independent;
+  alias.image_owner = &owner;
+  owner.ImageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  CHECK(alias.ImageLayout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  alias.ImageLayout() = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  CHECK(owner.ImageLayout() == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  CHECK(independent.ImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+  const RenderTarget& const_alias = alias;
+  CHECK(const_alias.ImageLayout() == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+}
+
+TEST_CASE("Native depth bounds invalidate on all main writes and transfers",
+          "[graphics][native][edram]") {
+  EdramOwnership ownership = Ownership();
+  EdramTarget depth = Target(0, true);
+  EdramTarget color = Target(0);
+  depth.stencil_used = true;
+  const Rect rect{0, 0, 160, 32};
+  std::vector<EdramOp> ops;
+  ownership.Claim(depth, rect, 0, ops);
+  REQUIRE(depth.depth_version == 0);
+  REQUIRE(depth.depth_lower_bound_version == 0);
+  ownership.Cleared(depth, rect, kEdramPartStencil, 0x37);
+  ownership.Written(depth, rect, kEdramPartStencil);
+  CHECK(depth.depth_version == 0);
+  CHECK(depth.depth_lower_bound_version == 0);
+  ownership.Written(depth, rect, kEdramPartMain);
+  REQUIRE(depth.depth_version == 1);
+  REQUIRE(depth.depth_lower_bound_version == 1);
+  // The repeated-write fast path must still invalidate the depth snapshot.
+  ownership.Written(depth, rect, kEdramPartMain);
+  REQUIRE(depth.depth_version == 2);
+  REQUIRE(depth.depth_lower_bound_version == 2);
+  // The host Greater/GreaterEqual test guarantees the previous lower bound
+  // even when a new depth value is actually written by the draw.
+  ownership.Written(depth, rect, kEdramPartMain, false, true);
+  REQUIRE(depth.depth_version == 3);
+  CHECK(depth.depth_lower_bound_version == 2);
+  ownership.Written(depth, rect, kEdramPartMain | kEdramPartStencil, false, true);
+  REQUIRE(depth.depth_version == 4);
+  CHECK(depth.depth_lower_bound_version == 2);
+  ownership.Cleared(depth, rect, kEdramPartMain, 0);
+  REQUIRE(depth.depth_version == 5);
+  REQUIRE(depth.depth_lower_bound_version == 3);
+  ownership.Claim(color, rect, 0, ops);
+  CHECK(depth.depth_version == 5);
+  CHECK(depth.depth_lower_bound_version == 3);
+  ownership.Written(color, rect, kEdramPartMain);
+  ownership.Claim(depth, rect, 0, ops);
+  REQUIRE(depth.depth_version > 5);
+  REQUIRE(depth.depth_lower_bound_version > 3);
+  const uint64_t copied_version = depth.depth_version;
+  const uint64_t copied_bound_version = depth.depth_lower_bound_version;
+  ownership.Claim(depth, rect, 0, ops);
+  CHECK(depth.depth_version == copied_version);
+  CHECK(depth.depth_lower_bound_version == copied_bound_version);
+}
 
 TEST_CASE("Native EDRAM retains whole-surface stencil through matching partial clears",
           "[graphics][native][edram]") {
@@ -207,6 +269,76 @@ TEST_CASE("Native EDRAM claims of uniform tiles are clears", "[graphics][native]
   // A draw over tile 0 forgets it.
   ownership.Written(d, {0, 0, 10, 10}, kEdramPartMain);
   CHECK(!d.uniform.Has(0, 0));
+}
+
+TEST_CASE("Full-pitch stencil quad clear preserves depth and the right tile column",
+          "[graphics][native][edram][clear]") {
+  EdramOwnership ownership = Ownership();
+  EdramTarget depth = Target(0, true);
+  depth.surface.pitch_pixels = depth.surface.width = 1200;
+  depth.surface.height = 704;
+  depth.stencil_used = true;
+  EdramTarget alias = Target(0, true);
+  alias.surface.msaa = xenos::MsaaSamples::k4X;
+  alias.surface.pitch_pixels = alias.surface.width = 600;
+  alias.surface.height = 352;
+  alias.stencil_used = true;
+  std::vector<EdramOp> ops;
+  const Rect whole{0, 0, 1200, 704};
+  const Rect center{0, 0, 1120, 704};
+  ownership.Claim(depth, whole, 0, ops);
+  ownership.Cleared(depth, whole, kEdramPartMain | kEdramPartStencil, 0x1234567F);
+  const auto depth_version = depth.depth_version;
+  ownership.Claim(depth, center, kEdramPartStencil, ops);
+  ownership.Cleared(depth, center, kEdramPartStencil, 0);
+  CHECK(ops.empty());
+  CHECK(depth.depth_version == depth_version);
+  CHECK(depth.uniform.Has(0, 0));
+  CHECK(depth.uniform.Has(0, 14));
+  CHECK(depth.uniform.value(0) == 0x12345600);
+  CHECK(depth.GetUniformStencil(center) == 0);
+  CHECK_FALSE(depth.GetUniformStencil(whole).has_value());
+  CHECK(ownership.Owner(14) == &depth);
+  CHECK(ownership.ValidParts(14, &depth) == (kEdramPartMain | kEdramPartStencil));
+
+  // The next actual 4x reader can recover the same raw depth and stencil
+  // values for the covered tiles without ever transferring the quad.
+  ownership.Claim(alias, {0, 0, 560, 352}, 0, ops);
+  REQUIRE_FALSE(ops.empty());
+  for (const EdramOp& op : ops) {
+    CHECK(op.kind == EdramOp::Kind::kClear);
+  }
+}
+
+TEST_CASE("Zeroed depth alias remains zero when the 7e3 light surface is claimed",
+          "[graphics][native][edram][clear]") {
+  EdramOwnership ownership = Ownership();
+  EdramTarget light = Target(
+      660, false, uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT));
+  light.surface.pitch_pixels = light.surface.width = 1200;
+  light.surface.height = 704;
+  EdramTarget depth = Target(660, true);
+  depth.surface.msaa = xenos::MsaaSamples::k4X;
+  depth.surface.pitch_pixels = depth.surface.width = 600;
+  depth.surface.height = 352;
+  depth.stencil_used = true;
+  std::vector<EdramOp> ops;
+  const Rect full{0, 0, 1200, 704};
+  const Rect center{0, 0, 1120, 704};
+  ownership.Claim(light, full, 0, ops);
+  ownership.Written(light, full, kEdramPartMain);
+  ownership.Claim(light, center, kEdramPartMain, ops);
+  ownership.Cleared(light, center, kEdramPartMain, 0);
+  ownership.Claim(light, full, 0, ops);
+  CHECK(ops.empty());
+  CHECK(light.uniform.Has(0, 660));
+  CHECK_FALSE(light.uniform.Has(0, 674));
+  ownership.Claim(depth, {0, 0, 560, 352}, 0, ops);
+  REQUIRE_FALSE(ops.empty());
+  for (const EdramOp& op : ops) {
+    CHECK(op.kind == EdramOp::Kind::kClear);
+    CHECK(op.raw == 0);
+  }
 }
 
 TEST_CASE("Native EDRAM writes after a clear forget its uniform tiles",

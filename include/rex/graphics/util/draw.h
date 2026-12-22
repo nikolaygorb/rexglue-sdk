@@ -92,6 +92,19 @@ inline bool IsPrimitivePolygonal(const RegisterFile& regs) {
                               regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type);
 }
 
+// Whether the near, far and user clip planes clip the draw. Rectangle lists are
+// drawn whole with their depth clamped, as with PA_CL_CLIP_CNTL::clip_disable
+// (rexglue d4d84a93).
+inline bool IsClippedByPlanes(const RegisterFile& regs) {
+  return !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable &&
+         regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type != xenos::PrimitiveType::kRectangleList;
+}
+
+// The PA_CL_CLIP_CNTL::ucp_ena bits of the user clip planes that clip the draw.
+inline uint32_t GetUserClipPlanes(const RegisterFile& regs) {
+  return IsClippedByPlanes(regs) ? regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena : 0;
+}
+
 // Whether with the current state, any samples to rasterize (for any reason, not
 // only to write something to a render target, but also to do sample counting or
 // pixel shader memexport) can be generated. Finally dropping draw calls can

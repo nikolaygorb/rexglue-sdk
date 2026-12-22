@@ -17,6 +17,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/pipeline/render_target/cache.h>
+#include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos_zpd_report.h>
@@ -395,6 +396,113 @@ spv::Id SpirvShaderTranslator::Depth20e4To32(SpirvBuilder& builder, spv::Id f24_
   return f32;
 }
 
+bool SpirvShaderTranslator::UseNativeDepthBounds() const {
+  return is_pixel_shader() && !is_depth_only_fragment_shader_ &&
+         !edram_fragment_shader_interlock_ && features_.quad_control &&
+         !current_shader().writes_depth() && !current_shader().memexport_eM_written() &&
+         !GetSpirvShaderModification().pixel.zpd_total &&
+         GetSpirvShaderModification().pixel.depth_stencil_mode ==
+             Modification::DepthStencilMode::kPolygonOffset &&
+         static_cast<const SpirvShader::SpirvTranslation&>(current_translation())
+             .texture_formats().depth_bounds;
+}
+
+spv::Id SpirvShaderTranslator::ComputeFramebufferPolygonOffsetDepth() {
+  assert_true(input_front_facing_ != spv::NoResult);
+  assert_true(main_fbo_depth_unbiased_ != spv::NoResult);
+  auto load_system_constant_float = [&](SystemConstantIndex index) {
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeIntConstant(index));
+    return builder_->createLoad(
+        builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                    id_vector_temp_),
+        spv::NoPrecision);
+  };
+  spv::Id depth_max_slope = builder_->createBinBuiltinCall(
+      type_float_, ext_inst_glsl_std_450_, GLSLstd450FMax,
+      builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
+                                       main_fbo_depth_derivatives_[0]),
+      builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
+                                       main_fbo_depth_derivatives_[1]));
+  spv::Id front_facing = builder_->createLoad(input_front_facing_, spv::NoPrecision);
+  spv::Id poly_offset_scale = builder_->createTriOp(
+      spv::OpSelect, type_float_, front_facing,
+      load_system_constant_float(kSystemConstantEdramPolyOffsetFrontScale),
+      load_system_constant_float(kSystemConstantEdramPolyOffsetBackScale));
+  spv::Id poly_offset_offset = builder_->createTriOp(
+      spv::OpSelect, type_float_, front_facing,
+      load_system_constant_float(kSystemConstantEdramPolyOffsetFrontOffset),
+      load_system_constant_float(kSystemConstantEdramPolyOffsetBackOffset));
+  spv::Id poly_offset = builder_->createNoContractionBinOp(
+      spv::OpFAdd, type_float_,
+      builder_->createNoContractionBinOp(spv::OpFMul, type_float_, depth_max_slope,
+                                         poly_offset_scale),
+      poly_offset_offset);
+  return builder_->createNoContractionBinOp(spv::OpFAdd, type_float_,
+                                            main_fbo_depth_unbiased_, poly_offset);
+}
+
+void SpirvShaderTranslator::EmitNativeDepthBoundsTest() {
+  // The compute snapshot contains the minimum depth of every 8x8 tile,
+  // valid for the current attachment contents. The caller
+  // qualifies a D32 float Greater/GreaterEqual test with no depth writes or
+  // stencil side effects on failure. Never reject a borderline or invalid
+  // value. This is a conservative test; the real depth test still runs.
+  auto load_word = [&](spv::Id index) {
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(const_int_0_);
+    id_vector_temp_.push_back(index);
+    return builder_->createLoad(
+        builder_->createAccessChain(spv::StorageClassStorageBuffer,
+                                    native_depth_bounds_buffer_, id_vector_temp_),
+        spv::NoPrecision);
+  };
+  spv::Id pitch = load_word(builder_->makeUintConstant(2));
+  spv::Id helper = builder_->createLoad(native_depth_bounds_helper_, spv::NoPrecision);
+  spv::Id coord = builder_->createLoad(input_fragment_coordinates_, spv::NoPrecision);
+  spv::Id x = builder_->createCompositeExtract(coord, type_float_, 0);
+  spv::Id y = builder_->createCompositeExtract(coord, type_float_, 1);
+  auto tile_coord = [&](spv::Id position) {
+    // The native draw scissor is clipped to the framebuffer render area,
+    // and DepthBounds::Prepare guarantees coverage of that entire extent.
+    // Real fragments are therefore in range. Helpers may be outside it;
+    // give them a valid address before converting their coordinates.
+    spv::Id safe_position = builder_->createTriOp(spv::OpSelect, type_float_, helper,
+                                                 const_float_0_, position);
+    spv::Id pixel = builder_->createUnaryOp(spv::OpConvertFToU, type_uint_, safe_position);
+    return builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, pixel,
+                                 builder_->makeUintConstant(kNativeDepthBoundsTileShift));
+  };
+  spv::Id tile = builder_->createBinOp(
+      spv::OpIAdd, type_uint_, tile_coord(x),
+      builder_->createBinOp(spv::OpIMul, type_uint_, tile_coord(y), pitch));
+  spv::Id depth_min = builder_->createUnaryOp(
+      spv::OpBitcast, type_float_,
+      load_word(builder_->createBinOp(spv::OpIAdd, type_uint_, tile,
+                                      builder_->makeUintConstant(4))));
+  spv::Id depth = main_native_biased_depth_;
+  auto and_bool = [&](spv::Id a, spv::Id b) {
+    return builder_->createBinOp(spv::OpLogicalAnd, type_bool_, a, b);
+  };
+  spv::Id valid_depth = and_bool(
+      builder_->createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_, depth, const_float_0_),
+      builder_->createBinOp(spv::OpFOrdLessThanEqual, type_bool_, depth, const_float_1_));
+  spv::Id behind = builder_->createBinOp(
+      spv::OpFOrdLessThan, type_bool_,
+      builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, depth,
+                                        builder_->makeFloatConstant(0x1p-20f)),
+      depth_min);
+  spv::Id fails = and_bool(valid_depth, behind);
+  // Helpers have no framebuffer side effects. Keep all of them when any real
+  // lane might pass so the guest's derivatives and sampling are unchanged.
+  fails = builder_->createBinOp(spv::OpLogicalOr, type_bool_, fails, helper);
+  // OpGroupNonUniformQuadAllKHR (SPV_KHR_quad_control), no execution scope.
+  spv::Id quad_fails = builder_->createUnaryOp(spv::Op(5110), type_bool_, fails);
+  SpirvBuilder::IfBuilder discard_quad(quad_fails, spv::SelectionControlDontFlattenMask, *builder_);
+  builder_->createNoResultOp(spv::OpKill);
+  discard_quad.makeEndIf(false);
+}
+
 void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
   BisectOverrideColorOutput();
 
@@ -592,12 +700,19 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
 
     // Alpha to coverage.
     if (edram_fragment_shader_interlock_ || output_fragment_sample_mask_ != spv::NoResult) {
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantAlphaToMask));
-      spv::Id alpha_to_mask = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
+      const auto& formats =
+          static_cast<const SpirvShader::SpirvTranslation&>(current_translation()).texture_formats();
+      spv::Id alpha_to_mask;
+      if (!edram_fragment_shader_interlock_ && formats.draw_state_known) {
+        alpha_to_mask = builder_->makeUintConstant(formats.draw_alpha_to_mask);
+      } else {
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantAlphaToMask));
+        alpha_to_mask = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+      }
       spv::Id fsi_sample_mask_before_alpha_to_coverage = fsi_sample_mask_in_rt_0_alpha_tests;
       SpirvBuilder::IfBuilder if_alpha_to_coverage_enabled(
           builder_->createBinOp(spv::OpINotEqual, type_bool_, alpha_to_mask, const_uint_0_),
@@ -1594,38 +1709,9 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         depth = builder_->createLoad(output_fragment_depth_, spv::NoPrecision);
       } else {
         if (apply_polygon_offset) {
-          assert_true(input_front_facing_ != spv::NoResult);
-          assert_true(main_fbo_depth_unbiased_ != spv::NoResult);
-          auto load_system_constant_float = [&](SystemConstantIndex index) {
-            id_vector_temp_.clear();
-            id_vector_temp_.push_back(builder_->makeIntConstant(index));
-            return builder_->createLoad(
-                builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                            id_vector_temp_),
-                spv::NoPrecision);
-          };
-          spv::Id depth_max_slope = builder_->createBinBuiltinCall(
-              type_float_, ext_inst_glsl_std_450_, GLSLstd450FMax,
-              builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
-                                               main_fbo_depth_derivatives_[0]),
-              builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
-                                               main_fbo_depth_derivatives_[1]));
-          spv::Id front_facing = builder_->createLoad(input_front_facing_, spv::NoPrecision);
-          spv::Id poly_offset_scale = builder_->createTriOp(
-              spv::OpSelect, type_float_, front_facing,
-              load_system_constant_float(kSystemConstantEdramPolyOffsetFrontScale),
-              load_system_constant_float(kSystemConstantEdramPolyOffsetBackScale));
-          spv::Id poly_offset_offset = builder_->createTriOp(
-              spv::OpSelect, type_float_, front_facing,
-              load_system_constant_float(kSystemConstantEdramPolyOffsetFrontOffset),
-              load_system_constant_float(kSystemConstantEdramPolyOffsetBackOffset));
-          spv::Id poly_offset = builder_->createNoContractionBinOp(
-              spv::OpFAdd, type_float_,
-              builder_->createNoContractionBinOp(spv::OpFMul, type_float_, depth_max_slope,
-                                                 poly_offset_scale),
-              poly_offset_offset);
-          depth = builder_->createNoContractionBinOp(spv::OpFAdd, type_float_,
-                                                     main_fbo_depth_unbiased_, poly_offset);
+          depth = main_native_biased_depth_ != spv::NoResult
+                      ? main_native_biased_depth_
+                      : ComputeFramebufferPolygonOffsetDepth();
         } else {
           assert_true(input_fragment_coordinates_ != spv::NoResult);
           id_vector_temp_.clear();

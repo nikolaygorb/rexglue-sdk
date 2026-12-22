@@ -170,6 +170,9 @@ class Resolver {
     // age, or written at once after all (its texture didn't take the copy);
     // lost: the texture holding the pixels was gone when needed.
     uint64_t lazy_deferred = 0;
+    uint64_t lazy_scaled_converting = 0;
+    uint64_t lazy_scaled_depth = 0;
+    uint64_t lazy_scaled_depth_buffered = 0;
     uint64_t lazy_superseded = 0;
     uint64_t lazy_flushed_read = 0;
     uint64_t lazy_flushed_partial = 0;
@@ -224,7 +227,7 @@ class Resolver {
   void SetDeferredWritesAllowed(bool allowed) { deferred_writes_allowed_ = allowed; }
   // The deferred writes overlapping [start, start + length) recorded now (the
   // shared memory's handler, before a reader's work), or all of them.
-  void FlushDeferredWrites(uint32_t start, uint32_t length);
+  bool FlushDeferredWrites(uint32_t start, uint32_t length);
   void FlushAllDeferredWrites();
   // Once a frame: deferred writes a few frames old recorded (a resolve the
   // game doesn't repeat: its texture may be evicted some time later).
@@ -267,7 +270,7 @@ class Resolver {
     ResolveDestination destination;
     std::shared_ptr<const void> snapshot;
     // native_resolve_memory_lazy_scaled: instead of `snapshot`, the scaled
-    // resolve image a raw colour copy went into from the target's origin.
+    // resolve image holding the source values from the target's origin.
     std::shared_ptr<ResolvedTexture> image;
     // Depth: the stencil kept with it (ResolveMemory::SnapshotStencil).
     ResolveMemory::StencilSnapshot stencil;

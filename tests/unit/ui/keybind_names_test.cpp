@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/ui/keybinds.h>
+#include <rex/ui/ui_event.h>
 #include <rex/ui/virtual_key.h>
 
 using rex::ui::ParseVirtualKey;
@@ -33,4 +34,35 @@ TEST_CASE("The mouse wheel is bindable by name", "[ui][keybinds]") {
   CHECK(ParseVirtualKey("WheelDown") == static_cast<VirtualKey>(0x0F));
   CHECK(rex::ui::VirtualKeyToString(static_cast<VirtualKey>(0x0E)) == "WheelUp");
   CHECK(rex::ui::VirtualKeyToString(static_cast<VirtualKey>(0x0F)) == "WheelDown");
+}
+
+TEST_CASE("Left and right modifiers and the numpad dot are bindable by name", "[ui][keybinds]") {
+  constexpr struct {
+    const char* name;
+    VirtualKey key;
+    VirtualKey generic;
+  } kKeys[] = {
+      {"LShift", VirtualKey::kLShift, VirtualKey::kShift},
+      {"RShift", VirtualKey::kRShift, VirtualKey::kShift},
+      {"LCtrl", VirtualKey::kLControl, VirtualKey::kControl},
+      {"RCtrl", VirtualKey::kRControl, VirtualKey::kControl},
+      {"LAlt", VirtualKey::kLMenu, VirtualKey::kMenu},
+      {"RAlt", VirtualKey::kRMenu, VirtualKey::kMenu},
+      {"NumpadPeriod", VirtualKey::kDecimal, VirtualKey::kDecimal},
+  };
+  for (const auto& key : kKeys) {
+    INFO(key.name);
+    CHECK(ParseVirtualKey(key.name) == key.key);
+    CHECK(rex::ui::VirtualKeyToString(key.key) == key.name);
+    CHECK(rex::ui::GenericModifierKey(key.key) == key.generic);
+  }
+}
+
+TEST_CASE("A key event has the generic modifier and its side", "[ui][keybinds]") {
+  const rex::ui::KeyEvent sided(nullptr, VirtualKey::kShift, 1, false, true, false, false, false,
+                                VirtualKey::kRShift);
+  CHECK(sided.virtual_key() == VirtualKey::kShift);
+  CHECK(sided.side_key() == VirtualKey::kRShift);
+  const rex::ui::KeyEvent plain(nullptr, VirtualKey::kA, 1, false, false, false, false, false);
+  CHECK(plain.side_key() == VirtualKey::kA);
 }

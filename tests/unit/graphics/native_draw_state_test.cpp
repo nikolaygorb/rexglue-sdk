@@ -19,6 +19,7 @@
 #include <rex/graphics/native/draw_state.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/device.h>
 
@@ -176,6 +177,45 @@ TEST_CASE("Native draw state: culling, winding and polygon mode", "[graphics][na
   regs->values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = mode.value;
   REQUIRE(GetPipelineState(*regs, input, caps, state));
   CHECK(state.polygon_mode == VK_POLYGON_MODE_FILL);
+}
+
+// rexglue d4d84a93: a rectangle list is drawn whole, past every clip plane.
+TEST_CASE("Rectangle lists are not clipped by the depth and user planes",
+          "[graphics][native][draw]") {
+  auto regs = std::make_unique<RegisterFile>();
+  DrawStateCaps caps;
+  caps.depth_clamp = true;
+  PipelineState state;
+  const PipelineStateInput input = TriangleListInput();
+  auto set = [&](xenos::PrimitiveType primitive_type, bool clip_disable) {
+    reg::VGT_DRAW_INITIATOR initiator = {};
+    initiator.prim_type = primitive_type;
+    std::memcpy(&regs->values[XE_GPU_REG_VGT_DRAW_INITIATOR], &initiator, sizeof(initiator));
+    reg::PA_CL_CLIP_CNTL clip = {};
+    clip.ucp_ena = 0b101;
+    clip.clip_disable = clip_disable;
+    std::memcpy(&regs->values[XE_GPU_REG_PA_CL_CLIP_CNTL], &clip, sizeof(clip));
+  };
+
+  set(xenos::PrimitiveType::kTriangleList, false);
+  CHECK(draw_util::GetUserClipPlanes(*regs) == 0b101);
+  REQUIRE(GetPipelineState(*regs, input, caps, state));
+  CHECK_FALSE(state.depth_clamp);
+
+  set(xenos::PrimitiveType::kRectangleList, false);
+  CHECK(draw_util::GetUserClipPlanes(*regs) == 0);
+  REQUIRE(GetPipelineState(*regs, input, caps, state));
+  CHECK(state.depth_clamp);
+  // Without the host feature nothing asks for it.
+  caps.depth_clamp = false;
+  REQUIRE(GetPipelineState(*regs, input, caps, state));
+  CHECK_FALSE(state.depth_clamp);
+  caps.depth_clamp = true;
+
+  set(xenos::PrimitiveType::kTriangleList, true);
+  CHECK(draw_util::GetUserClipPlanes(*regs) == 0);
+  REQUIRE(GetPipelineState(*regs, input, caps, state));
+  CHECK(state.depth_clamp);
 }
 
 TEST_CASE("Native draw state: depth and stencil", "[graphics][native][draw]") {

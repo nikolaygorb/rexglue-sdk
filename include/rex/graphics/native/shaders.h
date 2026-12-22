@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -33,6 +34,8 @@
 #include <rex/string/buffer.h>
 
 namespace rex::graphics::native {
+
+class Pipelines;
 
 // The SDK's SpirvShaderTranslator in its host render target mode (no fragment
 // shader interlock, no EDRAM buffer), at the draw resolution scale given to
@@ -102,7 +105,23 @@ class Shaders {
   // original shader's binding layout and are kept alive with its translations.
   VkShaderModule GetTextureFormatVariant(vulkan::VulkanShader& shader, uint64_t modification,
                                          SpirvShader::TextureFormatSpecialization formats,
-                                         bool geometry);
+                                         bool geometry, uint64_t frame,
+                                         bool detailed_geometry = false,
+                                         bool depth_only = false);
+  // Called at the frame boundary, with the last GPU-completed frame. Where a
+  // budget is nearly used up, or a shader has no slot left for a state it was
+  // drawn with, retires the variants not requested for the longest time, only
+  // a few in a call. Returns the number of retired translations and restores
+  // their admission budgets.
+  uint32_t ReclaimTextureFormatVariants(uint64_t completed_frame, Pipelines& pipelines,
+                                        const uint32_t (&pipeline_budgets)[5][2],
+                                        uint32_t& retired_pipelines);
+  uint32_t texture_format_budget(bool exact, bool geometry) const {
+    return texture_format_budget_[exact][geometry];
+  }
+  uint32_t detailed_geometry_budget() const { return texture_format_budget_[2][1]; }
+  uint32_t depth_texture_budget() const { return texture_format_budget_[3][1]; }
+  uint32_t depth_bounds_budget() const { return texture_format_budget_[4][1]; }
   // Translations made in parallel now, one thread per shader at a time (each
   // with its own translator), as the SDK's backends do with stored ones.
   void TranslateBatch(const std::vector<std::pair<vulkan::VulkanShader*, uint64_t>>& translations);
@@ -157,12 +176,24 @@ class Shaders {
     uint64_t modification;
     SpirvShader::TextureFormatSpecialization formats;
     uint32_t observations = 0;
-    std::unique_ptr<vulkan::VulkanShader::VulkanTranslation> translation;
+    uint64_t last_requested_frame = 0;
+    bool geometry_budget = false;
+    std::unique_ptr<vulkan::VulkanShader::VulkanTranslation> translation = nullptr;
   };
-  std::unordered_map<const vulkan::VulkanShader*, std::vector<TextureFormatVariant>>
-      texture_format_variants_;
+  struct TextureFormatVariants {
+    std::vector<TextureFormatVariant> variants;
+    // A state found every slot taken since the last reclamation.
+    bool slot_refused = false;
+  };
+  std::unordered_map<const vulkan::VulkanShader*, TextureFormatVariants>
+      texture_format_variants_[5];  // ordinary, exact, detailed, depth-only, depth bounds
+  bool texture_format_slot_refused_ = false;
   // Keep capacity for full-screen passes even when a title has many materials.
-  uint32_t texture_format_budget_[2] = {32, 96};
+  // Numbers of modules, by family and geometry.
+  using TextureFormatBudgets = std::array<std::array<uint32_t, 2>, 5>;
+  static constexpr TextureFormatBudgets kTextureFormatBudgets = {
+      {{32, 192}, {32, 160}, {0, 256}, {0, 32}, {0, 32}}};
+  TextureFormatBudgets texture_format_budget_ = kTextureFormatBudgets;
   // The last load from each microcode address; cleared with shaders_.
   ShaderLoadMemo<vulkan::VulkanShader> load_memo_;
   string::StringBuffer ucode_disasm_buffer_;

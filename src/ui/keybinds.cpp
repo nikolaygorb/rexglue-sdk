@@ -112,10 +112,16 @@ static const std::unordered_map<std::string, VirtualKey> kKeyNames = {
     {"Right", VirtualKey::kRight},
     {"Up", VirtualKey::kUp},
     {"Down", VirtualKey::kDown},
-    // Modifier
+    // Modifier, of either side and of one
     {"Shift", VirtualKey::kShift},
     {"Control", VirtualKey::kControl},
     {"Alt", VirtualKey::kMenu},
+    {"LShift", VirtualKey::kLShift},
+    {"RShift", VirtualKey::kRShift},
+    {"LCtrl", VirtualKey::kLControl},
+    {"RCtrl", VirtualKey::kRControl},
+    {"LAlt", VirtualKey::kLMenu},
+    {"RAlt", VirtualKey::kRMenu},
     // Numpad
     {"Numpad0", VirtualKey::kNumpad0},
     {"Numpad1", VirtualKey::kNumpad1},
@@ -132,6 +138,7 @@ static const std::unordered_map<std::string, VirtualKey> kKeyNames = {
     {"NumpadMinus", VirtualKey::kSubtract},
     {"NumpadStar", VirtualKey::kMultiply},
     {"NumpadSlash", VirtualKey::kDivide},
+    {"NumpadPeriod", VirtualKey::kDecimal},
     {"PrintScreen", VirtualKey::kSnapshot},
     {"Pause", VirtualKey::kPause},
     {"CapsLock", VirtualKey::kCapital},
@@ -220,7 +227,8 @@ bool ProcessKeyEvent(KeyEvent& e) {
     if (!entry.callback)
       continue;
     VirtualKey vk = ParseVirtualKey(entry.current_key);
-    if (vk != VirtualKey::kNone && e.virtual_key() == vk) {
+    // "Shift" takes either side, "LShift" one.
+    if (vk != VirtualKey::kNone && (e.virtual_key() == vk || e.side_key() == vk)) {
       entry.callback();
       e.set_handled(true);
       return true;

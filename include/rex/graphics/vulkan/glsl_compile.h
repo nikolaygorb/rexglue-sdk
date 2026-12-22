@@ -19,9 +19,12 @@
 
 namespace rex::graphics::vulkan {
 
-// Vulkan GLSL (one stage of `stage`) to SPIR-V 1.0, unoptimized; false with
-// glslang's log in error_out. Thread-safe (glslang is initialized once).
+// Vulkan GLSL (one stage of `stage`) to SPIR-V, unoptimized; false with
+// glslang's log in error_out. The default target is Vulkan 1.0 / SPIR-V 1.0.
+// Vulkan 1.1 or later targets SPIR-V 1.3 for subgroup instructions.
+// Thread-safe (glslang is initialized once).
 bool CompileGlslToSpirv(VkShaderStageFlagBits stage, std::string_view source,
-                        std::vector<uint32_t>& spirv_out, std::string& error_out);
+                        std::vector<uint32_t>& spirv_out, std::string& error_out,
+                        uint32_t vulkan_api_version = VK_API_VERSION_1_0);
 
 }  // namespace rex::graphics::vulkan

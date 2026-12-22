@@ -341,6 +341,12 @@ std::optional<ImGuiKey> ImGuiDrawer::VirtualKeyToImGuiKey(VirtualKey vkey) {
       {ui::VirtualKey::kShift, ImGuiKey_LeftShift},
       {ui::VirtualKey::kControl, ImGuiKey_LeftCtrl},
       {ui::VirtualKey::kMenu, ImGuiKey_LeftAlt},
+      {ui::VirtualKey::kLShift, ImGuiKey_LeftShift},
+      {ui::VirtualKey::kRShift, ImGuiKey_RightShift},
+      {ui::VirtualKey::kLControl, ImGuiKey_LeftCtrl},
+      {ui::VirtualKey::kRControl, ImGuiKey_RightCtrl},
+      {ui::VirtualKey::kLMenu, ImGuiKey_LeftAlt},
+      {ui::VirtualKey::kRMenu, ImGuiKey_RightAlt},
       {ui::VirtualKey::kCapital, ImGuiKey_CapsLock},
       {ui::VirtualKey::kNumLock, ImGuiKey_NumLock},
       {ui::VirtualKey::kScroll, ImGuiKey_ScrollLock},
@@ -673,7 +679,7 @@ void ImGuiDrawer::ClearInput() {
 void ImGuiDrawer::OnKey(KeyEvent& e, bool is_down) {
   auto& io = GetIO();
   const VirtualKey virtual_key = e.virtual_key();
-  if (auto imGuiKey = VirtualKeyToImGuiKey(virtual_key); imGuiKey) {
+  if (auto imGuiKey = VirtualKeyToImGuiKey(e.side_key()); imGuiKey) {
     io.AddKeyEvent(*imGuiKey, is_down);
   }
   // ImGui derives io.KeyCtrl, KeyShift, KeyAlt and KeySuper from the ImGuiMod_*

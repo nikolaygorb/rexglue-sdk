@@ -12,6 +12,55 @@
 
 #include <rex/graphics/native/readback_completion.h>
 
+TEST_CASE("Deferred readback protects only overlapping destination versions",
+          "[graphics][native][readback]") {
+  using rex::graphics::native::ReadbackRangesOverlap;
+  CHECK(ReadbackRangesOverlap(0x1000, 0x3000, 0x2000, 0x1000));
+  CHECK(ReadbackRangesOverlap(0x2000, 0x1000, 0x1000, 0x3000));
+  CHECK(ReadbackRangesOverlap(0x1000, 0x1000, 0x1FFF, 2));
+  CHECK_FALSE(ReadbackRangesOverlap(0x1000, 0x1000, 0x2000, 0x1000));
+  CHECK(ReadbackRangesOverlap(0x1000, 0x100, 0x1100, 0x100, 4096));
+  CHECK_FALSE(ReadbackRangesOverlap(0x1000, 0x1000, 0x2000, 0x100, 4096));
+  CHECK_FALSE(ReadbackRangesOverlap(0x1000, 0, 0x1000, 0x1000));
+  CHECK(ReadbackRangesOverlap(0, UINT32_MAX, 0x1FFFFFF0, 16));
+}
+
+TEST_CASE("Only the exact staging copy referenced by a job is pinned", "[graphics][native][readback]") {
+  using namespace rex::graphics::native;
+  const std::vector<std::pair<uint32_t, uint32_t>> ranges{{0x1000, 0x100}, {0x8000, 0x200}};
+  CHECK(DeferredReadbackPinned(DeferredReadbackKey(0x1000, 0x100), ranges));
+  CHECK(DeferredReadbackPinned(DeferredReadbackKey(0x8000, 0x200), ranges));
+  CHECK_FALSE(DeferredReadbackPinned(DeferredReadbackKey(0x1000, 0x200), ranges));
+  CHECK_FALSE(DeferredReadbackPinned(DeferredReadbackKey(0x1100, 0x100), ranges));
+  CHECK_FALSE(DeferredReadbackPinned(DeferredReadbackKey(0x9000, 0x200), ranges));
+}
+
+TEST_CASE("Deferred readback allocation budget includes retired staging",
+          "[graphics][native][readback]") {
+  using rex::graphics::native::DeferredReadbackBudget;
+  DeferredReadbackBudget budget;
+  CHECK(budget.CanAllocate(DeferredReadbackBudget::kMaxBytes));
+  CHECK_FALSE(budget.CanAllocate(DeferredReadbackBudget::kMaxBytes + 1));
+  const uint64_t half = DeferredReadbackBudget::kMaxBytes / 2;
+  budget.Allocated(half);
+  budget.Allocated(half);
+  // Removing a copy from the cache doesn't free its budget until the
+  // GPU-safe destruction runs.
+  CHECK_FALSE(budget.CanAllocate(1));
+  budget.Released(half);
+  CHECK(budget.CanAllocate(half));
+  budget.Released(half);
+  CHECK(budget.bytes == 0);
+  CHECK(budget.buffers == 0);
+  for (uint32_t i = 0; i < DeferredReadbackBudget::kMaxBuffers; ++i) {
+    REQUIRE(budget.CanAllocate(64 * 1024));
+    budget.Allocated(64 * 1024);
+  }
+  CHECK_FALSE(budget.CanAllocate(64 * 1024));
+  budget.Released(64 * 1024);
+  CHECK(budget.CanAllocate(64 * 1024));
+}
+
 namespace {
 struct Copy {
   uint64_t submission;

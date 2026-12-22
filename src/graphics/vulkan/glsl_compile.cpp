@@ -131,7 +131,8 @@ constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
 };
 
 bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
-                                std::vector<uint32_t>& spirv_out, std::string& error_out) {
+                                std::vector<uint32_t>& spirv_out, std::string& error_out,
+                                uint32_t vulkan_api_version) {
   static std::once_flag glslang_initialize_once;
   std::call_once(glslang_initialize_once, []() { glslang::InitializeProcess(); });
 
@@ -139,8 +140,13 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
   glslang::TShader shader(stage);
   shader.setStrings(&source_c_str, 1);
   shader.setEnvInput(glslang::EShSourceGlsl, stage, glslang::EShClientVulkan, 450);
-  shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
-  shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+  if (vulkan_api_version >= VK_API_VERSION_1_1) {
+    shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
+    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
+  } else {
+    shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
+    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+  }
 
   EShMessages messages = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
   if (!shader.parse(&kGlslangDefaultTBuiltInResource, 450, false, messages)) {
@@ -185,7 +191,8 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
 }  // namespace
 
 bool CompileGlslToSpirv(VkShaderStageFlagBits stage, std::string_view source,
-                        std::vector<uint32_t>& spirv_out, std::string& error_out) {
+                        std::vector<uint32_t>& spirv_out, std::string& error_out,
+                        uint32_t vulkan_api_version) {
   EShLanguage glslang_stage;
   switch (stage) {
     case VK_SHADER_STAGE_VERTEX_BIT:
@@ -210,7 +217,8 @@ bool CompileGlslToSpirv(VkShaderStageFlagBits stage, std::string_view source,
       error_out = "Unsupported Vulkan shader stage mask " + std::to_string(uint32_t(stage));
       return false;
   }
-  return CompileGlslToSpirvInternal(glslang_stage, source, spirv_out, error_out);
+  return CompileGlslToSpirvInternal(glslang_stage, source, spirv_out, error_out,
+                                    vulkan_api_version);
 }
 
 }  // namespace rex::graphics::vulkan

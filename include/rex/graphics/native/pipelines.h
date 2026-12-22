@@ -33,8 +33,8 @@ namespace rex::graphics::native {
 
 class Submitter;
 
-// Everything a draw's pipeline is made of, created on first use and kept
-// until shutdown. Pipelines can be created by background threads
+// Everything a draw's pipeline is made of, created on first use. Ordinary
+// pipelines are kept until shutdown. Pipelines can be created by background threads
 // (async_shader_compilation, as the SDK's backends): the draw that needs one
 // still being created waits up to a given time, then is skipped. Everything
 // else is on the command processor thread. (A pipeline storage is milestone
@@ -50,6 +50,8 @@ class Pipelines {
   // capture buffer (SpirvShaderTranslator::kMotionCaptureBinding).
   void SetMotionCaptureBinding(bool enabled) { motion_capture_binding_ = enabled; }
   bool motion_capture_binding() const { return motion_capture_binding_; }
+  void SetDepthBoundsBinding(bool enabled) { depth_bounds_binding_ = enabled; }
+  bool depth_bounds_binding() const { return depth_bounds_binding_; }
   bool Initialize(Submitter& submitter);
   // The caller has waited for the GPU.
   void Shutdown();
@@ -118,6 +120,12 @@ class Pipelines {
                          bool& pending_out, bool* requested_first_out = nullptr,
                          uint32_t* variant_budget = nullptr, bool warmup = false);
 
+  // The caller has stopped using this variant module and all of its draws
+  // have completed on the GPU. Returns false if a worker still needs it.
+  // Erases the module's pipeline keys before the module handle can be reused.
+  // Only for modules whose pipelines were all requested with a variant budget.
+  bool RetireTextureVariant(VkShaderModule module, uint32_t& retired_pipelines);
+
   // Until no pipeline is being created or waits to be.
   void AwaitIdle();
   // Whether none is, now.
@@ -148,6 +156,9 @@ class Pipelines {
 
   // Requested so far (created, being created or failed).
   uint32_t pipeline_count() const { return uint32_t(pipelines_.size()); }
+  // Monotonic creation requests, for detecting changes even when transient
+  // variants have been retired since the last driver-cache save.
+  uint64_t pipeline_request_count() const { return pipeline_request_count_; }
 
   // The device's abilities for the draw state, filled at Initialize.
   const DrawStateCaps& caps() const { return caps_; }
@@ -178,6 +189,8 @@ class Pipelines {
   struct Entry {
     std::atomic<VkPipeline> pipeline{VK_NULL_HANDLE};
     std::atomic<bool> done{false};
+    // Command processor-owned budget, restored on runtime variant retirement.
+    uint32_t* variant_budget = nullptr;
     // Waiting in warmup_jobs_ (under jobs_mutex_).
     bool warmup_queued = false;
   };
@@ -196,6 +209,7 @@ class Pipelines {
   Submitter* submitter_ = nullptr;
   uint32_t shared_memory_binding_count_ = 1;
   bool motion_capture_binding_ = false;
+  bool depth_bounds_binding_ = false;
   // The stages the guest's vertex shader runs in (also as the tessellation
   // evaluation shader where the device can), and every guest-facing stage.
   bool tessellation_supported_ = false;
@@ -222,6 +236,10 @@ class Pipelines {
   // The map on the command processor thread only; the entries are written by
   // whoever creates them.
   std::unordered_map<PipelineKey, std::unique_ptr<Entry>, KeyHasher, KeyEqual> pipelines_;
+  // The keys in pipelines_ (stable while there) made with a variant budget, by
+  // pixel shader module, so retiring one doesn't look through every pipeline.
+  std::unordered_map<VkShaderModule, std::vector<const PipelineKey*>> variant_pipelines_;
+  uint64_t pipeline_request_count_ = 0;
 
   std::vector<std::thread> workers_;
   std::mutex jobs_mutex_;

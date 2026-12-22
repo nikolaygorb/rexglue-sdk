@@ -39,6 +39,7 @@ set(REXGPU_XENOS_SOURCES
     pipeline/texture/cache.cpp
     pipeline/texture/replacement.cpp
     pipeline/shader/interpreter.cpp
+    pipeline/shader/position_slice.cpp
     pipeline/shader/translator.cpp
     pipeline/shader/translator_disasm.cpp
 )
@@ -257,6 +258,8 @@ if(REXGLUE_USE_VULKAN)
         native/composite.cpp
         native/dlss_upscaler.cpp
         native/draw_state.cpp
+        native/depth_bounds.cpp
+        native/twin_draws.cpp
         native/edram_ownership.cpp
         native/edram_transfer.cpp
         native/edram_tiles.cpp

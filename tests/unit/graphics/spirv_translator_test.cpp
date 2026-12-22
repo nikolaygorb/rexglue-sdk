@@ -200,18 +200,25 @@ TEST_CASE("Earlier memory exports reach every control flow branch", "[graphics][
 std::vector<uint8_t> TranslatePixelShader(
     const std::vector<uint32_t>& ucode, bool image_view_format_swizzle = true,
     SpirvShader::TextureFormatSpecialization texture_formats = {},
-    uint32_t* lod_zero_candidate_mask = nullptr, uint32_t* texture_size_mask = nullptr) {
+    uint32_t* lod_zero_candidate_mask = nullptr, uint32_t* texture_size_mask = nullptr,
+    uint32_t scale4 = 4,
+    SpirvShaderTranslator::Modification::DepthStencilMode depth_mode =
+        SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers,
+    bool quad_control = true) {
   SpirvShader shader(xenos::ShaderType::kPixel, 0, ucode.data(), ucode.size(),
                      std::endian::native);
   rex::string::StringBuffer ucode_disasm_buffer;
   shader.AnalyzeUcode(ucode_disasm_buffer);
   SpirvShaderTranslator::Features features(true);
   features.image_view_format_swizzle = image_view_format_swizzle;
-  SpirvShaderTranslator translator(features, false, false, false);
-  SpirvShader::SpirvTranslation translation(
-      shader,
-      translator.GetDefaultPixelShaderModification(shader.GetDynamicAddressableRegisterCount(0)),
-      texture_formats);
+  features.quad_control = quad_control;
+  const uint32_t whole_scale = (scale4 + 3) / 4;
+  SpirvShaderTranslator translator(features, false, false, false, whole_scale, whole_scale);
+  translator.SetDrawResolutionScale4(scale4, scale4);
+  SpirvShaderTranslator::Modification modification(
+      translator.GetDefaultPixelShaderModification(shader.GetDynamicAddressableRegisterCount(0)));
+  modification.pixel.depth_stencil_mode = depth_mode;
+  SpirvShader::SpirvTranslation translation(shader, modification.value, texture_formats);
   if (!translator.TranslateAnalyzedShader(translation) || !translation.is_valid()) {
     return {};
   }
@@ -318,6 +325,32 @@ TEST_CASE("Stacked texture fetches with layer filtering translate", "[graphics][
        {xenos::TextureFilter::kPoint, xenos::TextureFilter::kLinear,
         xenos::TextureFilter::kUseFetchConst}) {
     CHECK_FALSE(TranslatePixelShader(StackedFetchProgram(vol_filter)).empty());
+  }
+}
+
+TEST_CASE("Native depth bounds only reject quads with the exact polygon offset mode",
+          "[graphics][shader][spirv]") {
+  using DepthMode = SpirvShaderTranslator::Modification::DepthStencilMode;
+  constexpr uint32_t kOpQuadAll = 5110;
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kPoint, 0,
+                                          xenos::FetchOpDimension::k2D);
+  SpirvShader::TextureFormatSpecialization bounds;
+  bounds.depth_bounds = true;
+  CHECK_FALSE(bounds.empty());
+  for (uint32_t scale4 : {4u, 5u, 6u, 8u, 16u}) {
+    auto generic = TranslatePixelShader(program, true, {}, nullptr, nullptr, scale4,
+                                        DepthMode::kPolygonOffset);
+    auto pretest = TranslatePixelShader(program, true, bounds, nullptr, nullptr, scale4,
+                                        DepthMode::kPolygonOffset);
+    REQUIRE_FALSE(generic.empty());
+    REQUIRE_FALSE(pretest.empty());
+    CHECK(CountSpirvOps(generic, kOpQuadAll) == 0);
+    CHECK(CountSpirvOps(pretest, kOpQuadAll) == 1);
+    CHECK(TranslatePixelShader(program, true, bounds, nullptr, nullptr, scale4,
+                               DepthMode::kPolygonOffset, false) == generic);
+    CHECK(CountSpirvOps(TranslatePixelShader(program, true, bounds, nullptr, nullptr,
+                                            scale4, DepthMode::kFloat24RoundingPolygonOffset),
+                        kOpQuadAll) == 0);
   }
 }
 
@@ -433,6 +466,35 @@ TEST_CASE("Known texture signedness is limited to the exact fetch slot",
   CHECK(unsigned_shader != signed_shader);
 }
 
+TEST_CASE("Known scaled texture view is limited to the exact fetch slot",
+          "[graphics][shader][spirv]") {
+  constexpr uint32_t kOpLoad = 61;
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kPoint, 31);
+  const uint32_t slot = UINT32_C(1) << 31;
+  SpirvShader::TextureFormatSpecialization scaled;
+  scaled.scaled_slots = slot;
+  scaled.scaled_mask = slot;
+  CHECK(TranslatePixelShader(program, true, scaled) == TranslatePixelShader(program));
+  for (uint32_t scale4 : {5u, 8u, 16u}) {
+    const auto baseline = TranslatePixelShader(program, true, {}, nullptr, nullptr, scale4);
+    REQUIRE_FALSE(baseline.empty());
+    SpirvShader::TextureFormatSpecialization other;
+    other.scaled_slots = 1u;
+    other.scaled_mask = 1u;
+    CHECK(TranslatePixelShader(program, true, other, nullptr, nullptr, scale4) == baseline);
+    const auto known_scaled = TranslatePixelShader(program, true, scaled, nullptr, nullptr, scale4);
+    auto unscaled = scaled;
+    unscaled.scaled_mask = 0;
+    const auto known_unscaled =
+        TranslatePixelShader(program, true, unscaled, nullptr, nullptr, scale4);
+    REQUIRE_FALSE(known_scaled.empty());
+    REQUIRE_FALSE(known_unscaled.empty());
+    CHECK(CountSpirvOps(known_scaled, kOpLoad) < CountSpirvOps(baseline, kOpLoad));
+    CHECK(CountSpirvOps(known_unscaled, kOpLoad) < CountSpirvOps(baseline, kOpLoad));
+    CHECK(known_scaled != known_unscaled);
+  }
+}
+
 TEST_CASE("Known layer and LOD parameters use only texture fetch fields read by the shader",
           "[graphics][shader][spirv]") {
   constexpr uint32_t kOpLoad = 61;
@@ -465,6 +527,63 @@ TEST_CASE("Known layer and LOD parameters use only texture fetch fields read by 
   fetch.lod_bias = 4;
   changed_bias.AddFetchParameters(31, fetch);
   CHECK(TranslatePixelShader(program, true, changed_bias) != specialized);
+}
+
+TEST_CASE("Known stacked fetch parameters preserve every layer border color",
+          "[graphics][shader][spirv]") {
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kLinear, 31);
+  xenos::xe_gpu_texture_fetch_t fetch{};
+  fetch.dimension = xenos::DataDimension::k2DOrStacked;
+  fetch.clamp_z = xenos::ClampMode::kClampToBorder;
+  SpirvShader::TextureFormatSpecialization black;
+  black.AddFetchParameters(31, fetch);
+  const auto black_shader = TranslatePixelShader(program, true, black);
+  REQUIRE_FALSE(black_shader.empty());
+
+  for (auto border : {xenos::BorderColor::k_ABGR_White, xenos::BorderColor::k_ACBYCR_Black,
+                      xenos::BorderColor::k_ACBCRY_Black}) {
+    fetch.border_color = border;
+    SpirvShader::TextureFormatSpecialization formats;
+    formats.AddFetchParameters(31, fetch);
+    CHECK(formats.GetFetchParameters(UINT32_C(1) << 31).dimension_and_border ==
+          (fetch.dword_5 & UINT32_C(0x603)));
+    CHECK(formats != black);
+    const auto shader = TranslatePixelShader(program, true, formats);
+    REQUIRE_FALSE(shader.empty());
+    CHECK(shader != black_shader);
+  }
+}
+
+TEST_CASE("Exact fragment state specializes the flags and stacked wrapping at every scale",
+          "[graphics][shader][spirv]") {
+  const auto stacked = StackedFetchProgram(xenos::TextureFilter::kLinear, 31);
+  const auto color = Program({Exec(1, 1, 0, true)},
+                             {(1u << 15) | (0b1111u << 16), 0u,
+                              (uint32_t(ucode::AluVectorOpcode::kMax) << 24) | (0b111u << 29)});
+  SpirvShader::TextureFormatSpecialization state;
+  state.draw_state_known = true;
+  state.draw_flags = uint32_t(xenos::CompareFunction::kAlways)
+                     << SpirvShaderTranslator::kSysFlag_AlphaPassIfLess_Shift;
+  CHECK_FALSE(state.empty());
+  for (uint32_t scale4 : {4u, 5u, 8u, 16u}) {
+    const auto baseline = TranslatePixelShader(stacked, true, {}, nullptr, nullptr, scale4);
+    auto wrapped = state;
+    wrapped.draw_stacked_layer_wrap = UINT32_C(1) << 31;
+    const auto clamp = TranslatePixelShader(stacked, true, state, nullptr, nullptr, scale4);
+    const auto wrap = TranslatePixelShader(stacked, true, wrapped, nullptr, nullptr, scale4);
+    REQUIRE_FALSE(clamp.empty());
+    REQUIRE_FALSE(wrap.empty());
+    CHECK(clamp != wrap);
+    CHECK(CountSpirvOps(clamp, 61) < CountSpirvOps(baseline, 61));
+    auto gamma = state;
+    gamma.draw_flags |= SpirvShaderTranslator::kSysFlag_ConvertColor0ToGamma;
+    auto alpha = state;
+    alpha.draw_alpha_to_mask = 0x100;
+    const auto ordinary_color = TranslatePixelShader(color, true, state, nullptr, nullptr, scale4);
+    REQUIRE_FALSE(ordinary_color.empty());
+    CHECK(TranslatePixelShader(color, true, gamma, nullptr, nullptr, scale4) != ordinary_color);
+    CHECK(TranslatePixelShader(color, true, alpha, nullptr, nullptr, scale4) != ordinary_color);
+  }
 }
 
 namespace {

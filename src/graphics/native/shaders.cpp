@@ -14,12 +14,15 @@
 #include <rex/graphics/native/shaders.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/native/pipelines.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/hash.h>
 #include <rex/logging.h>
@@ -195,9 +198,11 @@ void Shaders::Shutdown() {
     }
   }
   async_translations_.clear();
-  texture_format_variants_.clear();
-  texture_format_budget_[0] = 32;
-  texture_format_budget_[1] = 96;
+  for (auto& variants : texture_format_variants_) {
+    variants.clear();
+  }
+  texture_format_slot_refused_ = false;
+  texture_format_budget_ = kTextureFormatBudgets;
   // The caller has waited for the GPU: the translations destroy their modules.
   for (auto& shaders : shaders_) {
     shaders.clear();
@@ -256,7 +261,7 @@ SpirvShaderTranslator::Modification Shaders::GetVertexModification(
           : 0;
 
   auto pa_cl_clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
-  uint32_t user_clip_planes = pa_cl_clip_cntl.clip_disable ? 0 : pa_cl_clip_cntl.ucp_ena;
+  uint32_t user_clip_planes = draw_util::GetUserClipPlanes(regs);
   modification.vertex.user_clip_plane_cull = 0;
   if (user_clip_planes) {
     if (pa_cl_clip_cntl.ucp_cull_only_ena && device_properties.shaderCullDistance) {
@@ -370,34 +375,64 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(vulkan::VulkanShader
                    allow_async, wait_ms, pending_out);
 }
 
+// Variants requested more recently than this are never retired, so what the
+// view turns away from for a moment stays.
+static constexpr uint64_t kTextureFormatVariantIdleFrames = 120;
+
 VkShaderModule Shaders::GetTextureFormatVariant(
     vulkan::VulkanShader& shader, uint64_t modification,
-    SpirvShader::TextureFormatSpecialization formats, bool geometry) {
+    SpirvShader::TextureFormatSpecialization formats, bool geometry, uint64_t frame,
+    bool detailed_geometry, bool depth_only) {
   if (formats.empty() || !worker_.joinable()) {
     return VK_NULL_HANDLE;
   }
-  auto existing = texture_format_variants_.find(&shader);
-  uint32_t& budget = texture_format_budget_[geometry];
-  if (existing == texture_format_variants_.end()) {
+  const uint32_t family =
+      formats.depth_bounds ? 4 : depth_only ? 3 : detailed_geometry ? 2
+                                         : uint32_t(formats.scaled_slots != 0 ||
+                                                    formats.draw_state_known);
+  auto& variant_map = texture_format_variants_[family];
+  auto existing = variant_map.find(&shader);
+  uint32_t& budget = texture_format_budget_[family][geometry];
+  if (existing == variant_map.end()) {
     if (!budget) {
       return VK_NULL_HANDLE;
     }
-    existing = texture_format_variants_.try_emplace(&shader).first;
+    existing = variant_map.try_emplace(&shader).first;
   }
-  auto& variants = existing->second;
+  auto& variants = existing->second.variants;
   auto variant = std::find_if(variants.begin(), variants.end(), [&](const auto& candidate) {
     return candidate.modification == modification && candidate.formats == formats;
   });
   if (variant == variants.end()) {
-    // Keep at most four observed combinations per shader. Wait for a format
-    // to repeat before investing in a geometry variant.
-    if (!budget || variants.size() >= 4) {
+    // Exact view/state variants have their own budget, so varying draw state
+    // can't exhaust the capacity for ordinary format variants.
+    if (!budget) {
       return VK_NULL_HANDLE;
     }
-    variants.push_back({modification, formats});
-    variant = std::prev(variants.end());
+    // Depth-only materials can share a dynamic-fetch fallback alongside the
+    // dimension-specialized states. The family has a separate global budget.
+    if (variants.size() >= (depth_only ? 8u : 4u)) {
+      // Rare states seen while loading must not occupy all the observation
+      // slots forever. The frame-boundary reclamation also frees old states.
+      variant = std::find_if(variants.begin(), variants.end(), [&](const auto& candidate) {
+        return !candidate.translation &&
+               (candidate.observations <= 1 ||
+                frame - candidate.last_requested_frame >= kTextureFormatVariantIdleFrames);
+      });
+      if (variant == variants.end()) {
+        existing->second.slot_refused = true;
+        texture_format_slot_refused_ = true;
+        return VK_NULL_HANDLE;
+      }
+      *variant = {modification, formats};
+    } else {
+      variants.push_back({modification, formats});
+      variant = std::prev(variants.end());
+    }
   }
+  variant->last_requested_frame = frame;
   if (!variant->translation) {
+    variant->geometry_budget = geometry;
     if (!budget || ++variant->observations < (geometry ? 8u : 2u)) {
       return VK_NULL_HANDLE;
     }
@@ -407,6 +442,96 @@ VkShaderModule Shaders::GetTextureFormatVariant(
   }
   auto* ready = Translate(variant->translation.get(), true, 0, nullptr);
   return ready ? ready->shader_module() : VK_NULL_HANDLE;
+}
+
+uint32_t Shaders::ReclaimTextureFormatVariants(uint64_t completed_frame, Pipelines& pipelines,
+                                              const uint32_t (&pipeline_budgets)[5][2],
+                                              uint32_t& retired_pipelines) {
+  // Free budgets kept for new states, and the most retired in a call: the
+  // driver destroys the pipelines on this thread.
+  constexpr uint32_t kModuleReserve = 8;
+  constexpr uint32_t kPipelineReserve = 16;
+  constexpr size_t kMaxRetired = 4;
+  auto under_pressure = [&](uint32_t family, bool geometry) {
+    return kTextureFormatBudgets[family][geometry] &&
+           (texture_format_budget_[family][geometry] < kModuleReserve ||
+            pipeline_budgets[family][geometry] < kPipelineReserve);
+  };
+  bool any_pressure = texture_format_slot_refused_;
+  for (uint32_t family = 0; family < 5; ++family) {
+    any_pressure |= under_pressure(family, false) || under_pressure(family, true);
+  }
+  if (!any_pressure) {
+    return 0;
+  }
+  texture_format_slot_refused_ = false;
+
+  // The ones not requested for the longest time, the oldest first.
+  struct Candidate {
+    uint64_t last_requested_frame;
+    uint32_t family;
+    bool slot_refused;
+    const vulkan::VulkanShader* shader;
+    const vulkan::VulkanShader::VulkanTranslation* translation;
+  };
+  std::array<Candidate, kMaxRetired> oldest;
+  size_t oldest_count = 0;
+  for (uint32_t family = 0; family < 5; ++family) {
+    const bool pressure[2] = {under_pressure(family, false), under_pressure(family, true)};
+    for (auto& [shader, state] : texture_format_variants_[family]) {
+      const bool slot_refused = std::exchange(state.slot_refused, false);
+      for (const TextureFormatVariant& variant : state.variants) {
+        if (!variant.translation || !(slot_refused || pressure[variant.geometry_budget]) ||
+            completed_frame < variant.last_requested_frame + kTextureFormatVariantIdleFrames) {
+          continue;
+        }
+        size_t position = oldest_count;
+        while (position &&
+               oldest[position - 1].last_requested_frame > variant.last_requested_frame) {
+          --position;
+        }
+        if (position == kMaxRetired) {
+          continue;
+        }
+        oldest_count = std::min(oldest_count + 1, kMaxRetired);
+        std::move_backward(oldest.begin() + position, oldest.begin() + oldest_count - 1,
+                           oldest.begin() + oldest_count);
+        oldest[position] = {variant.last_requested_frame, family, slot_refused, shader,
+                            variant.translation.get()};
+      }
+    }
+  }
+
+  uint32_t retired_translations = 0;
+  for (size_t i = 0; i < oldest_count; ++i) {
+    const Candidate& candidate = oldest[i];
+    auto state = texture_format_variants_[candidate.family].find(candidate.shader);
+    auto& variants = state->second.variants;
+    auto variant = std::find_if(variants.begin(), variants.end(), [&](const auto& other) {
+      return other.translation.get() == candidate.translation;
+    });
+    // The ones before may have freed enough.
+    if (!candidate.slot_refused && !under_pressure(candidate.family, variant->geometry_budget)) {
+      continue;
+    }
+    auto async = async_translations_.find(candidate.translation);
+    // The translation worker may still be using this object. Never wait
+    // for a specialization or destroy a module used by a pipeline job.
+    if (async == async_translations_.end() ||
+        !async->second->done.load(std::memory_order_acquire) ||
+        !pipelines.RetireTextureVariant(variant->translation->shader_module(),
+                                        retired_pipelines)) {
+      continue;
+    }
+    async_translations_.erase(async);
+    ++texture_format_budget_[candidate.family][variant->geometry_budget];
+    ++retired_translations;
+    variants.erase(variant);
+    if (variants.empty()) {
+      texture_format_variants_[candidate.family].erase(state);
+    }
+  }
+  return retired_translations;
 }
 
 vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(

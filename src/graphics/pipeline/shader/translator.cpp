@@ -380,6 +380,10 @@ void Shader::AnalyzeUcode(string::StringBuffer* ucode_disasm) {
   if (type() == xenos::ShaderType::kVertex && REXCVAR_GET(vulkan_exact_vertex_math)) {
     GatherAluRoundingSensitivity();
   }
+  if (type() == xenos::ShaderType::kVertex) {
+    // After the rounding sensitivity, which the translation depends on.
+    GatherPositionSlice();
+  }
 
   is_ucode_analyzed_ = true;
 }
@@ -657,8 +661,12 @@ void Shader::GatherOperandInformation(const InstructionOperand& operand) {
       }
       break;
     case InstructionStorageSource::kVertexFetchConstant:
-      constant_register_map_.vertex_fetch_bitmap[operand.storage_index >> 5] |=
-          uint32_t(1) << (operand.storage_index & 31);
+      // const_index_sel 3 encodes 96 for const_index 31, past the 96 vertex
+      // fetch constants (and the bitmap).
+      if (operand.storage_index < 96) {
+        constant_register_map_.vertex_fetch_bitmap[operand.storage_index >> 5] |=
+            uint32_t(1) << (operand.storage_index & 31);
+      }
       break;
     default:
       break;

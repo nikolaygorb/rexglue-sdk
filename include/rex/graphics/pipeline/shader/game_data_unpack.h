@@ -27,9 +27,11 @@ enum class GameDataPacking {
   kLzx,
   // Okumura's LZSS: 4 KB of spaces before the data, matches of 3 to 18 bytes.
   kLzss,
+  // An LZO1X block with its end marker (Unreal Engine 3 packages).
+  kLzo,
 };
 
-// By its name in a recipe file: raw, zlib, lz4, lzx, lzss.
+// By its name in a recipe file: raw, zlib, lz4, lzx, lzss, lzo.
 std::optional<GameDataPacking> ParseGameDataPacking(std::string_view name);
 
 // Fills `unpacked`; false when the data doesn't give that many bytes.

@@ -102,6 +102,57 @@ TEST_CASE("Game data: LZSS with a window of spaces", "[graphics][shader_restore]
   CHECK_FALSE(Unpack(GameDataPacking::kLzss, packed, "abcabcabc    "));
 }
 
+TEST_CASE("Game data: LZO1X", "[graphics][shader_restore]") {
+  const Bytes packed = {17 + 2,          'a', 'b',            // Literals at the beginning.
+                        1 << 2,          0,                   // 2 bytes from 2 back.
+                        4 - 3,           'w', 'x', 'y', 'z',  // Literals.
+                        64 | 3 << 2 | 1, 0,   'q',            // 3 from 4 back, then a literal.
+                        32 | 1,          0,   0,              // 3 from 1 back, over what they make.
+                        16 | 1,          0,   0};             // The end.
+  constexpr std::string_view kExpected = "ababwxyzwxyqqqq";
+  CHECK(Unpack(GameDataPacking::kLzo, packed, kExpected));
+  CHECK_FALSE(Unpack(GameDataPacking::kLzo, packed, "ababwxyzwxyqqq"));
+  CHECK_FALSE(Unpack(GameDataPacking::kLzo, packed, "ababwxyzwxyqqqqq"));
+  // Cut anywhere, or with something after the end.
+  for (size_t size = 1; size < packed.size(); ++size) {
+    CHECK_FALSE(
+        Unpack(GameDataPacking::kLzo, Bytes(packed.begin(), packed.begin() + size), kExpected));
+  }
+  Bytes longer = packed;
+  longer.push_back(0);
+  CHECK_FALSE(Unpack(GameDataPacking::kLzo, longer, kExpected));
+  // A match before the beginning.
+  CHECK_FALSE(Unpack(GameDataPacking::kLzo, {17 + 2, 'a', 'b', 2 << 2, 0, 16 | 1, 0, 0}, "abab"));
+}
+
+TEST_CASE("Game data: LZO1X with long runs and far matches", "[graphics][shader_restore]") {
+  // 3 + 15 + 64 * 255 + 162 literals.
+  constexpr size_t kLiterals = 16500;
+  std::string expected;
+  for (size_t i = 0; i < kLiterals; ++i) {
+    expected += char(i % 251);
+  }
+  Bytes packed(1 + 64, 0);
+  packed.push_back(162);
+  packed.insert(packed.end(), expected.begin(), expected.end());
+  auto match = [&](size_t distance, size_t count, const Bytes& code) {
+    packed.insert(packed.end(), code.begin(), code.end());
+    for (; count; --count) {
+      expected += expected[expected.size() - distance];
+    }
+  };
+  // Right after a run: 2049 and what the code has.
+  match(2049 + (12 << 2) + 3, 3, {3 << 2, 12});
+  match(16384 + 100, 3, {16 | 1, 100 << 2 & 0xFF, 100 >> 6});
+  match(16384 + 9, 7 + 5 + 2, {16, 5, 9 << 2, 0});
+  match(1, 31 + 255 + 10 + 2, {32, 0, 10, 0, 0});
+  packed.insert(packed.end(), {16 | 1, 0, 0});
+  CHECK(Unpack(GameDataPacking::kLzo, packed, expected));
+  // Farther than what there is.
+  CHECK_FALSE(Unpack(GameDataPacking::kLzo, {17 + 3, 'a', 'b', 'c', 16 | 8 | 1, 0, 0, 16 | 1, 0, 0},
+                     "abcabc"));
+}
+
 TEST_CASE("Game data: zlib", "[graphics][shader_restore]") {
   // A stored block; its checksum isn't looked at.
   const Bytes packed = {0x78, 0x01, 0x01, 3, 0, 0xFC, 0xFF, 'a', 'b', 'c', 0, 0, 0, 0};

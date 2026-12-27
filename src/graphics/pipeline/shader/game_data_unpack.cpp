@@ -155,13 +155,116 @@ bool UnpackLzss(Input packed, Output unpacked) {
   return true;
 }
 
+bool UnpackLzo(Input packed, Output unpacked) {
+  // What a short instruction means depends on the literals before it.
+  constexpr size_t kAfterLiteralRun = 4;
+  size_t in = 0, out = 0, literals_before = 0;
+  auto extend = [&](size_t& length) {
+    for (; in < packed.size() && !packed[in]; ++in) {
+      length += 255;
+    }
+    if (in >= packed.size()) {
+      return false;
+    }
+    length += packed[in++];
+    return true;
+  };
+  auto copy_literals = [&](size_t count) {
+    if (count > packed.size() - in || count > unpacked.size() - out) {
+      return false;
+    }
+    std::copy_n(packed.begin() + in, count, unpacked.begin() + out);
+    in += count;
+    out += count;
+    return true;
+  };
+  if (packed[0] > 17) {
+    const size_t count = packed[in++] - 17;
+    if (!copy_literals(count)) {
+      return false;
+    }
+    literals_before = std::min(count, kAfterLiteralRun);
+  }
+  while (in < packed.size()) {
+    const size_t code = packed[in++];
+    if (code < 16 && !literals_before) {
+      size_t count = code;
+      if (!count) {
+        count = 15;
+        if (!extend(count)) {
+          return false;
+        }
+      }
+      if (!copy_literals(count + 3)) {
+        return false;
+      }
+      literals_before = kAfterLiteralRun;
+      continue;
+    }
+    size_t match, distance, literals;
+    if (code >= 64 || code < 16) {
+      if (in >= packed.size()) {
+        return false;
+      }
+      const size_t high = packed[in++];
+      literals = code & 3;
+      if (code >= 64) {
+        match = (code >> 5) + 1;
+        distance = (high << 3) + (code >> 2 & 7) + 1;
+      } else {
+        const bool after_run = literals_before == kAfterLiteralRun;
+        match = after_run ? 3 : 2;
+        distance = (high << 2) + (code >> 2) + (after_run ? 2049 : 1);
+      }
+    } else {
+      const size_t length_mask = code >= 32 ? 31 : 7;
+      match = code & length_mask;
+      if (!match) {
+        match = length_mask;
+        if (!extend(match)) {
+          return false;
+        }
+      }
+      match += 2;
+      if (packed.size() - in < 2) {
+        return false;
+      }
+      const size_t word = packed[in] | size_t(packed[in + 1]) << 8;
+      in += 2;
+      literals = word & 3;
+      distance = word >> 2;
+      if (code >= 32) {
+        ++distance;
+      } else {
+        distance += (code & 8) << 11;
+        if (!distance) {
+          return in == packed.size() && out == unpacked.size();
+        }
+        distance += 0x4000;
+      }
+    }
+    if (distance > out || match > unpacked.size() - out) {
+      return false;
+    }
+    // Byte by byte: the match may overlap what it makes.
+    for (; match; --match, ++out) {
+      unpacked[out] = unpacked[out - distance];
+    }
+    if (!copy_literals(literals)) {
+      return false;
+    }
+    literals_before = literals;
+  }
+  return false;  // No end marker.
+}
+
 }  // namespace
 
 std::optional<GameDataPacking> ParseGameDataPacking(std::string_view name) {
   constexpr std::pair<std::string_view, GameDataPacking> kNames[] = {
       {"raw", GameDataPacking::kRaw},   {"zlib", GameDataPacking::kZlib},
       {"lz4", GameDataPacking::kLz4},   {"lzx", GameDataPacking::kLzx},
-      {"lzss", GameDataPacking::kLzss},
+      {"lzss", GameDataPacking::kLzss}, {"lzo", GameDataPacking::kLzo},
   };
   for (const auto& [known, packing] : kNames) {
     if (name == known) {
@@ -191,6 +294,8 @@ bool UnpackGameData(GameDataPacking packing, uint32_t window_bits,
       return UnpackLzx(window_bits, packed, unpacked);
     case GameDataPacking::kLzss:
       return UnpackLzss(packed, unpacked);
+    case GameDataPacking::kLzo:
+      return UnpackLzo(packed, unpacked);
   }
   return false;
 }

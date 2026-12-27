@@ -142,3 +142,57 @@ TEST_CASE("An offset short of a frame start resolves to that frame", "[audio][xm
   CHECK(exact_info.current_frame_ == 1);
   CHECK(exact_info.current_frame_size_ == 500);
 }
+
+// shiftglue a8c12817: an XMA2 packet header can count more frames than the
+// packet holds; the offset after the last one is a marker or padding.
+TEST_CASE("The end of a packet's frames is told from a frame", "[audio][xma]") {
+  const uint32_t first = XmaContext::kBitsPerPacketHeader;
+  const uint32_t frame_size = 1000;
+  const uint32_t end = first + 2 * frame_size;
+  // The last frame's own "another frame follows" bit may be set or not.
+  for (uint32_t more : {0u, 1u}) {
+    for (uint32_t marker : {0x7FFFu, 0u}) {
+      CAPTURE(more, marker);
+      auto buffer = MakePackets(1);
+      uint8_t* packet = Packet(buffer, 0);
+      SetHeader(packet, first, 0, 1);
+      packet[0] |= 3 << 2;
+      WriteBits(packet, first, XmaContext::kBitsPerFrameHeader, frame_size);
+      WriteBits(packet, first + frame_size - 1, 1, 1);
+      WriteBits(packet, first + frame_size, XmaContext::kBitsPerFrameHeader, frame_size);
+      WriteBits(packet, end - 1, 1, more);
+      WriteBits(packet, end, XmaContext::kBitsPerFrameHeader, marker);
+
+      CHECK(XmaContext::GetPacketInfo(packet, end).ends_at_offset_);
+      CHECK_FALSE(XmaContext::GetPacketInfo(packet, first).ends_at_offset_);
+      CHECK_FALSE(XmaContext::GetPacketInfo(packet, first + frame_size).ends_at_offset_);
+      // Inside a frame, whatever its bits are.
+      CHECK_FALSE(XmaContext::GetPacketInfo(packet, first + 100).ends_at_offset_);
+      // A frame there after all.
+      WriteBits(packet, end, XmaContext::kBitsPerFrameHeader, frame_size);
+      CHECK_FALSE(XmaContext::GetPacketInfo(packet, end).ends_at_offset_);
+    }
+  }
+}
+
+TEST_CASE("A marker as the packet's first frame is no end of frames", "[audio][xma]") {
+  auto buffer = MakePackets(1);
+  uint8_t* packet = Packet(buffer, 0);
+  SetHeader(packet, XmaContext::kBitsPerPacketHeader, 0, 1);
+  WriteBits(packet, XmaContext::kBitsPerPacketHeader, XmaContext::kBitsPerFrameHeader, 0x7FFF);
+  CHECK_FALSE(XmaContext::GetPacketInfo(packet, XmaContext::kBitsPerPacketHeader).ends_at_offset_);
+}
+
+TEST_CASE("A frame header that crosses the packet end is no end of frames", "[audio][xma]") {
+  auto buffer = MakePackets(1);
+  uint8_t* packet = Packet(buffer, 0);
+  const uint32_t split = XmaContext::kBitsPerPacket - 8;
+  const uint32_t first = split - 1000;
+  SetHeader(packet, first, 0, 1);
+  WriteBits(packet, first, XmaContext::kBitsPerFrameHeader, 1000);
+  WriteBits(packet, split - 1, 1, 1);
+  WriteBits(packet, split, 8, 0xFF);
+  const auto info = XmaContext::GetPacketInfo(packet, split);
+  CHECK_FALSE(info.ends_at_offset_);
+  CHECK(info.current_frame_size_ == 0);
+}

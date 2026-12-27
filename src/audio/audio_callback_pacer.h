@@ -43,6 +43,19 @@ class AudioCallbackPacer {
   static constexpr Clock::duration kPace = std::chrono::microseconds(4800);
   static constexpr Clock::duration kMinGap = kPace / 2;
 
+  explicit AudioCallbackPacer(bool adaptive = false) : adaptive_(adaptive) {}
+
+  // XMA's guest frame interval is 256/48000 seconds. Use the actual host
+  // queue depth as a small correction (up to 1%) when adaptive pacing is on.
+  static Clock::duration AdaptiveInterval(int32_t depth, uint32_t lead) {
+    constexpr auto nominal = std::chrono::nanoseconds(5333333);
+    if (depth < 0 || !lead) {
+      return nominal;
+    }
+    const int64_t error = std::clamp<int64_t>(int64_t(depth) - lead, -int64_t(lead), lead);
+    return nominal + nominal * error / (int64_t(lead) * 100);
+  }
+
   // The device's buffer, but at most what can be queued above it: right after the device took
   // its buffer the queue holds no more than queued_frames less that, and a mark above it would
   // ask for every frame at once, as the plain loop does. device_frames 0 = the driver cannot say.
@@ -63,12 +76,13 @@ class AudioCallbackPacer {
   // Whether to run the client's callback now. depth is the driver's queued frames, -1 when it
   // cannot say (then only the schedule decides).
   bool Due(size_t client, uint32_t generation, int32_t depth, uint32_t low_water,
-           Clock::time_point now) {
+           Clock::time_point now, uint32_t lead = 0) {
     Sync(client, generation, now);
     if (!owed_[client]) {
       return false;
     }
     const bool low = depth >= 0 && static_cast<uint32_t>(depth) < low_water;
+    pace_[client] = adaptive_ ? AdaptiveInterval(depth, lead) : kPace;
     return low || now >= next_due_[client];
   }
 
@@ -77,7 +91,7 @@ class AudioCallbackPacer {
     if (owed_[client]) {
       --owed_[client];
     }
-    next_due_[client] = std::max(next_due_[client] + kPace, now + kMinGap);
+    next_due_[client] = std::max(next_due_[client] + pace_[client], now + kMinGap);
   }
 
   // The client is gone or has no callback: nothing more is owed to it.
@@ -114,6 +128,8 @@ class AudioCallbackPacer {
   std::array<uint32_t, kClients> owed_ = {};
   std::array<Clock::time_point, kClients> next_due_ = {};
   std::array<uint32_t, kClients> generation_ = {};
+  std::array<Clock::duration, kClients> pace_ = {};
+  bool adaptive_;
 };
 
 }  // namespace rex::audio

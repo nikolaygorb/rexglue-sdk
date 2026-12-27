@@ -125,25 +125,28 @@ struct HeapAllocationInfo {
 // Describes a single page in the page table.
 union PageEntry {
   uint64_t qword;
+  // 64-bit fields: with 32-bit ones the Microsoft ABI starts a new unit for a
+  // field that would cross one, which made the entry 16 bytes.
   struct {
     // Base address of the allocated region in 4k pages.
-    uint32_t base_address : 20;
+    uint64_t base_address : 20;
     // Total number of pages in the allocated region in 4k pages.
-    uint32_t region_page_count : 20;
+    uint64_t region_page_count : 20;
     // Protection bits specified during region allocation.
     // Composed of bits from MemoryProtectFlag.
-    uint32_t allocation_protect : 4;
+    uint64_t allocation_protect : 4;
     // Current protection bits as of the last Protect.
     // Composed of bits from MemoryProtectFlag.
-    uint32_t current_protect : 4;
+    uint64_t current_protect : 4;
     // Allocation state of the page as a MemoryAllocationFlag bit mask.
-    uint32_t state : 2;
+    uint64_t state : 2;
     // Set once a commit has initialized the page (NtAllocateVirtualMemory).
     // Decommit and release keep it, as the page holds data from then on.
-    uint32_t initialized : 1;
-    uint32_t reserved : 13;
+    uint64_t initialized : 1;
+    uint64_t reserved : 13;
   };
 };
+static_assert(sizeof(PageEntry) == sizeof(uint64_t));
 
 // Heap abstraction for page-based allocation.
 class BaseHeap {

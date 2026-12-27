@@ -215,8 +215,10 @@ class TextureCache {
 
     // Whether this texture is a resolution-scaled resolve target.
     uint32_t scaled_resolve : 1;  // 97
-    // Least important in ==, so placed last.
-    uint32_t is_valid : 1;  // 98
+    uint32_t is_valid : 1;        // 98
+    // A one-layer stack has four stored layers between mip levels. Ordinary
+    // 2D and base-only textures keep their existing identity.
+    uint32_t single_layer_stacked : 1;  // 99
 
     TextureKey() { MakeInvalid(); }
     TextureKey(const TextureKey& key) { std::memcpy(this, &key, sizeof(*this)); }
@@ -249,7 +251,7 @@ class TextureCache {
     texture_util::TextureGuestLayout GetGuestLayout() const {
       return texture_util::GetGuestTextureLayout(dimension, pitch, GetWidth(), GetHeight(),
                                                  GetDepthOrArraySize(), tiled, format, packed_mips,
-                                                 base_page != 0, mip_max_level);
+                                                 base_page != 0, mip_max_level, single_layer_stacked);
     }
 
     bool IsGuestLayoutValid(const texture_util::TextureGuestLayout& layout) const {
@@ -708,7 +710,10 @@ class TextureCache {
   // Integer num_format scales by 0.5 and subtracts 0.5 to return -1 and 0.
   //
   // Host conversion of narrow fixed formats doesn't always give an integer
-  // after scaling, so point sampled results are rounded.
+  // after scaling, so point sampled results are rounded. A fetch can also be
+  // point sampled by its instruction: bits 27 and 28 tell what it leaves to the
+  // fetch constant (see point_fetch.h). They are set for scaled integers only, so
+  // that the common cases stay exact (SpirvShader::TextureFormatSpecialization).
   //
   // Normalized num_format (bit 24)
   // Unsigned components are rounded to 16 fractional bits. 4D5309C9 & 4D530AA4

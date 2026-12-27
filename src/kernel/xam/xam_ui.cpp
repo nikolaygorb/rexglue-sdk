@@ -9,6 +9,12 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <thread>
+#include <utility>
+
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/string.h>
@@ -19,6 +25,7 @@
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
                     "Don't display any UI, using defaults for prompts as needed");
+#include <rex/kernel/xam/dialog_input.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/hook.h>
 #include <rex/input/input_system.h>
@@ -59,6 +66,8 @@ namespace {
 
 // Holds guest input for as long as a dialog is on screen, so the title does
 // not act on the presses driving it - including the one that dismisses it.
+// Reads the gamepads for the dialog meanwhile, on a thread of its own: the
+// drivers may run the window's events, which must not happen while drawing.
 class ScopedGuestInputBlock {
  public:
   ScopedGuestInputBlock() {
@@ -67,10 +76,21 @@ class ScopedGuestInputBlock {
         runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr;
     if (input_system_) {
       input_system_->AddUIInputBlocker();
+      reader_ = std::jthread([this](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+          rex::input::X_INPUT_STATE state = {};
+          input_system_->GetPadStateForUI(&state);
+          pad_.Update(DialogButtons(state.gamepad.buttons, state.gamepad.thumb_lx,
+                                    state.gamepad.thumb_ly));
+          std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+      });
     }
   }
   ~ScopedGuestInputBlock() {
     if (input_system_) {
+      reader_.request_stop();
+      reader_.join();
       input_system_->RemoveUIInputBlocker();
     }
   }
@@ -78,17 +98,35 @@ class ScopedGuestInputBlock {
   ScopedGuestInputBlock(const ScopedGuestInputBlock&) = delete;
   ScopedGuestInputBlock& operator=(const ScopedGuestInputBlock&) = delete;
 
+  DialogPad& pad() { return pad_; }
+
  private:
   rex::input::InputSystem* input_system_ = nullptr;
+  DialogPad pad_;
+  std::jthread reader_;
 };
 
 }  // namespace
 
 class XamDialog : public rex::ui::ImGuiDialog {
  public:
+  ~XamDialog() override {
+    if (pad_) {
+      auto& io = GetIO();
+      io.ConfigFlags &= ~added_config_;
+      io.BackendFlags &= ~added_backend_;
+      for (const auto& [button, key] : kPadKeys) {
+        io.AddKeyEvent(key, false);
+      }
+      ImGui::SetNavCursorVisible(false);
+    }
+  }
+
   void set_close_callback(std::function<void()> close_callback) {
     close_callback_ = close_callback;
   }
+  // Read until the dialog is gone.
+  void set_pad(DialogPad* pad) { pad_ = pad; }
 
  protected:
   XamDialog(rex::ui::ImGuiDrawer* imgui_drawer) : rex::ui::ImGuiDialog(imgui_drawer) {}
@@ -99,75 +137,87 @@ class XamDialog : public rex::ui::ImGuiDialog {
     }
   }
 
+  void OnDraw(ImGuiIO& io) final {
+    UpdateNavigation(io);
+    OnDrawDialog(io);
+  }
+  virtual void OnDrawDialog(ImGuiIO& io) = 0;
+
+  // B or Escape, which ImGui itself has no meaning for in a modal window.
+  static bool CancelPressed() {
+    return ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+           ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+  }
+
  private:
+  static constexpr std::pair<uint16_t, ImGuiKey> kPadKeys[] = {
+      {rex::input::X_INPUT_GAMEPAD_DPAD_UP, ImGuiKey_GamepadDpadUp},
+      {rex::input::X_INPUT_GAMEPAD_DPAD_DOWN, ImGuiKey_GamepadDpadDown},
+      {rex::input::X_INPUT_GAMEPAD_DPAD_LEFT, ImGuiKey_GamepadDpadLeft},
+      {rex::input::X_INPUT_GAMEPAD_DPAD_RIGHT, ImGuiKey_GamepadDpadRight},
+      {rex::input::X_INPUT_GAMEPAD_START, ImGuiKey_GamepadStart},
+      {rex::input::X_INPUT_GAMEPAD_A, ImGuiKey_GamepadFaceDown},
+      {rex::input::X_INPUT_GAMEPAD_B, ImGuiKey_GamepadFaceRight},
+  };
+
+  // Lets the gamepad and the keyboard move between the buttons and press them.
+  // The title's own overlays share this ImGui context and are not made for it,
+  // so it is on only while a dialog is there. Every frame, as another dialog
+  // that closed may have taken it off.
+  void UpdateNavigation(ImGuiIO& io) {
+    if (!pad_) {
+      return;
+    }
+    constexpr ImGuiConfigFlags kConfig =
+        ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    added_config_ |= kConfig & ~io.ConfigFlags;
+    io.ConfigFlags |= kConfig;
+    added_backend_ |= ImGuiBackendFlags_HasGamepad & ~io.BackendFlags;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    const uint16_t buttons = pad_->Take();
+    for (const auto& [button, key] : kPadKeys) {
+      io.AddKeyEvent(key, (buttons & button) != 0);
+    }
+  }
+
   std::function<void()> close_callback_ = nullptr;
+  DialogPad* pad_ = nullptr;
+  ImGuiConfigFlags added_config_ = 0;
+  ImGuiBackendFlags added_backend_ = 0;
 };
 
+// The dialog is made on the UI thread, together with what is done when it
+// closes: it registers with the drawer at once, which draws on that thread
+// (xenia-edge e735c9961). create_dialog runs after the request has returned.
 template <typename T>
-X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callback,
-                             uint32_t overlapped) {
-  auto pre = []() {
-    // Broadcast XN_SYS_UI = true
-    REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
-  };
-  auto run = [dialog, close_callback]() -> X_RESULT {
-    ScopedGuestInputBlock input_block;
-    X_RESULT result;
-    dialog->set_close_callback(
-        [&dialog, &result, &close_callback]() { result = close_callback(dialog); });
-    rex::thread::Fence fence;
-    rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
-    if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
-      fence.Wait();
-      --xam_dialogs_shown_;
-    } else {
-      delete dialog;
-    }
-    // dialog should be deleted at this point!
-    return result;
-  };
-  auto post = []() {
-    rex::thread::Sleep(std::chrono::milliseconds(100));
-    // Broadcast XN_SYS_UI = false
-    REX_KERNEL_STATE()->BroadcastNotification(0x9, false);
-  };
-  if (!overlapped) {
-    pre();
-    auto result = run();
-    post();
-    return result;
-  } else {
-    REX_KERNEL_STATE()->CompleteOverlappedDeferred(run, overlapped, pre, post);
-    return X_ERROR_IO_PENDING;
-  }
-}
-
-template <typename T>
-X_RESULT xeXamDispatchDialogEx(T* dialog,
+X_RESULT xeXamDispatchDialogEx(std::function<T*()> create_dialog,
                                std::function<X_RESULT(T*, uint32_t&, uint32_t&)> close_callback,
                                uint32_t overlapped) {
   auto pre = []() {
     // Broadcast XN_SYS_UI = true
     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
   };
-  auto run = [dialog, close_callback](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+  auto run = [create_dialog, close_callback](uint32_t& extended_error,
+                                             uint32_t& length) -> X_RESULT {
     ScopedGuestInputBlock input_block;
-    rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
-    X_RESULT result;
-    dialog->set_close_callback([&dialog, &result, &extended_error, &length, &close_callback]() {
-      result = close_callback(dialog, extended_error, length);
-    });
+    // Kept if there is no UI thread any more, or it takes the dialog away.
+    X_RESULT result = X_ERROR_FUNCTION_FAILED;
+    extended_error = X_ERROR_CANCELLED;
+    length = 0;
     rex::thread::Fence fence;
-    if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
+    rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
+    ++xam_dialogs_shown_;
+    if (app_context && app_context->CallInUIThreadSynchronous([&]() {
+          T* dialog = create_dialog();
+          dialog->set_pad(&input_block.pad());
+          dialog->set_close_callback([&, dialog]() {
+            result = close_callback(dialog, extended_error, length);
+          });
+          dialog->Then(&fence);
+        })) {
       fence.Wait();
-      --xam_dialogs_shown_;
-    } else {
-      delete dialog;
     }
+    --xam_dialogs_shown_;
     // dialog should be deleted at this point!
     return result;
   };
@@ -187,6 +237,20 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
     REX_KERNEL_STATE()->CompleteOverlappedDeferredEx(run, overlapped, pre, post);
     return X_ERROR_IO_PENDING;
   }
+}
+
+template <typename T>
+X_RESULT xeXamDispatchDialog(std::function<T*()> create_dialog,
+                             std::function<X_RESULT(T*)> close_callback, uint32_t overlapped) {
+  return xeXamDispatchDialogEx<T>(
+      std::move(create_dialog),
+      [close_callback](T* dialog, uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+        const X_RESULT result = close_callback(dialog);
+        extended_error = static_cast<uint32_t>(result);
+        length = 0;
+        return result;
+      },
+      overlapped);
 }
 
 X_RESULT xeXamDispatchHeadless(std::function<X_RESULT()> run_callback, uint32_t overlapped) {
@@ -253,11 +317,15 @@ class MessageBoxDialog : public XamDialog {
     if (!title_.size()) {
       title_ = "Message Box";
     }
+    if (buttons_.empty()) {
+      buttons_.push_back("OK");
+    }
   }
 
   uint32_t chosen_button() const { return chosen_button_; }
+  bool cancelled() const { return cancelled_; }
 
-  void OnDraw(ImGuiIO& io) override {
+  void OnDrawDialog(ImGuiIO& io) override {
     bool first_draw = false;
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
@@ -268,16 +336,27 @@ class MessageBoxDialog : public XamDialog {
       if (description_.size()) {
         ImGui::Text("%s", description_.c_str());
       }
-      if (first_draw) {
-        ImGui::SetKeyboardFocusHere();
-      }
       for (size_t i = 0; i < buttons_.size(); ++i) {
+        // Two buttons may have the same text, or none.
+        ImGui::PushID(static_cast<int>(i));
         if (ImGui::Button(buttons_[i].c_str())) {
           chosen_button_ = static_cast<uint32_t>(i);
           ImGui::CloseCurrentPopup();
           Close();
         }
+        if (i == default_button_) {
+          ImGui::SetItemDefaultFocus();
+        }
+        ImGui::PopID();
         ImGui::SameLine();
+      }
+      if (first_draw) {
+        // The button A and Enter press is marked from the start.
+        ImGui::SetNavCursorVisible(true);
+      } else if (CancelPressed()) {
+        cancelled_ = true;
+        ImGui::CloseCurrentPopup();
+        Close();
       }
       ImGui::Spacing();
       ImGui::Spacing();
@@ -294,17 +373,14 @@ class MessageBoxDialog : public XamDialog {
   std::vector<std::string> buttons_;
   uint32_t default_button_ = 0;
   uint32_t chosen_button_ = 0;
+  bool cancelled_ = false;
 };
 
-// https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/
-u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_wstring text_ptr,
-                              u32 button_count, mapped_u32 button_ptrs, u32 active_button,
-                              u32 flags, mapped_u32 result_ptr, mapped_void overlapped) {
-  REXKRNL_DEBUG(
-      "XamShowMessageBoxUI({:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X})",
-      uint32_t(user_index), title_ptr.guest_address(), text_ptr.guest_address(),
-      uint32_t(button_count), button_ptrs.guest_address(), uint32_t(active_button), uint32_t(flags),
-      result_ptr.guest_address(), overlapped.guest_address());
+// XamShowMessageBoxUI and XamShowMessageBoxUIEx.
+static X_RESULT ShowMessageBox(mapped_wstring title_ptr, mapped_wstring text_ptr,
+                               uint32_t button_count, mapped_u32 button_ptrs,
+                               uint32_t active_button, mapped_u32 result_ptr,
+                               uint32_t overlapped) {
   std::string title;
   if (title_ptr) {
     title = rex::string::to_utf8(rex::memory::load_and_swap<std::u16string>(
@@ -318,69 +394,81 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
                              : "";
 
   std::vector<std::string> buttons;
-  for (uint32_t i = 0; i < button_count; ++i) {
+  for (uint32_t i = 0; button_ptrs && i < button_count; ++i) {
     uint32_t button_ptr = button_ptrs[i];
     auto button = rex::memory::load_and_swap<std::u16string>(
         REX_KERNEL_MEMORY()->TranslateVirtual(button_ptr));
     buttons.push_back(rex::string::to_utf8(button));
   }
 
-  X_RESULT result;
-  if (REXCVAR_GET(headless)) {
+  ui::ImGuiDrawer* imgui_drawer = REX_KERNEL_STATE()->emulator()->imgui_drawer();
+  if (REXCVAR_GET(headless) || !imgui_drawer) {
     // Auto-pick the focused button.
     auto run = [result_ptr, active_button]() -> X_RESULT {
-      *result_ptr = static_cast<uint32_t>(active_button);
+      if (result_ptr) {
+        *result_ptr = active_button;
+      }
       return X_ERROR_SUCCESS;
     };
-    result = xeXamDispatchHeadless(run, overlapped.guest_address());
-  } else {
-    // TODO(benvanik): setup icon states.
-    switch (flags & 0xF) {
-      case 0:
-        // config.pszMainIcon = nullptr;
-        break;
-      case 1:
-        // config.pszMainIcon = TD_ERROR_ICON;
-        break;
-      case 2:
-        // config.pszMainIcon = TD_WARNING_ICON;
-        break;
-      case 3:
-        // config.pszMainIcon = TD_INFORMATION_ICON;
-        break;
-    }
-    auto close = [result_ptr](MessageBoxDialog* dialog) -> X_RESULT {
-      *result_ptr = dialog->chosen_button();
-      return X_ERROR_SUCCESS;
-    };
-    const Runtime* emulator = REX_KERNEL_STATE()->emulator();
-    ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
-    if (imgui_drawer) {
-      result = xeXamDispatchDialog<MessageBoxDialog>(
-          new MessageBoxDialog(imgui_drawer, title, text_str, buttons, active_button), close,
-          overlapped.guest_address());
-    } else {
-      // Fallback to headless if no drawer available
-      auto run = [result_ptr, active_button]() -> X_RESULT {
-        *result_ptr = static_cast<uint32_t>(active_button);
-        return X_ERROR_SUCCESS;
-      };
-      result = xeXamDispatchHeadless(run, overlapped.guest_address());
-    }
+    return xeXamDispatchHeadless(run, overlapped);
   }
-  return result;
+
+  auto close = [result_ptr](MessageBoxDialog* dialog, uint32_t& extended_error,
+                            uint32_t& length) -> X_RESULT {
+    length = 0;
+    // B is no button's: the request fails (xenia-edge 686ec6505).
+    if (result_ptr) {
+      *result_ptr = dialog->cancelled() ? 0xFFFFFFFF : dialog->chosen_button();
+    }
+    extended_error = dialog->cancelled() ? X_ERROR_CANCELLED : X_ERROR_SUCCESS;
+    return dialog->cancelled() ? X_ERROR_FUNCTION_FAILED : X_ERROR_SUCCESS;
+  };
+  return xeXamDispatchDialogEx<MessageBoxDialog>(
+      [imgui_drawer, title, text_str, buttons, active_button]() {
+        return new MessageBoxDialog(imgui_drawer, title, text_str, buttons, active_button);
+      },
+      close, overlapped);
+}
+
+// https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/
+u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_wstring text_ptr,
+                              u32 button_count, mapped_u32 button_ptrs, u32 active_button,
+                              u32 flags, mapped_u32 result_ptr, mapped_void overlapped) {
+  REXKRNL_DEBUG(
+      "XamShowMessageBoxUI({:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X})",
+      uint32_t(user_index), title_ptr.guest_address(), text_ptr.guest_address(),
+      uint32_t(button_count), button_ptrs.guest_address(), uint32_t(active_button), uint32_t(flags),
+      result_ptr.guest_address(), overlapped.guest_address());
+  return ShowMessageBox(title_ptr, text_ptr, button_count, button_ptrs, active_button, result_ptr,
+                        overlapped.guest_address());
+}
+
+// The same with one more argument, which nothing is known of. The XDK's helpers
+// show system errors with it.
+u32 XamShowMessageBoxUIEx_entry(u32 user_index, mapped_wstring title_ptr, mapped_wstring text_ptr,
+                                u32 button_count, mapped_u32 button_ptrs, u32 active_button,
+                                u32 flags, u32 unknown, mapped_u32 result_ptr,
+                                mapped_void overlapped) {
+  REXKRNL_DEBUG(
+      "XamShowMessageBoxUIEx({:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {:08X}, "
+      "{:08X}, {:08X})",
+      uint32_t(user_index), title_ptr.guest_address(), text_ptr.guest_address(),
+      uint32_t(button_count), button_ptrs.guest_address(), uint32_t(active_button), uint32_t(flags),
+      uint32_t(unknown), result_ptr.guest_address(), overlapped.guest_address());
+  return ShowMessageBox(title_ptr, text_ptr, button_count, button_ptrs, active_button, result_ptr,
+                        overlapped.guest_address());
 }
 
 class KeyboardInputDialog : public XamDialog {
  public:
   KeyboardInputDialog(rex::ui::ImGuiDrawer* imgui_drawer, std::string title,
-                      std::string description, std::string default_text, size_t max_length)
+                      std::string description, std::string default_text, size_t max_units)
       : XamDialog(imgui_drawer),
         title_(title),
         description_(description),
-        default_text_(default_text),
-        max_length_(max_length),
-        text_buffer_() {
+        max_units_(max_units),
+        // A UTF-16 unit takes three bytes of UTF-8 at most.
+        text_buffer_(max_units * 3 + 1) {
     if (!title_.size()) {
       if (!description_.size()) {
         title_ = "Keyboard Input";
@@ -390,14 +478,14 @@ class KeyboardInputDialog : public XamDialog {
       }
     }
     text_ = default_text;
-    text_buffer_.resize(max_length);
-    rex::string::copy_truncating(text_buffer_.data(), default_text_, text_buffer_.size());
+    text_.resize(FitUtf16Length(text_, max_units_));
+    std::copy(text_.begin(), text_.end(), text_buffer_.begin());
   }
 
   const std::string& text() const { return text_; }
   bool cancelled() const { return cancelled_; }
 
-  void OnDraw(ImGuiIO& io) override {
+  void OnDrawDialog(ImGuiIO& io) override {
     bool first_draw = false;
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
@@ -411,23 +499,22 @@ class KeyboardInputDialog : public XamDialog {
       if (first_draw) {
         ImGui::SetKeyboardFocusHere();
       }
-      if (ImGui::InputText("##body", text_buffer_.data(), text_buffer_.size(),
-                           ImGuiInputTextFlags_EnterReturnsTrue)) {
-        text_ = std::string(text_buffer_.data(), text_buffer_.size());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
-      }
-      if (ImGui::Button("OK")) {
-        text_ = std::string(text_buffer_.data(), text_buffer_.size());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
-      }
+      // Enter, or A while typing.
+      bool accepted = ImGui::InputText(
+          "##body", text_buffer_.data(), text_buffer_.size(),
+          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit, LimitText,
+          &max_units_);
+      accepted |= ImGui::Button("OK");
       ImGui::SameLine();
-      if (ImGui::Button("Cancel")) {
-        text_ = "";
-        cancelled_ = true;
+      bool cancelled = ImGui::Button("Cancel");
+      if (!first_draw) {
+        // Start is "Done" on the console's keyboard.
+        accepted |= ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false);
+        cancelled |= CancelPressed();
+      }
+      if (accepted || cancelled) {
+        cancelled_ = cancelled;
+        text_ = cancelled ? "" : text_buffer_.data();
         ImGui::CloseCurrentPopup();
         Close();
       }
@@ -439,11 +526,22 @@ class KeyboardInputDialog : public XamDialog {
   }
 
  private:
+  // Cuts typed or pasted text to what the title has room for.
+  static int LimitText(ImGuiInputTextCallbackData* data) {
+    const size_t max_units = *static_cast<const size_t*>(data->UserData);
+    const int keep = static_cast<int>(
+        FitUtf16Length(std::string_view(data->Buf, data->BufTextLen), max_units));
+    if (keep < data->BufTextLen) {
+      data->DeleteChars(keep, data->BufTextLen - keep);
+    }
+    return 0;
+  }
+
   bool has_opened_ = false;
   std::string title_;
   std::string description_;
-  std::string default_text_;
-  size_t max_length_ = 0;
+  // Without the terminator.
+  size_t max_units_ = 0;
   std::vector<char> text_buffer_;
   std::string text_ = "";
   bool cancelled_ = true;
@@ -465,27 +563,35 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
 
   auto buffer_size = static_cast<size_t>(buffer_length) * 2;
 
+  // Without a dialog, redirects default_text back into the buffer. It runs
+  // after this function has returned, when the title may have freed or reused
+  // the string (often on its stack), so the text is copied here.
+  const bool has_default_text = bool(default_text);
+  auto run_headless = [has_default_text,
+                       text = has_default_text ? std::u16string(default_text.value())
+                                               : std::u16string(),
+                       buffer, buffer_length, buffer_size]() -> X_RESULT {
+    if (!has_default_text) {
+      std::memset(buffer, 0, buffer_size);
+    } else {
+      rex::string::copy_and_swap_truncating(buffer, text, buffer_length);
+    }
+    return X_ERROR_SUCCESS;
+  };
+
   X_RESULT result;
   if (REXCVAR_GET(headless)) {
-    auto run = [default_text, buffer, buffer_length, buffer_size]() -> X_RESULT {
-      // Redirect default_text back into the buffer.
-      if (!default_text) {
-        std::memset(buffer, 0, buffer_size);
-      } else {
-        rex::string::copy_and_swap_truncating(buffer, default_text.value(), buffer_length);
-      }
-      return X_ERROR_SUCCESS;
-    };
-    result = xeXamDispatchHeadless(run, overlapped.guest_address());
+    result = xeXamDispatchHeadless(run_headless, overlapped.guest_address());
   } else {
-    auto close = [buffer, buffer_length](KeyboardInputDialog* dialog, uint32_t& extended_error,
-                                         uint32_t& length) -> X_RESULT {
+    auto close = [buffer, buffer_length, buffer_size](
+                     KeyboardInputDialog* dialog, uint32_t& extended_error,
+                     uint32_t& length) -> X_RESULT {
       if (dialog->cancelled()) {
         extended_error = X_ERROR_CANCELLED;
         length = 0;
         return X_ERROR_SUCCESS;
       } else {
-        // Zero the output buffer.
+        std::memset(buffer, 0, buffer_size);
         auto text = rex::string::to_utf16(dialog->text());
         rex::string::copy_and_swap_truncating(buffer, text, buffer_length);
         extended_error = X_ERROR_SUCCESS;
@@ -511,22 +617,16 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
                      : "";
 
     if (imgui_drawer) {
-      uint32_t buffer_length_safe = buffer_length + 1;  // +1 for null terminator, just in case
+      const size_t max_units = buffer_length ? buffer_length - 1 : 0;
       result = xeXamDispatchDialogEx<KeyboardInputDialog>(
-          new KeyboardInputDialog(imgui_drawer, title_str, desc_str, def_text_str,
-                                  buffer_length_safe),
+          [imgui_drawer, title_str, desc_str, def_text_str, max_units]() {
+            return new KeyboardInputDialog(imgui_drawer, title_str, desc_str, def_text_str,
+                                           max_units);
+          },
           close, overlapped.guest_address());
     } else {
       // Fallback to headless
-      auto run = [default_text, buffer, buffer_length, buffer_size]() -> X_RESULT {
-        if (!default_text) {
-          std::memset(buffer, 0, buffer_size);
-        } else {
-          rex::string::copy_and_swap_truncating(buffer, default_text.value(), buffer_length);
-        }
-        return X_ERROR_SUCCESS;
-      };
-      result = xeXamDispatchHeadless(run, overlapped.guest_address());
+      result = xeXamDispatchHeadless(run_headless, overlapped.guest_address());
     }
   }
   return result;
@@ -579,10 +679,13 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
   ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   if (imgui_drawer) {
     xeXamDispatchDialog<MessageBoxDialog>(
-        new MessageBoxDialog(imgui_drawer, "Disc Read Error",
-                             "There's been an issue reading content from the game disc.\nThis is "
-                             "likely caused by bad or unimplemented file IO calls.",
-                             {"OK"}, 0),
+        [imgui_drawer]() {
+          return new MessageBoxDialog(
+              imgui_drawer, "Disc Read Error",
+              "There's been an issue reading content from the game disc.\nThis is "
+              "likely caused by bad or unimplemented file IO calls.",
+              {"OK"}, 0);
+        },
         [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
   } else {
     // No UI available - log prominently and pause to let user see the error
@@ -603,16 +706,6 @@ u32 XamShowPartyUI_entry(u32 r3, u32 r4) {
 
 u32 XamShowCommunitySessionsUI_entry(u32 r3, u32 r4) {
   return X_ERROR_FUNCTION_FAILED;
-}
-
-uint32_t XamShowMessageBoxUIEx_entry() {
-  // TODO(tomc): implement properly
-  static bool warned = false;
-  if (!warned) {
-    REXKRNL_WARN("[STUB] XamShowMessageBoxUIEx - not implemented");
-    warned = true;
-  }
-  return 0;
 }
 
 }  // namespace xam

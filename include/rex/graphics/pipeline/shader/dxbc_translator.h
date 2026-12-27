@@ -113,7 +113,7 @@ class DxbcShaderTranslator : public ShaderTranslator {
     // If anything in this is structure is changed in a way not compatible with
     // the previous layout, invalidate the pipeline storages by increasing this
     // version number (0xYYYYMMDD)!
-    static constexpr uint32_t kVersion = 0x20261222;
+    static constexpr uint32_t kVersion = 0x20261229;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -420,6 +420,7 @@ class DxbcShaderTranslator : public ShaderTranslator {
     //   bits 4:5 = xenos::TextureSign
     // bit 24 = normalized num_format
     // bit 26 = point sampled fetch constant
+    // bits 27, 28 = filters of an integer num_format (see point_fetch.h)
     // Zero means no conversion.
     uint32_t texture_integer_scale_bits[32];
 

@@ -47,11 +47,29 @@ struct Record {
   std::span<const uint8_t> bytes;  // the whole record
 };
 
+// `format`'s header, or one that differs only in a compatible version.
+bool IsHeaderOf(const Bytes& file, const StorageFormat& format) {
+  const size_t size = format.header.size();
+  if (file.size() < size) {
+    return false;
+  }
+  if (std::equal(format.header.begin(), format.header.end(), file.begin())) {
+    return true;
+  }
+  uint32_t version;
+  if (size < sizeof(version) ||
+      !std::equal(format.header.begin(), format.header.end() - sizeof(version), file.begin())) {
+    return false;
+  }
+  std::memcpy(&version, &file[size - sizeof(version)], sizeof(version));
+  return std::find(format.compatible_versions.begin(), format.compatible_versions.end(),
+                   version) != format.compatible_versions.end();
+}
+
 // The valid records after the header, in order, stopping at the first
 // damaged or cut-off one. Empty when the header is not `format`'s.
 std::optional<std::vector<Record>> Records(const Bytes& file, const StorageFormat& format) {
-  if (file.size() < format.header.size() ||
-      !std::equal(format.header.begin(), format.header.end(), file.begin())) {
+  if (!IsHeaderOf(file, format)) {
     return std::nullopt;
   }
   std::vector<Record> records;
@@ -108,16 +126,24 @@ bool Write(const std::filesystem::path& path, std::span<const uint8_t> header,
   return true;
 }
 
+std::filesystem::path ShippedRoot() {
+  const std::string& setting = REXCVAR_GET(shader_cache_shipped);
+  return setting.empty() ? rex::filesystem::GetExecutableFolder() / "shader_cache"
+                         : rex::to_path(setting);
+}
+
 }  // namespace
 
 SeedOutcome SeedStorageFile(const std::filesystem::path& shipped, const std::filesystem::path& user,
                             const StorageFormat& format) {
-  SeedOutcome outcome;
   const auto shipped_bytes = ReadFile(shipped);
-  if (!shipped_bytes) {
-    return outcome;
-  }
-  const auto shipped_records = Records(*shipped_bytes, format);
+  return shipped_bytes ? SeedStorageBytes(*shipped_bytes, user, format) : SeedOutcome{};
+}
+
+SeedOutcome SeedStorageBytes(const std::vector<uint8_t>& shipped, const std::filesystem::path& user,
+                             const StorageFormat& format) {
+  SeedOutcome outcome;
+  const auto shipped_records = Records(shipped, format);
   if (!shipped_records) {
     outcome.result = SeedResult::kStale;
     return outcome;
@@ -158,14 +184,27 @@ SeedOutcome SeedStorageFile(const std::filesystem::path& shipped, const std::fil
   return outcome;
 }
 
+std::unordered_set<uint64_t> ReadStorageHashes(const std::filesystem::path& path,
+                                               const StorageFormat& format) {
+  std::unordered_set<uint64_t> hashes;
+  if (const auto bytes = ReadFile(path)) {
+    if (const auto records = Records(*bytes, format)) {
+      for (const Record& record : *records) {
+        hashes.insert(record.hash);
+      }
+    }
+  }
+  return hashes;
+}
+
+std::filesystem::path GetShippedRecipesPath(const std::filesystem::path& user_file) {
+  return ShippedRoot() / user_file.filename().replace_extension(".recipes");
+}
+
 void SeedFromShippedShaderCache(const std::filesystem::path& user_file,
                                 const StorageFormat& format) {
-  const std::string& shipped_setting = REXCVAR_GET(shader_cache_shipped);
-  const std::filesystem::path shipped_root =
-      shipped_setting.empty() ? rex::filesystem::GetExecutableFolder() / "shader_cache"
-                              : rex::to_path(shipped_setting);
   const SeedOutcome outcome =
-      SeedStorageFile(shipped_root / user_file.filename(), user_file, format);
+      SeedStorageFile(ShippedRoot() / user_file.filename(), user_file, format);
   switch (outcome.result) {
     case SeedResult::kCopied:
     case SeedResult::kMerged:

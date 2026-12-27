@@ -17,31 +17,39 @@
 #include <array>
 #include <cstdint>
 
+#include <rex/platform.h>
+
 // Windows resets the GPU when one submission keeps it from switching to other
 // work for 2 s (TDR, "device lost"). On a Vega APU with its carve-out nearly
 // full, frames took 50 ms, now and then 200-450 ms, and then one submission
-// 3.8 s (FH1 #268). So on integrated GPUs a submission is ended after
-// kIntegratedDrawLimit draws (vulkan_submission_draw_limit): the next draw
-// starts a new one. And waits of the command processor for the GPU of
-// kSlowWaitMs or more are logged with the draws of the submissions waited for,
-// so a player's log shows whether a slow submission held much work.
+// 3.8 s (FH1 #268). So on integrated GPUs a submission is ended after a number
+// of draws (vulkan_submission_draw_limit): the next draw starts a new one. A
+// Ryzen 5 5500U still lost the device with 1000 and ran clean with 100 (FH1
+// #1131), so Windows takes 100; elsewhere the timeout is longer. And waits of
+// the command processor for the GPU of kSlowWaitMs or more are logged with the
+// draws of the submissions waited for, so a player's log shows whether a slow
+// submission held much work.
 //
 // Free of the Vulkan headers so that unit tests can include it.
 
 namespace rex::graphics::vulkan::submission_watch {
 
 constexpr int32_t kIntegratedDrawLimit = 1000;
+constexpr int32_t kWindowsIntegratedDrawLimit = 100;
 constexpr int64_t kSlowWaitMs = 250;
 constexpr int64_t kSlowLogIntervalMs = 10000;
 constexpr uint32_t kMaxSlowLogs = 50;
 
-// The draws a submission may hold: the setting (-1 = auto: kIntegratedDrawLimit
-// on an integrated GPU with a small carve-out, else no limit; 0 = no limit).
-inline uint32_t DrawLimit(int32_t setting, bool integrated) {
+// The draws a submission may hold: the setting (-1 = auto: the limits above on
+// an integrated GPU, else no limit; 0 = no limit).
+inline uint32_t DrawLimit(int32_t setting, bool integrated, bool windows = REX_PLATFORM_WIN32) {
   if (setting >= 0) {
     return uint32_t(setting);
   }
-  return integrated ? uint32_t(kIntegratedDrawLimit) : 0;
+  if (!integrated) {
+    return 0;
+  }
+  return uint32_t(windows ? kWindowsIntegratedDrawLimit : kIntegratedDrawLimit);
 }
 
 // Whether to end the open submission before the next draw.

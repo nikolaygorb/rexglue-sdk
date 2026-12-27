@@ -610,10 +610,9 @@ enum class FetchOpcode : uint32_t {
   // However, while XNA assembler rejects LODBias, it assembles UseComputedLOD /
   // UseRegisterLOD / UseRegisterGradients for it. It's unlikely that it takes
   // the LOD bias into account, because a getCompTexLOD + tfetch combination
-  // with biases in both would result in double biasing (though not sure whether
-  // grad_exp_adjust_h/v apply - in a getCompTexLOD + tfetch with
-  // UseComputedLOD=false pair, gradient exponent adjustment is more logical to
-  // be applied here). MipFilter also can't be overriden, the XNA assembler does
+  // with biases in both would result in double biasing (grad_exp_adjust_h/v
+  // don't affect the LOD of a fetch either). MipFilter also can't be overriden,
+  // the XNA assembler does
   // not assemble this instruction at all with MipFilter, so it's possible that
   // the mip filtering mode has no effect on the result (possibly should be
   // treated as linear - so fractional biasing can be done before rounding).

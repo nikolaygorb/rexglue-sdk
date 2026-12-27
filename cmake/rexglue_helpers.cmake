@@ -400,8 +400,10 @@ endfunction()
 # project's shader_cache folder if there is one): a playthrough's recorded
 # storage files (<title ID>.xsh and <title ID>.*.xpso, from the cache's
 # shaders/shareable folder) go to shader_cache beside the executable, and at
-# startup seed the player's (shader_cache_shipped). They hold the game's
-# shaders: keep them out of the repository, like the game.
+# startup seed the player's (shader_cache_shipped). An .xsh holds the game's
+# shaders: keep it out of the repository and of public releases, like the game.
+# <title ID>.recipes (rex/graphics/pipeline/shader/recipes.h) takes its place:
+# the shaders are read from the player's own copy of the game.
 function(_rexglue_stage_shader_cache target_name dir)
     if(NOT dir)
         set(dir "${CMAKE_CURRENT_SOURCE_DIR}/shader_cache")
@@ -416,19 +418,22 @@ function(_rexglue_stage_shader_cache target_name dir)
             message(FATAL_ERROR "rexglue_configure_target: SHADER_CACHE '${dir}' is not a folder")
         endif()
     endif()
-    file(GLOB _files CONFIGURE_DEPENDS "${dir}/*.xsh" "${dir}/*.xpso")
+    file(GLOB _files CONFIGURE_DEPENDS "${dir}/*.xsh" "${dir}/*.xpso" "${dir}/*.recipes")
     if(NOT _files)
-        message(WARNING "rexglue_configure_target: no .xsh or .xpso files in '${dir}'")
+        message(WARNING "rexglue_configure_target: no .xsh, .xpso or .recipes files in '${dir}'")
         return()
     endif()
     list(LENGTH _files _count)
     message(STATUS "${target_name}: shipping ${_count} shader cache files from ${dir}")
-    add_custom_command(TARGET ${target_name} POST_BUILD
+    # Not POST_BUILD: that runs only when the executable is linked, and new lists don't link it.
+    add_custom_target(${target_name}_shader_cache
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target_name}>/shader_cache"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_files}
             "$<TARGET_FILE_DIR:${target_name}>/shader_cache"
+        COMMENT "Staging ${target_name} shader cache"
         VERBATIM
     )
+    add_dependencies(${target_name} ${target_name}_shader_cache)
 endfunction()
 
 # Replacement shaders (rexglue_configure_target SHADER_REPLACEMENTS <dir>):

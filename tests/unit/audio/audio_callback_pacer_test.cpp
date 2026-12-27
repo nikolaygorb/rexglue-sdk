@@ -11,6 +11,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <audio/audio_callback_pacer.h>
+#include <rex/audio/audio_system.h>
+#include <rex/audio/nop/nop_audio_driver.h>
 
 namespace {
 
@@ -114,4 +116,55 @@ TEST_CASE("The low-water mark follows the device buffer within the queue", "[aud
   CHECK(Pacer::LowWater(8, 4) == 4);   // SDL's default 1024 samples
   CHECK(Pacer::LowWater(8, 8) == 2);   // no room above the device's buffer
   CHECK(Pacer::LowWater(16, 8) == 8);  // a larger audio_maxqframes
+}
+
+TEST_CASE("Adaptive pacing follows host queue depth within one percent", "[audio][pacer]") {
+  const auto nominal = Pacer::AdaptiveInterval(4, 4);
+  CHECK(nominal == std::chrono::nanoseconds(5333333));
+  CHECK(Pacer::AdaptiveInterval(0, 4) < nominal);
+  CHECK(Pacer::AdaptiveInterval(8, 4) > nominal);
+  CHECK(Pacer::AdaptiveInterval(1000, 4) == Pacer::AdaptiveInterval(8, 4));
+  CHECK(Pacer::AdaptiveInterval(-1, 4) == nominal);
+  Pacer pacer(true);
+  const Clock::time_point start{};
+  pacer.Owe(0, 1, start);
+  pacer.Owe(0, 1, start);
+  REQUIRE(pacer.Due(0, 1, 4, 2, start, 4));
+  pacer.Dispatched(0, start);
+  CHECK_FALSE(pacer.Due(0, 1, 4, 2, start + Pacer::kPace, 4));
+  CHECK(pacer.Due(0, 1, 4, 2, start + nominal, 4));
+}
+
+TEST_CASE("An audio client slot stays reserved until driver destruction and drain", "[audio][pacer]") {
+  class TestAudioSystem : public rex::audio::AudioSystem {
+   public:
+    explicit TestAudioSystem(rex::runtime::FunctionDispatcher* dispatcher) : AudioSystem(dispatcher) {}
+    void Activate() {
+      clients_[0].in_use = true;
+      clients_[0].driver = new rex::audio::nop::NopAudioDriver(nullptr, client_semaphores_[0].get());
+      client_semaphores_[0]->Release(2, nullptr);
+    }
+    int FreeSlot() { return FindFreeClient(); }
+    bool Drained() {
+      return rex::thread::Wait(client_semaphores_[0].get(), false, milliseconds(0)) ==
+             rex::thread::WaitResult::kTimeout;
+    }
+    int free_during_destroy = -1;
+   protected:
+    rex::X_STATUS CreateDriver(size_t, rex::thread::Semaphore*, rex::audio::AudioDriver**) override {
+      return rex::X_STATUS(0xC0000001u);
+    }
+    void DestroyDriver(rex::audio::AudioDriver* driver) override {
+      free_during_destroy = FindFreeClient();
+      delete driver;
+    }
+  };
+  rex::runtime::FunctionDispatcher dispatcher(nullptr, nullptr);
+  TestAudioSystem system(&dispatcher);
+  system.Activate();
+  CHECK(system.FreeSlot() == 1);
+  system.UnregisterClient(0);
+  CHECK(system.free_during_destroy == 1);
+  CHECK(system.FreeSlot() == 0);
+  CHECK(system.Drained());
 }

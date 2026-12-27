@@ -145,6 +145,8 @@ class Resolver {
   // their destinations, and images nothing reads aren't written
   // (native_resolve_into_textures). Null: neither. Until Shutdown.
   void SetTextureCache(NativeTextureCache* texture_cache) { texture_cache_ = texture_cache; }
+  // The pass of converting resolves; null where it failed to initialise.
+  ResolvePass* pass() { return pass_ready_ ? &pass_ : nullptr; }
 
   // frame_stats_interval: what resolves at 1x did with their images.
   struct Stats {

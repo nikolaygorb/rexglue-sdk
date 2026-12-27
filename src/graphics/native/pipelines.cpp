@@ -208,7 +208,8 @@ void Pipelines::WorkerMain() {
     }
     done_cv_.notify_all();
     if (job.warmup) {
-      warmup_left_.fetch_sub(1, std::memory_order_relaxed);
+      warmup_end_.store(std::chrono::steady_clock::now(), std::memory_order_relaxed);
+      warmup_left_.fetch_sub(1, std::memory_order_release);
     }
     {
       std::lock_guard<std::mutex> lock(jobs_mutex_);
@@ -287,9 +288,9 @@ bool Pipelines::GetPipelineCacheData(std::vector<uint8_t>& data_out, size_t max_
                                       data_out, cache_size_out);
 }
 
-void Pipelines::ReplacePipelineCache(const std::vector<uint8_t>& data) {
+bool Pipelines::ReplacePipelineCache(const std::vector<uint8_t>& data) {
   if (!submitter_) {
-    return;
+    return false;
   }
   // No worker may be creating with the old one.
   AwaitIdle();
@@ -303,7 +304,7 @@ void Pipelines::ReplacePipelineCache(const std::vector<uint8_t>& data) {
   if (mismatch) {
     REXGPU_INFO("Native renderer: the stored pipeline cache is {}, starting empty", mismatch);
   }
-  const bool use_data = !data.empty() && !mismatch;
+  bool use_data = !data.empty() && !mismatch;
   VkPipelineCacheCreateInfo cache_info = {};
   cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
   cache_info.initialDataSize = use_data ? data.size() : 0;
@@ -312,20 +313,22 @@ void Pipelines::ReplacePipelineCache(const std::vector<uint8_t>& data) {
   if (dfn.vkCreatePipelineCache(device, &cache_info, nullptr, &new_cache) != VK_SUCCESS) {
     // Not even an empty one: the old cache stays.
     if (!use_data) {
-      return;
+      return false;
     }
+    use_data = false;
     // Data the header check let through but the driver refused: the cache it
     // would have warmed starts empty.
     REXGPU_WARN("Native renderer: the stored pipeline cache was not accepted, starting empty");
     cache_info.initialDataSize = 0;
     cache_info.pInitialData = nullptr;
     if (dfn.vkCreatePipelineCache(device, &cache_info, nullptr, &new_cache) != VK_SUCCESS) {
-      return;
+      return false;
     }
   }
   // Pipelines made with the old one don't refer to it.
   util::DestroyAndNullHandle(dfn.vkDestroyPipelineCache, device, pipeline_cache_);
   pipeline_cache_ = new_cache;
+  return use_data;
 }
 
 void Pipelines::StopWorkers() {

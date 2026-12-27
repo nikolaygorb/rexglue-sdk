@@ -326,7 +326,7 @@ void XamLoaderLaunchTitle_entry(mapped_string raw_name_ptr, u32 flags) {
   if (raw_name_ptr) {
     // A copy: path takes the joined string below, which a string_view would
     // only point at until the end of that statement.
-    std::string path(raw_name_ptr.value());
+    std::string path = rex::string::guest_ansi_to_utf8(raw_name_ptr.value());
     if (path.empty()) {
       loader_data.launch_path = "game:\\default.xex";
     } else {

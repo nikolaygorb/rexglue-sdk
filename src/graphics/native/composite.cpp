@@ -319,7 +319,7 @@ VkPipeline Composites::GetPipeline(VkFormat format) {
     pipeline_info.basePipelineIndex = -1;
     const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
     if (vulkan_device->functions().vkCreateGraphicsPipelines(
-            vulkan_device->device(), VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline) !=
+            vulkan_device->device(), pipeline_cache_, 1, &pipeline_info, nullptr, &pipeline) !=
         VK_SUCCESS) {
       pipeline = VK_NULL_HANDLE;
     }
@@ -329,6 +329,23 @@ VkPipeline Composites::GetPipeline(VkFormat format) {
   }
   pipelines_.emplace(format, pipeline);
   return pipeline;
+}
+
+void Composites::AppendPipelineKeys(std::vector<PassPipelineKey>& keys_out) const {
+  for (const auto& [format, pipeline] : pipelines_) {
+    if (pipeline != VK_NULL_HANDLE) {
+      keys_out.push_back({PassPipelineKind::kComposite, uint64_t(uint32_t(format))});
+    }
+  }
+}
+
+bool Composites::MakePipeline(uint64_t key) {
+  const auto format = VkFormat(uint32_t(key));
+  if ((key >> 32) || !submitter_ || pipelines_.contains(format) ||
+      !(render_targets_->OptimalTilingFeatures(format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+    return false;
+  }
+  return GetPipeline(format) != VK_NULL_HANDLE;
 }
 
 VkDescriptorSet Composites::AllocateSourceSet(VkImageView view) {

@@ -159,6 +159,29 @@ bool ImGuiDrawer::HasActiveDialogs() const {
                      [](const ImGuiDialog* dialog) { return dialog->IsActive(); });
 }
 
+#if REX_PLATFORM_WIN32
+static std::filesystem::path GetWindowsFontFolder() {
+  return rex::to_path(rex::platform::env::get("SystemRoot").value_or("C:\\Windows")) / "Fonts";
+}
+#endif
+
+std::vector<std::filesystem::path> GetOverlayFontPaths() {
+  const std::filesystem::path packaged_font =
+      rex::filesystem::GetExecutableFolder() / "launcher" / "fonts" / "default.ttf";
+#if REX_PLATFORM_WIN32
+  const std::filesystem::path system_fonts = GetWindowsFontFolder();
+  return {packaged_font, system_fonts / "segoeui.ttf", system_fonts / "arial.ttf"};
+#elif REX_PLATFORM_MAC
+  return {packaged_font, "/System/Library/Fonts/Supplemental/Arial.ttf",
+          "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"};
+#else
+  return {packaged_font, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+          "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+          "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+          "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"};
+#endif
+}
+
 void ImGuiDrawer::Initialize() {
   // Setup ImGui internal state.
   // This will give us state we can swap to the ImGui globals when in use.
@@ -192,23 +215,8 @@ void ImGuiDrawer::Initialize() {
   // by localized achievement text and other guest strings. The launcher
   // already ships Roboto as fonts/default.ttf. For standalone SDK consumers,
   // use the platform's installed fonts without redistributing them.
-  const std::filesystem::path packaged_font =
-      rex::filesystem::GetExecutableFolder() / "launcher" / "fonts" / "default.ttf";
 #if REX_PLATFORM_WIN32
-  const auto system_fonts =
-      rex::to_path(rex::platform::env::get("SystemRoot").value_or("C:\\Windows")) / "Fonts";
-  const std::filesystem::path fallback_fonts[] = {packaged_font, system_fonts / "segoeui.ttf",
-                                                   system_fonts / "arial.ttf"};
-#elif REX_PLATFORM_MAC
-  const std::filesystem::path fallback_fonts[] = {
-      packaged_font, "/System/Library/Fonts/Supplemental/Arial.ttf",
-      "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"};
-#else
-  const std::filesystem::path fallback_fonts[] = {
-      packaged_font, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-      "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
-      "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"};
+  const std::filesystem::path system_fonts = GetWindowsFontFolder();
 #endif
   static const ImWchar fallback_glyph_ranges[] = {
       0x0100, 0x024F,  // Latin Extended A and B
@@ -218,7 +226,7 @@ void ImGuiDrawer::Initialize() {
   ImFontConfig fallback_config = font_config;
   fallback_config.MergeMode = true;
   bool fallback_loaded = false;
-  for (const auto& font_path : fallback_fonts) {
+  for (const auto& font_path : GetOverlayFontPaths()) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(font_path, ec)) {
       const auto utf8_path = rex::path_to_utf8(font_path);
@@ -677,6 +685,11 @@ void ImGuiDrawer::ClearInput() {
 }
 
 void ImGuiDrawer::OnKey(KeyEvent& e, bool is_down) {
+  if (is_down && e.prev_state()) {
+    // ImGui repeats held keys itself. One held since before a dialog appeared
+    // would be a new press to it, and answer the dialog.
+    return;
+  }
   auto& io = GetIO();
   const VirtualKey virtual_key = e.virtual_key();
   if (auto imGuiKey = VirtualKeyToImGuiKey(e.side_key()); imGuiKey) {

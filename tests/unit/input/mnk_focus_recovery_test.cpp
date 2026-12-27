@@ -11,8 +11,10 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <atomic>
 #include <initializer_list>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -318,4 +320,80 @@ TEST_CASE("A recovered key let go without a key-up is released by the keyboard's
   f.held['W'] = true;
   f.Key('W', true);
   CHECK(f.State().gamepad.thumb_ly > 0);
+}
+
+TEST_CASE("A changed bind works at once", "[input][mnk][rebind]") {
+  DriverFixture f;
+  constexpr uint16_t kA = rex::input::X_INPUT_GAMEPAD_A;
+  f.Key('E', true);
+  CHECK(f.State().gamepad.buttons == kA);
+  f.Key('E', false);
+  CHECK(f.State().gamepad.buttons == 0);
+  f.Set("keybind_a", "J");
+  // The first key after the change is a real press, with no poll between.
+  f.Key('J', true);
+  CHECK(f.State().gamepad.buttons == kA);
+  f.Key('J', false);
+  f.Key('E', true);
+  CHECK(f.State().gamepad.buttons == 0);
+  f.Set("keybind_lstick_up", "I");
+  f.Key('I', true);
+  CHECK(f.State().gamepad.thumb_ly > 0);
+}
+
+TEST_CASE("A key held through a change of its bind presses nothing until pressed anew",
+          "[input][mnk][rebind]") {
+  DriverFixture f;
+  constexpr uint16_t kA = rex::input::X_INPUT_GAMEPAD_A, kX = rex::input::X_INPUT_GAMEPAD_X;
+  f.held['E'] = true;
+  f.Key('E', true);
+  CHECK(f.State().gamepad.buttons == kA);
+  rex::input::X_INPUT_KEYSTROKE keystroke{};
+  REQUIRE(f.driver.GetDeviceKeystroke(f.id, 0, &keystroke) == 0);
+  CHECK(keystroke.virtual_key == uint16_t(VirtualKey::kXInputPadA));
+  // E and R swap their buttons while E is down.
+  f.Set("keybind_a", "R");
+  CHECK(f.State().gamepad.buttons == 0);
+  f.Set("keybind_x", "E");
+  CHECK(f.State().gamepad.buttons == 0);
+  // The title gets the release of the button it saw pressed, and no more.
+  REQUIRE(f.driver.GetDeviceKeystroke(f.id, 0, &keystroke) == 0);
+  CHECK(keystroke.virtual_key == uint16_t(VirtualKey::kXInputPadA));
+  CHECK((keystroke.flags & rex::input::X_INPUT_KEYSTROKE_KEYUP) != 0);
+  f.RequireNoKeystroke();
+  f.Key('E', true, true);
+  CHECK(f.State().gamepad.buttons == 0);
+  f.held['E'] = false;
+  f.Key('E', false);
+  f.held['E'] = true;
+  f.Key('E', true);
+  CHECK(f.State().gamepad.buttons == kX);
+}
+
+TEST_CASE("Setting a bind to the value it has does not drop held keys", "[input][mnk][rebind]") {
+  DriverFixture f;
+  f.held['E'] = true;
+  f.Key('E', true);
+  (void)f.State();
+  f.Set("keybind_a", "E");
+  CHECK(f.State().gamepad.buttons == rex::input::X_INPUT_GAMEPAD_A);
+}
+
+TEST_CASE("Binds can change while the driver is polled", "[input][mnk][rebind]") {
+  DriverFixture f;
+  std::atomic<bool> stop{false};
+  std::thread setter([&] {
+    // Long enough for the strings to be reallocated.
+    for (int i = 0; i < 20000; ++i) {
+      rex::cvar::SetFlagByName("keybind_a",
+                               i % 2 ? "Semicolon,Space,Backspace,Return,PageDown" : "E");
+    }
+    stop = true;
+  });
+  while (!stop) {
+    f.Key('W', true);
+    CHECK(f.State().gamepad.buttons == 0);
+    f.Key('W', false);
+  }
+  setter.join();
 }

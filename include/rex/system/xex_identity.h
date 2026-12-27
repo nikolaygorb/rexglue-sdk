@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include <rex/image_info.h>
@@ -53,19 +54,32 @@ PPCImageIdentity ReadXexImageIdentity(const XexModule& xex);
 enum class XexImageMatch {
   kNotRecorded,  ///< The generated code has no identity (generated before it was recorded)
   kMatch,
+  kCompatible,  ///< Another build, listed by the title as running the same code
   kMismatch,
 };
 
 /// The code matches when the page descriptor tables match. Title ID and media
 /// ID are not compared: another disc or region with the same code is fine.
+/// `compatible` holds the fingerprints of other builds the title accepts (see
+/// ReXApp::CompatibleXexFingerprints).
 constexpr XexImageMatch CompareXexImageIdentity(const PPCImageIdentity& expected,
-                                                const PPCImageIdentity& loaded) {
+                                                const PPCImageIdentity& loaded,
+                                                std::span<const uint64_t> compatible = {}) {
   if (!expected.fingerprint && !expected.page_count) {
     return XexImageMatch::kNotRecorded;
   }
-  return expected.fingerprint == loaded.fingerprint && expected.page_count == loaded.page_count
-             ? XexImageMatch::kMatch
-             : XexImageMatch::kMismatch;
+  if (expected.page_count != loaded.page_count) {
+    return XexImageMatch::kMismatch;
+  }
+  if (expected.fingerprint == loaded.fingerprint) {
+    return XexImageMatch::kMatch;
+  }
+  for (const uint64_t fingerprint : compatible) {
+    if (fingerprint == loaded.fingerprint) {
+      return XexImageMatch::kCompatible;
+    }
+  }
+  return XexImageMatch::kMismatch;
 }
 
 /// "title 4D5307D3, media ID 750FF1D9, fingerprint A360A2573C02F664 (317 pages)"

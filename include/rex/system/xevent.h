@@ -50,6 +50,10 @@ class XEvent : public XObject {
   void SyncFromGuest() override;
 
  private:
+  friend struct XEventTestAccess;
+  // Reads the pending host signal under the global region, restoring a
+  // consumed auto-reset signal before returning.
+  bool QueryHostSignal();
   // Writes the guest header's signal state (under global_critical_region_).
   void SetGuestSignalState(uint32_t signal_state);
 

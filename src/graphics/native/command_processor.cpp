@@ -495,6 +495,7 @@ bool NativeCommandProcessor::SetupContext() {
   shared_memory_->SetDeferredGpuWriteHandler(
       [this](uint32_t start, uint32_t length) { resolver_.FlushDeferredWrites(start, length); });
   pipeline_storage_.Initialize(shaders_, pipelines_);
+  pipeline_storage_.SetPasses({render_targets_.transfers(), resolver_.pass(), &composites_});
   memexport_readback_.Initialize(submitter_, *shared_memory_, readback_, *memory_);
   // Twin draw culling: occlusion queries and conditional rendering of its own
   // (not with temporal scene consumers, which keep their scene draws as is).
@@ -746,11 +747,32 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
                                                      std::function<void()> completion_callback) {
   // On the command processor thread (or with it paused), once set up.
   if (context_ready_) {
-    pipeline_storage_.Load(cache_root, title_id, blocking);
+    const ui::vulkan::VulkanDevice::Properties& properties = GetVulkanDevice()->properties();
+    PipelineStorage::Device device;
+    device.vendor_id = properties.vendorID;
+    device.device_id = properties.deviceID;
+    device.sample_rate_shading = properties.sampleRateShading;
+    device.depth_unorm24 = render_targets_.DepthVkFormat(xenos::DepthRenderTargetFormat::kD24S8);
+    device.depth_float24 = render_targets_.DepthVkFormat(xenos::DepthRenderTargetFormat::kD24FS8);
+    device.scale4 = render_targets_.scale4();
+    pipeline_storage_.Load(cache_root, title_id, device, blocking);
   }
   if (completion_callback) {
     completion_callback();
   }
+}
+
+void NativeCommandProcessor::PrepareShader(bool pixel, const uint32_t* ucode,
+                                           uint32_t dword_count) {
+  if (!pipeline_storage_.awaits_shaders()) {
+    return;
+  }
+  // The title may write a vertex declaration into it before it is looked at.
+  CallInThread([this, pixel, words = std::vector<uint32_t>(ucode, ucode + dword_count)] {
+    if (context_ready_) {
+      pipeline_storage_.PrepareShader(pixel, words);
+    }
+  });
 }
 
 Shader* NativeCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,

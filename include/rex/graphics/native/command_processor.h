@@ -68,6 +68,11 @@ class NativeCommandProcessor : public NullCommandProcessor {
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking,
                                std::function<void()> completion_callback = nullptr) override;
+  bool GetShaderStorageProgress(uint32_t& done, uint32_t& total) const override {
+    pipeline_storage_.GetProgress(done, total);
+    return true;
+  }
+  void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) override;
 
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                  uint32_t frontbuffer_height) override;

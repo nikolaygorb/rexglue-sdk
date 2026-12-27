@@ -16,6 +16,10 @@
 #include <vector>
 
 #include <rex/thread.h>
+#include <rex/platform.h>
+#if REX_PLATFORM_LINUX
+#include <sys/prctl.h>
+#endif
 
 namespace {
 
@@ -85,6 +89,28 @@ TEST_CASE("Pulse with nobody waiting does nothing", "[thread]") {
   auto manual = Event::CreateManualResetEvent(false);
   manual->Pulse();
   CHECK(rex::thread::Wait(manual.get(), false, 0ms) == WaitResult::kTimeout);
+}
+
+TEST_CASE("Zero timeout polls do not wait for timer slack", "[thread]") {
+  auto event = Event::CreateAutoResetEvent(false);
+#if REX_PLATFORM_LINUX
+  // Linux used to round an already-expired condition-variable deadline up
+  // by the thread's timer slack. Raise it so the regression is observable.
+  struct RestoreSlack {
+    int old = prctl(PR_GET_TIMERSLACK);
+    ~RestoreSlack() { if (old > 0) prctl(PR_SET_TIMERSLACK, static_cast<unsigned long>(old)); }
+  } slack;
+  REQUIRE(slack.old > 0);
+  REQUIRE(prctl(PR_SET_TIMERSLACK, 10000000UL) == 0);
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 64; ++i) {
+    REQUIRE(rex::thread::Wait(event.get(), false, 0ms) == WaitResult::kTimeout);
+  }
+  CHECK(std::chrono::steady_clock::now() - start < 300ms);
+#endif
+  event->Set();
+  CHECK(rex::thread::Wait(event.get(), false, 0ms) == WaitResult::kSuccess);
+  CHECK(rex::thread::Wait(event.get(), false, 0ms) == WaitResult::kTimeout);
 }
 
 TEST_CASE("Set and Reset in a row release a thread waiting on a manual-reset event", "[thread]") {

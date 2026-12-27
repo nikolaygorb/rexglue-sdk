@@ -9,6 +9,8 @@
 #include <rex/logging.h>
 #include <rex/system/util/object_table.h>
 #include <rex/system/xobject.h>
+#include <rex/system/xenumerator.h>
+#include <rex/kernel/xam/private.h>
 
 #include <atomic>
 #include <thread>
@@ -75,6 +77,40 @@ TEST_CASE("OBJ_OPENIF opens an independent slot and preserves collision semantic
   CHECK(table.ReleaseHandle(third) == X_STATUS_SUCCESS);
   CHECK(table.OpenNamedHandle("NamedObject", XObject::Type::Undefined, true, &opened) ==
         X_STATUS_OBJECT_NAME_NOT_FOUND);
+}
+
+TEST_CASE("Kernel object names accept legacy guest ANSI bytes", "[kernel][object_table]") {
+  InitTestLogging();
+  ObjectTable table;
+  auto object = object_ref<TestObject>(new TestObject());
+  object->set_name("Caf\xE9");
+  X_HANDLE handle = 0, found = 0;
+  REQUIRE(table.AddHandle(object.get(), &handle) == X_STATUS_SUCCESS);
+  REQUIRE(table.AddNameMapping(object->name(), handle) == X_STATUS_SUCCESS);
+  CHECK(table.AddNameMapping("CAF\xC3\xA9", handle) == X_STATUS_OBJECT_NAME_COLLISION);
+  REQUIRE(table.GetObjectByName("CAF\xC3\xA9", &found) == X_STATUS_SUCCESS);
+  CHECK(found == handle);
+  REQUIRE(table.ReleaseHandle(found) == X_STATUS_SUCCESS);
+  REQUIRE(table.ReleaseHandle(handle) == X_STATUS_SUCCESS);
+  CHECK(table.GetObjectByName("Caf\xE9", &found) == X_STATUS_OBJECT_NAME_NOT_FOUND);
+}
+
+TEST_CASE("Private enumerator lookup returns Win32 status and retains the handle", "[kernel]") {
+  InitTestLogging();
+  ObjectTable table;
+  rex::be<uint32_t> body = 0xDEADBEEF;
+  using rex::kernel::xam::GetPrivateEnumStructureFromHandle;
+  CHECK(GetPrivateEnumStructureFromHandle(table, 0, &body) == X_ERROR_INVALID_HANDLE);
+  CHECK(uint32_t(body) == 0xDEADBEEF);
+  auto enumerator = object_ref<XStaticUntypedEnumerator>(new XStaticUntypedEnumerator(nullptr, 1, 4));
+  X_HANDLE handle = 0;
+  REQUIRE(table.AddHandle(enumerator.get(), &handle) == X_STATUS_SUCCESS);
+  CHECK(GetPrivateEnumStructureFromHandle(table, handle, &body) == X_ERROR_SUCCESS);
+  CHECK(uint32_t(body) == 0);
+  REQUIRE(table.ReleaseHandle(handle) == X_STATUS_SUCCESS);
+  CHECK(table.LookupObject<XEnumerator>(handle));
+  REQUIRE(table.ReleaseHandle(handle) == X_STATUS_SUCCESS);
+  CHECK_FALSE(table.LookupObject<XEnumerator>(handle));
 }
 
 // Reset destructor count before each test

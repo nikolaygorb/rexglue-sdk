@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <thread>
 
@@ -51,6 +52,7 @@ namespace ui {
 class AchievementNotificationDialog;
 class ConsoleDialog;
 class SettingsDialog;
+struct ShaderCompileScreenState;
 }  // namespace ui
 
 /// Base class for recompiled Xbox 360 applications.
@@ -61,7 +63,8 @@ class SettingsDialog;
 ///   SetupPresentation -> window, graphics presentation, ImGui drawer
 ///   OnFinalizePaths   -> hook for wizard-driven path resolution (sync or async)
 ///   ConstructRuntime  -> Runtime, guest GPU init, XEX load, rexcrt heap
-///   LaunchModule      -> shader cache, PrepareModuleLaunch, background wait
+///   LaunchModule      -> shader cache, PrepareModuleLaunch, background wait for the stored
+///                        shaders (ui_shader_compile_screen), then for the title
 ///
 /// Each phase is a protected virtual; consumers override selectively without
 /// re-implementing the whole flow.
@@ -101,6 +104,13 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
 
   /// Called before Runtime::LoadXexImage(). Override to modify xex image.
   virtual void OnLoadXexImage(std::string& xex_image) {}
+
+  /// Fingerprints of other default.xex builds known to run on this recompiled
+  /// code, such as a translation that changes a few bytes: they start without
+  /// the mismatch warning, which prints the fingerprint to list here. Only for
+  /// builds whose code was compared; every other build still warns, and so does
+  /// a listed one with another page count (the function table follows the image).
+  virtual std::span<const uint64_t> CompatibleXexFingerprints() const { return {}; }
 
   /// Called after runtime is fully initialized, before window creation.
   virtual void OnPostSetup() {}
@@ -319,6 +329,12 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   std::unique_ptr<ui::Window> window_;
   std::thread module_thread_;
   std::atomic<bool> shutting_down_{false};
+  // Holds the title's start until its stored shaders are made, on the module
+  // thread, with a screen when it lasts. False when the app is closing.
+  bool WaitForStoredShaders(const std::shared_ptr<ui::ShaderCompileScreenState>& state);
+  std::shared_ptr<ui::ShaderCompileScreenState> shader_compile_state_;
+  std::unique_ptr<ui::ImGuiDialog> shader_compile_screen_;
+  ImFont* shader_compile_font_ = nullptr;
   std::unique_ptr<ui::ImmediateDrawer> immediate_drawer_;
   std::unique_ptr<ui::ImGuiDrawer> imgui_drawer_;
 

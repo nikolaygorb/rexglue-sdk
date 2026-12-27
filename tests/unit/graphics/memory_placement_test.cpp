@@ -244,17 +244,20 @@ TEST_CASE("A session on a Vega APU stays within the carve-out", "[graphics][memo
 
 TEST_CASE("Submissions are split by draw count on integrated GPUs",
           "[graphics][submission_watch]") {
-  CHECK(w::DrawLimit(-1, true) == 1000);
-  CHECK(w::DrawLimit(-1, false) == 0);
-  CHECK(w::DrawLimit(0, true) == 0);
-  CHECK(w::DrawLimit(250, false) == 250);
+  CHECK(w::DrawLimit(-1, true, true) == 100);
+  CHECK(w::DrawLimit(-1, true, false) == 1000);
+  CHECK(w::DrawLimit(-1, false, true) == 0);
+  CHECK(w::DrawLimit(-1, false, false) == 0);
+  CHECK(w::DrawLimit(0, true, true) == 0);
+  CHECK(w::DrawLimit(250, false, true) == 250);
+  CHECK(w::DrawLimit(1000, true, true) == 1000);
   CHECK_FALSE(w::ShouldSplit(999, 1000));
   CHECK(w::ShouldSplit(1000, 1000));
   CHECK_FALSE(w::ShouldSplit(100000, 0));
   // A 5500-draw frame reaches the GPU in six parts.
   uint32_t in_submission = 0, submissions = 1;
   for (int draw = 0; draw < 5500; ++draw) {
-    if (w::ShouldSplit(in_submission, w::DrawLimit(-1, true))) {
+    if (w::ShouldSplit(in_submission, w::DrawLimit(-1, true, false))) {
       ++submissions;
       in_submission = 0;
     }

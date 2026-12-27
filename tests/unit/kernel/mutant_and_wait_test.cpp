@@ -19,12 +19,20 @@
 
 #include <rex/kernel/xboxkrnl/wait_rules.h>
 #include <rex/system/mutant_ownership.h>
+#include <rex/system/xobject.h>
+#include <rex/system/xevent.h>
 #include <rex/system/xtypes.h>
 
 using rex::X_STATUS;  // The X_STATUS_ macros name it unqualified.
 using rex::kernel::xboxkrnl::kMaximumWaitObjects;
 using rex::kernel::xboxkrnl::WaitAllNamesAnObjectTwice;
 using rex::system::MutantOwnership;
+
+namespace rex::system {
+struct XEventTestAccess {
+  static bool HostSignalMirror(const XEvent& event) { return event.host_signaled_; }
+};
+}  // namespace rex::system
 
 namespace {
 // Two threads, as the mutant sees them: only their addresses (writable, so
@@ -92,4 +100,75 @@ TEST_CASE("A wait for all compares the objects, not their references", "[kernel]
 TEST_CASE("Multi-object wait limits and status", "[kernel][wait]") {
   CHECK(kMaximumWaitObjects == 64);
   CHECK(X_STATUS_INVALID_PARAMETER_MIX == X_STATUS(0xC0000030));
+}
+
+namespace {
+// Models an in-place write to the guest dispatch header with a real host
+// wait handle. XObject must synchronize it on both handle wait entry points.
+class GuestSignalObject final : public rex::system::XObject {
+ public:
+  GuestSignalObject() : XObject(Type::Event) {}
+  bool guest_signaled = false;
+  unsigned syncs = 0;
+
+ protected:
+  rex::thread::WaitHandle* GetWaitHandle() override { return event_.get(); }
+  void SyncFromGuest() override {
+    ++syncs;
+    if (guest_signaled) {
+      event_->Set();
+    } else {
+      event_->Reset();
+    }
+  }
+
+ private:
+  std::unique_ptr<rex::thread::Event> event_ = rex::thread::Event::CreateManualResetEvent(false);
+};
+}  // namespace
+
+TEST_CASE("Guest dispatch state is synchronized before waits by handle", "[kernel][wait]") {
+  using rex::system::XObject;
+  GuestSignalObject first, second;
+  uint64_t timeout = 0;
+  first.guest_signaled = true;
+  CHECK(first.Wait(0, 0, 0, &timeout) == X_STATUS_SUCCESS);
+  first.guest_signaled = false;
+  CHECK(first.Wait(0, 0, 0, &timeout) == X_STATUS_TIMEOUT);
+  second.guest_signaled = true;
+  XObject* objects[] = {&first, &second};
+  CHECK(XObject::WaitMultiple(2, objects, 1, 0, 0, 0, &timeout) == X_STATUS(1));
+  first.guest_signaled = true;
+  CHECK(XObject::WaitMultiple(2, objects, 0, 0, 0, 0, &timeout) == X_STATUS_SUCCESS);
+  CHECK(first.syncs == 4);
+  CHECK(second.syncs == 2);
+  first.guest_signaled = false;
+  second.guest_signaled = true;
+  CHECK(XObject::SignalAndWait(&first, &second, 0, 0, 0, &timeout) == X_STATUS_SUCCESS);
+  CHECK(first.syncs == 5);
+  CHECK(second.syncs == 3);
+}
+
+TEST_CASE("A late auto-reset wait callback preserves a newer signal", "[kernel][wait]") {
+  struct TestEvent : rex::system::XEvent {
+    TestEvent() : XEvent(nullptr) {}
+    using XEvent::WaitCallback;
+    using XEvent::GetWaitHandle;
+  } event;
+  rex::system::X_DISPATCH_HEADER header{};
+  header.type = 1;
+  event.InitializeNative(&header, &header);
+  event.Set(0, false);
+  REQUIRE(rex::thread::Wait(event.GetWaitHandle(), false, std::chrono::milliseconds(0)) ==
+          rex::thread::WaitResult::kSuccess);
+  event.Set(0, false);
+  event.WaitCallback();
+  CHECK(rex::system::XEventTestAccess::HostSignalMirror(event));
+  uint32_t state = 0;
+  event.Query(nullptr, &state);
+  CHECK(state == 1);
+  REQUIRE(rex::thread::Wait(event.GetWaitHandle(), false, std::chrono::milliseconds(0)) ==
+          rex::thread::WaitResult::kSuccess);
+  event.WaitCallback();
+  CHECK_FALSE(rex::system::XEventTestAccess::HostSignalMirror(event));
 }

@@ -166,6 +166,9 @@ struct kPacketInfo {
   uint32_t current_frame_size_ = 0;
   // First frame starting at or after the requested offset.
   uint32_t current_frame_offset_ = 0;
+  // The requested offset is right after the packet's last frame, at the marker
+  // (0x7FFF) or the zero padding that ends the packet, not at a frame.
+  bool ends_at_offset_ = false;
 
   bool isLastFrameInPacket() const {
     return frame_count_ == 0 || current_frame_ == frame_count_ - 1;
@@ -269,6 +272,10 @@ class XmaContext {
   uint32_t GetNextPacketReadOffset(XMA_CONTEXT_DATA* data, uint32_t next_packet_index,
                                    uint32_t current_input_packet_count);
   uint8_t* GetCurrentInputBuffer(XMA_CONTEXT_DATA* data);
+  // Moves the read offset to the first frame of the packet at next_packet_index,
+  // in the next input buffer if it lies past the current one.
+  void AdvanceToPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet_index,
+                       uint32_t current_input_packet_count);
 
   void Decode(XMA_CONTEXT_DATA* data);
   void EmitCarry(const XMA_CONTEXT_DATA* data, const uint8_t* head);

@@ -21,6 +21,7 @@
 #include <rex/audio/downmix.h>
 #include <rex/audio/flags.h>
 #include <rex/audio/sdl/sdl_audio_driver.h>
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -50,7 +51,7 @@ REXCVAR_DEFINE_STRING(audio_output_channels, "auto", "Audio",
 
 REXCVAR_DEFINE_BOOL(audio_channel_meter_log, false, "Audio",
                     "Log guest 5.1 and actual converted output RMS/peak dBFS about every 100 ms, "
-                    "after gain and limiting, before audio_mute. Diagnostics only; default off");
+                    "after gain and limiting, before muting. Diagnostics only; default off");
 
 namespace rex::audio::sdl {
 
@@ -67,7 +68,7 @@ void LogChannelMeter(const ChannelMeter& meter, uint32_t frequency, bool muted) 
   }
   REXAPU_INFO(
       "audio_meter: {:.2f} ms | guest FL FR FC LFE BL BR: RMS [{}], peak [{}] dBFS | "
-      "output {} ch: RMS [{}], peak [{}] dBFS (before mute; audio_mute {})",
+      "output {} ch: RMS [{}], peak [{}] dBFS (before mute; muted {})",
       double(meter.samples()) * 1000.0 / frequency, guest_rms, guest_peak, meter.output_channels(),
       output_rms, output_peak, muted);
 }
@@ -243,6 +244,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     REXAPU_ERROR("SDLAudioDriver::SDLCallback called with nullptr.");
     return;
   }
+  // The actual stream is stable for the duration of this callback, including
+  // fallback device switches. Update only on a change of guest time scalar.
+  const float ratio = AudioFrequencyRatio(rex::chrono::Clock::guest_time_scalar());
+  if (SDL_GetAudioStreamFrequencyRatio(stream) != ratio) {
+    SDL_SetAudioStreamFrequencyRatio(stream, ratio);
+  }
   const auto driver = static_cast<SDLAudioDriver*>(userdata);
   const int sample_count =
       static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
@@ -275,7 +282,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       if (driver->health_played_) {
         AudioHealth::Get().AddSilentFrame(++driver->health_silent_run_);
       }
-      std::memset(data, 0, len);
+      driver->gap_ramp_.Silence(std::span(data, sample_count), driver->sdl_device_channels_,
+                                IsOutputMuted());
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
         break;
@@ -287,7 +295,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       driver->health_played_ = true;
       driver->health_silent_run_ = 0;
       AudioHealth::Get().AddQueuedFrame(static_cast<uint32_t>(driver->frames_queued_.size()));
-      const bool muted = REXCVAR_GET(audio_mute);
+      const bool muted = IsOutputMuted();
       if (!muted || meter_enabled) {
         switch (driver->sdl_device_channels_) {
           case 2:
@@ -318,9 +326,13 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       }
       if (muted)
         std::memset(data, 0, len);
+      driver->gap_ramp_.Audio(std::span(data, sample_count), driver->sdl_device_channels_, muted);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
         driver->frames_unused_.push(buffer);
+        // The frame was discarded, so its queue slot is free even when SDL
+        // refused it. Losing this credit can eventually stall the mixer.
+        driver->semaphore_->Release(1, nullptr);
         break;
       }
       driver->frames_unused_.push(buffer);

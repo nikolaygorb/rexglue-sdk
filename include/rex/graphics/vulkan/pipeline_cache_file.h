@@ -47,6 +47,30 @@ std::vector<uint8_t> ReadPipelineCacheFile(const std::filesystem::path& path);
 // while writing leaves the previous file.
 bool WritePipelineCacheFile(const std::filesystem::path& path, const std::vector<uint8_t>& data);
 
+// What a cache file holds besides the driver's data, in a trailer after it (the
+// driver's data has no place for it).
+struct PipelineCacheFileTag {
+  // The version of the generated code the pipelines were made from. A
+  // VkPipelineCache never forgets, so one of older code would only grow.
+  uint32_t code_version = 0;
+  // The size of the data after the session that started it empty; 0: unknown.
+  uint64_t base_size = 0;
+};
+
+// The driver's data without the trailer, and the trailer. Empty when the file
+// is missing or has no whole trailer.
+std::vector<uint8_t> ReadTaggedPipelineCacheFile(const std::filesystem::path& path,
+                                                 PipelineCacheFileTag& tag_out);
+// As WritePipelineCacheFile.
+bool WriteTaggedPipelineCacheFile(const std::filesystem::path& path,
+                                  const std::vector<uint8_t>& data,
+                                  const PipelineCacheFileTag& tag);
+
+// Whether a cache should be started again empty: over the limit (0: none), and
+// at least twice what it was when last started empty, so that a title that
+// needs more than the limit isn't compiled from nothing at every start.
+bool IsPipelineCacheOversized(uint64_t size, uint64_t base_size, uint64_t limit);
+
 // Why this data can't initialize a cache on the device with these identifiers
 // (from its VkPipelineCacheHeaderVersionOne), nullptr when it can. A driver
 // ignores a foreign cache by itself, and some crashed on one instead, so the

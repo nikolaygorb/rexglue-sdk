@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rex/audio/conversion.h>
+#include <rex/audio/gap_ramp.h>
 
 namespace {
 
@@ -39,6 +40,44 @@ std::vector<float> GuestMix(const std::vector<std::vector<float>>& channels) {
 }
 
 }  // namespace
+
+TEST_CASE("Audio gap boundaries ramp once and uninterrupted audio is unchanged", "[audio]") {
+  for (size_t channels : {2u, 6u}) {
+    rex::audio::GapRamp ramp;
+    std::vector<float> frame(256 * channels, 0.75f);
+    const auto original = frame;
+    ramp.Audio(frame, channels);
+    CHECK(frame == original);
+    ramp.Audio(frame, channels);
+    CHECK(frame == original);
+    ramp.Silence(frame, channels);
+    CHECK(frame.front() > 0.0f);
+    CHECK(frame.front() < 0.75f);
+    CHECK(frame[48 * channels] == 0.0f);
+    ramp.Silence(frame, channels);
+    CHECK(std::all_of(frame.begin(), frame.end(), [](float v) { return v == 0.0f; }));
+    frame = original;
+    ramp.Audio(frame, channels);
+    CHECK(frame.front() > 0.0f);
+    CHECK(frame.front() < 0.75f);
+    CHECK(frame[48 * channels] == 0.75f);
+    frame = original;
+    ramp.Audio(frame, channels);
+    CHECK(frame == original);
+    ramp.Silence(frame, channels, true);
+    CHECK(std::all_of(frame.begin(), frame.end(), [](float v) { return v == 0.0f; }));
+  }
+}
+
+TEST_CASE("SDL audio frequency follows a valid guest time scalar", "[audio]") {
+  using rex::audio::AudioFrequencyRatio;
+  CHECK(AudioFrequencyRatio(1.0) == 1.0f);
+  CHECK(AudioFrequencyRatio(0.5) == 0.5f);
+  CHECK(AudioFrequencyRatio(2.0) == 2.0f);
+  CHECK(AudioFrequencyRatio(0.0) == 1.0f);
+  CHECK(AudioFrequencyRatio(std::numeric_limits<double>::quiet_NaN()) == 1.0f);
+  CHECK(AudioFrequencyRatio(200) == 100.0f);
+}
 
 TEST_CASE("The stereo fold plays a non-finite mix as silence", "[audio]") {
   const std::vector<float> silent(4, 0.0f);

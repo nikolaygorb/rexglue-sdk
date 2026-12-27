@@ -292,9 +292,9 @@ void SDLInputDriver::DetachFromWindow() {
   });
 }
 
-void SDLInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {}
+void SDLInputDriver::OnLostFocus(rex::ui::UISetupEvent&) { DiscardPendingState(); }
 
-void SDLInputDriver::OnGotFocus(rex::ui::UISetupEvent&) {}
+void SDLInputDriver::OnGotFocus(rex::ui::UISetupEvent&) { DiscardPendingState(); }
 
 void SDLInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
   // Polling can start before the window exists and the subsystems are up.
@@ -345,6 +345,21 @@ X_RESULT SDLInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
 }
 
 X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+  return ReadDeviceState(id, out_state, false);
+}
+
+X_RESULT SDLInputDriver::GetDeviceStateForUI(DeviceId id, X_INPUT_STATE* out_state) {
+  return ReadDeviceState(id, out_state, true);
+}
+
+void SDLInputDriver::DiscardPendingState() {
+  auto guard = DrainAndLock();
+  for (auto& controller : controllers_) {
+    controller.taps.Clear();
+  }
+}
+
+X_RESULT SDLInputDriver::ReadDeviceState(DeviceId id, X_INPUT_STATE* out_state, bool for_ui) {
   assert(sdl_events_initialized_ && SDL_Gamepad_initialized_);
 
   auto is_active = this->is_active();
@@ -363,12 +378,19 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   // Make sure packet_number is only incremented by 1, even if there have been
   // multiple updates between GetState calls. Also track `is_active` to
   // increment the packet number if it changed.
-  if ((is_active != controller->is_active) || (is_active && controller->state_changed)) {
+  if (!is_active) {
+    controller->taps.Clear();
+  }
+  const uint16_t buttons = is_active ? controller->taps.Read(controller->state.gamepad.buttons, for_ui) : 0;
+  if (!for_ui && ((is_active != controller->is_active) || (is_active && controller->state_changed) ||
+                  buttons != controller->last_guest_buttons)) {
     controller->state.packet_number++;
     controller->is_active = is_active;
     controller->state_changed = false;
+    controller->last_guest_buttons = buttons;
   }
   std::memcpy(out_state, &controller->state, sizeof(*out_state));
+  out_state->gamepad.buttons = buttons;
   if (!is_active) {
     // Simulate an "untouched" controller. When we become active again the
     // pressed buttons aren't lost and will be visible again.
@@ -866,6 +888,7 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
     if (xbutton == X_INPUT_GAMEPAD_GUIDE && !REXCVAR_GET(guide_button)) {
       return;
     }
+    controller.taps.Press(static_cast<uint16_t>(xbutton & ~xbuttons));
     xbuttons |= xbutton;
   } else {
     xbuttons &= ~xbutton;

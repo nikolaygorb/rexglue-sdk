@@ -13,6 +13,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <atomic>
+#include <mutex>
 
 #include <rex/filesystem/device.h>
 #include <rex/kernel/xboxkrnl/ob.h>
@@ -286,6 +287,14 @@ static void WriteIoStatus(X_IO_STATUS_BLOCK* status_block, X_STATUS status, uint
   status_block->status = status;
 }
 
+// Held by a posted completion from its status block write to its last signal,
+// and by a new request while it clears its event and the handle's wait state. A
+// caller that sees the status can issue its next request at once: a signal
+// arriving after that would end the wait of the new request before its data is
+// there (xenia-edge b5d0e98bb). Never held while a read runs or guest code may
+// run.
+static std::mutex completion_signal_mutex;
+
 // A read on an asynchronous handle that does not complete inline is told
 // STATUS_PENDING and finishes on the file I/O worker, which writes the status
 // block, queues the APC and signals the event and completion ports (xenia-edge
@@ -304,12 +313,22 @@ static X_STATUS CompleteRead(object_ref<XFile> file, object_ref<XEvent> ev, uint
     if (!posted && XFAILED(status)) {
       return status;
     }
+    std::unique_lock<std::mutex> signal_lock(completion_signal_mutex, std::defer_lock);
+    if (posted) {
+      signal_lock.lock();
+    }
     if (status_block) {
       WriteIoStatus(status_block, status, bytes_read);
     }
-    // A caller told PENDING always gets its APC, as on NT.
+    // A caller told PENDING always gets its APC, as on NT. Before the signals,
+    // so a kernel APC still runs before the wait they end returns. The worker
+    // only queues it; on the caller's own thread it can run right here, so an
+    // inline completion takes the lock after it.
     if (QueuesApc(apc_routine, apc_context)) {
       QueueIoApc(thread.get(), apc_routine, apc_context, status_block_address);
+    }
+    if (!posted) {
+      signal_lock.lock();
     }
     file->NotifyCompletion(status, bytes_read, apc_context);
     if (ev) {
@@ -318,10 +337,13 @@ static X_STATUS CompleteRead(object_ref<XFile> file, object_ref<XEvent> ev, uint
     return status;
   };
   if (file->CompletesAsync(length, byte_offset)) {
-    if (ev) {
-      ev->Reset();
+    {
+      std::lock_guard<std::mutex> signal_lock(completion_signal_mutex);
+      if (ev) {
+        ev->Reset();
+      }
+      file->BeginAsyncIo();
     }
-    file->BeginAsyncIo();
     // The status block keeps what the caller left there until the request
     // completes (xenia-edge f2da83314).
     if (thread) {
@@ -489,6 +511,8 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
   }
 
   if (ev && signal_event) {
+    // After the signals of a read whose status the caller has already seen.
+    std::lock_guard<std::mutex> signal_lock(completion_signal_mutex);
     ev->Set(0, false);
   }
 
@@ -535,6 +559,7 @@ u32 NtWriteFileGather_entry(u32 file_handle, u32 event_handle, u32 apc_routine,
       apc_queued = true;
     }
     if (ev) {
+      std::lock_guard<std::mutex> signal_lock(completion_signal_mutex);
       ev->Set(0, false);
     }
   } else if (io_status_block) {

@@ -611,11 +611,21 @@ void SpirvShaderTranslator::ProcessAluInstruction(const ParsedAluInstruction& in
   spv::Id vector_result = ProcessVectorAluOperation(instr, memexport_eM_potentially_written_before,
                                                     predicate_written_vector);
 
+  // The predicate of the vector operation is kept if both write it.
+  spv::Id vector_predicate = spv::NoResult;
+  if (instr.BothOperationsWritePredicate()) {
+    EnsureBuildPointAvailable();
+    vector_predicate = builder_->createLoad(var_main_predicate_, spv::NoPrecision);
+  }
   bool predicate_written_scalar = false;
   alu_op_result_rounding_sensitive_ =
       shader.IsAluScalarResultRoundingSensitive(instruction_address);
   spv::Id scalar_result = ProcessScalarAluOperation(instr, memexport_eM_potentially_written_before,
                                                     predicate_written_scalar);
+  if (vector_predicate != spv::NoResult) {
+    EnsureBuildPointAvailable();
+    builder_->createStore(vector_predicate, var_main_predicate_);
+  }
   const bool store_scalar = scalar_result != spv::NoResult || instr.scalar_result.is_clamped;
   if (scalar_result == spv::NoResult &&
       (store_scalar || instr.scalar_result.GetUsedWriteMask())) {
@@ -1004,8 +1014,15 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
       }
       uint32_t different = component_mask & ~instr.vector_operands[0].GetIdenticalComponents(
                                                 instr.vector_operands[1]);
+      // Summed from the last component down, ((w + z) + y) + x and
+      // (c + y) + x, as the console does (edge d8572d792): the first addition is
+      // symmetric, so a depth prepass whose position swaps Z and W still gives
+      // the same bits. ShaderInterpreter and the DXBC translator must match.
       spv::Id result = spv::NoResult;
-      for (uint32_t i = 0; i < component_count; ++i) {
+      if (instr.vector_opcode == ucode::AluVectorOpcode::kDp2Add) {
+        result = GetOperandComponents(operand_storage[2], instr.vector_operands[2], 0b0001);
+      }
+      for (uint32_t i = component_count; i-- > 0;) {
         spv::Id operand_components[2];
         for (unsigned int j = 0; j < 2; ++j) {
           operand_components[j] = builder_->createCompositeExtract(operands[j], type_float_, i);
@@ -1018,16 +1035,9 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
               product, GetAbsoluteOperand(operand_components[0], instr.vector_operands[0]),
               GetAbsoluteOperand(operand_components[1], instr.vector_operands[1]));
         }
-        if (!i) {
-          result = product;
-          continue;
-        }
-        result = builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, result, product);
-      }
-      if (instr.vector_opcode == ucode::AluVectorOpcode::kDp2Add) {
-        result = builder_->createNoContractionBinOp(
-            spv::OpFAdd, type_float_, result,
-            GetOperandComponents(operand_storage[2], instr.vector_operands[2], 0b0001));
+        result = result != spv::NoResult
+                     ? builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, result, product)
+                     : product;
       }
       return result;
     }

@@ -62,4 +62,12 @@ SurroundMix GetSurroundMix();
 void SetOutputGain(float linear);
 float GetOutputGain();
 
+/// Whether the game's window has the keyboard focus, for audio_mute_unfocused.
+/// True until told otherwise. ReXApp calls it from the title's executable.
+void SetOutputWindowFocused(bool focused);
+
+/// audio_mute, or audio_mute_unfocused while the window has no focus. Frames
+/// are still taken at the device's pace, so the game's timing doesn't change.
+bool IsOutputMuted();
+
 }  // namespace rex::audio

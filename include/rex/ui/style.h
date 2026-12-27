@@ -74,6 +74,16 @@ struct ShaderCompileStyle {
   float bottom_margin = 0.05f;
 };
 
+/// The screen shown while the stored shaders are made before the title starts. A title may
+/// translate label; the count, "(k/m)", follows it.
+struct ShaderCompileScreenStyle {
+  const char* label = "Shader compilation...";
+  ImVec4 background{0.00f, 0.00f, 0.00f, 1.00f};
+  ImVec4 text{1.00f, 1.00f, 1.00f, 1.00f};
+  ImVec4 bar{1.00f, 1.00f, 1.00f, 1.00f};
+  ImVec4 bar_background{0.13f, 0.13f, 0.13f, 1.00f};
+};
+
 struct SettingsStyle {
   ImVec4 warning{1.00f, 0.80f, 0.20f, 1.00f};
   /// Cvar lifecycle badges: [live], [restart], [init-only].
@@ -90,6 +100,7 @@ struct Style {
   DebugOverlayStyle debug;
   SettingsStyle settings;
   ShaderCompileStyle shader_compile;
+  ShaderCompileScreenStyle shader_compile_screen;
 };
 
 }  // namespace rex::ui

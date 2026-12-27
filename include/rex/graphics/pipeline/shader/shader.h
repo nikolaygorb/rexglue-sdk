@@ -11,10 +11,12 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include <rex/graphics/format/ucode.h>
+#include <rex/graphics/pipeline/texture/point_fetch.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/math.h>
@@ -533,6 +536,29 @@ struct ParsedTextureFetchInstruction {
             attributes.aniso_filter == xenos::AnisoFilter::kUseFetchConst);
   }
 
+  // For a fetch with point filters in the instruction itself, the bits of
+  // texture_integer_scale_bits (point_fetch.h) that must all be set for it to
+  // return a single texel, 0 if it always does. None if the filters are the
+  // fetch constant's (then see bit 26 there). Layers of 3D and stacked textures
+  // have filters of their own.
+  std::optional<uint32_t> GetInstructionPointScaleBits(bool use_computed_lod) const {
+    if (dimension == xenos::FetchOpDimension::k3DOrStacked ||
+        attributes.mag_filter != xenos::TextureFilter::kPoint ||
+        attributes.min_filter != xenos::TextureFilter::kPoint ||
+        !AllowsPointSampling(use_computed_lod)) {
+      return std::nullopt;
+    }
+    uint32_t bits = 0;
+    // The sampler of a fetch without a computed LOD is never anisotropic.
+    if (use_computed_lod && attributes.aniso_filter == xenos::AnisoFilter::kUseFetchConst) {
+      bits |= texture_util::kScaleBitsNoAnisotropy;
+    }
+    if (attributes.mip_filter == xenos::TextureFilter::kUseFetchConst) {
+      bits |= texture_util::kScaleBitsNoMipBlend;
+    }
+    return bits;
+  }
+
   // Whether a tfetch snaps its coordinates to the texel center instead of
   // adding kTextureCoordEpsilon. Only point sampled 2D fetches with normalized
   // coordinates snap. The fetch constant side is bit 26 in GetIntegerScaleBits.
@@ -620,6 +646,11 @@ struct ParsedAluInstruction {
   // For translation (not disassembly) - whether this instruction has totally no
   // effect.
   bool IsNop() const;
+
+  // Whether the vector and the scalar operation both write the predicate. After
+  // the instruction, the predicate is the one of the vector operation
+  // (console-tested in rexglue db2de673).
+  bool BothOperationsWritePredicate() const;
 
   // If this is a "normal" eA write recognized by Xenia (MAD with a stream
   // constant), returns the index of the stream float constant, otherwise
@@ -896,6 +927,11 @@ class Shader {
 
   // All texture bindings used in the shader.
   const std::vector<TextureBinding>& texture_bindings() const { return texture_bindings_; }
+
+  // The part of the X and Y offsets of the shader's fetches of the texture that
+  // moves the whole image, such as to line the texels up with the pixels, rather
+  // than spaces the samples of a filter.
+  std::array<float, 2> GetTextureAlignmentOffset(uint32_t fetch_constant) const;
 
   // Bitmaps of all constant registers accessed by the shader.
   const ConstantRegisterMap& constant_register_map() const { return constant_register_map_; }

@@ -71,16 +71,21 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
     *out_type = manual_reset_ ? 0x00 : 0x01;
   }
   if (out_state) {
-    // Query the live host event, not the stale guest header
-    auto result = rex::thread::Wait(event_.get(), false, std::chrono::milliseconds(0));
-    if (result == rex::thread::WaitResult::kSuccess) {
-      *out_state = 1;
-      // Re-signal since we consumed the signal by waiting
-      event_->Set();
-    } else {
-      *out_state = 0;
-    }
+    auto global_lock = global_critical_region_.Acquire();
+    SyncFromGuest();
+    *out_state = QueryHostSignal() ? 1 : 0;
   }
+}
+
+bool XEvent::QueryHostSignal() {
+  if (rex::thread::Wait(event_.get(), false, std::chrono::milliseconds(0)) !=
+      rex::thread::WaitResult::kSuccess) {
+    return false;
+  }
+  if (!manual_reset_) {
+    event_->Set();
+  }
+  return true;
 }
 
 void XEvent::SetGuestSignalState(uint32_t signal_state) {
@@ -129,7 +134,10 @@ void XEvent::WaitCallback() {
   // An auto-reset event clears on a successful wait; a manual one stays set.
   if (!manual_reset_) {
     auto global_lock = global_critical_region_.Acquire();
-    SetGuestSignalState(0);
+    SyncFromGuest();
+    // Another Set may already have left a signal for the next waiter since
+    // this wait was satisfied. Keep that signal in the guest header too.
+    SetGuestSignalState(QueryHostSignal() ? 1 : 0);
   }
 }
 
@@ -193,6 +201,7 @@ object_ref<XEvent> XEvent::Restore(KernelState* kernel_state, stream::ByteStream
   if (signaled) {
     evt->event_->Set();
   }
+  evt->host_signaled_ = signaled;
 
   return object_ref<XEvent>(evt);
 }

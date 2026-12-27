@@ -179,6 +179,9 @@ struct BindEntry {
 };
 
 static std::mutex g_binds_mutex;
+/* Guards every current_key: its cvar is set from other threads. Taken last;
+   g_binds_mutex can't do it, it is held while the cvar is registered. */
+static std::mutex g_bind_keys_mutex;
 static std::deque<BindEntry> g_binds;
 
 void RegisterBind(std::string_view name, std::string_view default_key, std::string_view description,
@@ -202,10 +205,14 @@ void RegisterBind(std::string_view name, std::string_view default_key, std::stri
       .category = "Input/Keybinds/System",
       .description = std::string(description),
       .setter = [key_ptr](std::string_view v) -> bool {
+        std::lock_guard keys_lock(g_bind_keys_mutex);
         *key_ptr = std::string(v);
         return true;
       },
-      .getter = [key_ptr]() -> std::string { return *key_ptr; },
+      .getter = [key_ptr]() -> std::string {
+        std::lock_guard keys_lock(g_bind_keys_mutex);
+        return *key_ptr;
+      },
       .lifecycle = rex::cvar::Lifecycle::kHotReload,
       .default_value = std::string(default_key),
   });
@@ -226,7 +233,11 @@ bool ProcessKeyEvent(KeyEvent& e) {
   for (auto& entry : g_binds) {
     if (!entry.callback)
       continue;
-    VirtualKey vk = ParseVirtualKey(entry.current_key);
+    VirtualKey vk;
+    {
+      std::lock_guard keys_lock(g_bind_keys_mutex);
+      vk = ParseVirtualKey(entry.current_key);
+    }
     // "Shift" takes either side, "LShift" one.
     if (vk != VirtualKey::kNone && (e.virtual_key() == vk || e.side_key() == vk)) {
       entry.callback();

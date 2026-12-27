@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <array>
 #include <memory>
 #include <set>
 #include <string>
@@ -62,6 +63,11 @@ class ShaderTranslator {
   bool is_vertex_shader() const { return current_shader().type() == xenos::ShaderType::kVertex; }
   // True if the current shader is a pixel shader.
   bool is_pixel_shader() const { return current_shader().type() == xenos::ShaderType::kPixel; }
+
+  // Shader::GetTextureAlignmentOffset if it must stay in guest texels when the
+  // texture and the draw are resolution-scaled, zeros otherwise. The caller must
+  // skip draws at the native resolution and with PsParamGen.
+  std::array<float, 2> GetScaledTextureAlignmentOffset(uint32_t fetch_constant) const;
 
   // Temporary register count, accessible via static and dynamic addressing.
   uint32_t register_count() const { return register_count_; }

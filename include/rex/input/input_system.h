@@ -51,6 +51,9 @@ class InputSystem : public system::IInputSystem {
   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state);
   /// GetState for the emulator's own UI, which reads while the guest is blocked.
   X_RESULT GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state);
+  /// All gamepads together, whoever plays with them, without what the keyboard
+  /// and mouse stand in for: UI that reads the keyboard itself takes this.
+  X_RESULT GetPadStateForUI(X_INPUT_STATE* out_state);
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
 
@@ -78,7 +81,7 @@ class InputSystem : public system::IInputSystem {
   /// changed.
   void RefreshDevices();
   // Caller holds devices_mutex_ across device refresh and the state read.
-  X_RESULT GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_state);
+  X_RESULT GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_state, bool for_ui = false);
   InputDriver* DriverForDevice(DeviceId id);
   const DeviceInfo* DeviceInfoFor(DeviceId id) const;
   /// The device that speaks for a user, preferring the one most recently in

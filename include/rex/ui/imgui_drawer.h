@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -30,6 +31,10 @@ namespace ui {
 
 class ImGuiDialog;
 class Window;
+
+// Smooth fonts for the overlays' text, best first: the launcher's, then the
+// system's. They may not exist.
+std::vector<std::filesystem::path> GetOverlayFontPaths();
 
 class ImGuiDrawer : public WindowInputListener, public UIDrawer {
  public:

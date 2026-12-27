@@ -190,8 +190,15 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
       uint32_t different =
           uint32_t((1 << component_count) - 1) &
           ~instr.vector_operands[0].GetIdenticalComponents(instr.vector_operands[1]);
-      for (uint32_t i = 0; i < component_count; ++i) {
-        a_.OpMul(dxbc::Dest::R(system_temp_result_, i ? 0b0010 : 0b0001),
+      // Summed from the last component down, ((w + z) + y) + x and
+      // (c + y) + x (edge d8572d792), as in the SPIR-V translator and
+      // ShaderInterpreter. The sum is in X, the product to add in Y.
+      bool sum_started = instr.vector_opcode == AluVectorOpcode::kDp2Add;
+      if (sum_started) {
+        a_.OpMov(dxbc::Dest::R(system_temp_result_, 0b0001), operands[2].SelectFromSwizzled(0));
+      }
+      for (uint32_t i = component_count; i-- > 0;) {
+        a_.OpMul(dxbc::Dest::R(system_temp_result_, sum_started ? 0b0010 : 0b0001),
                  operands[0].SelectFromSwizzled(i), operands[1].SelectFromSwizzled(i));
         if ((different & (1 << i)) != 0) {
           // Shader Model 3: +-0 or denormal * anything = +0 (also not replacing
@@ -202,11 +209,12 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
                    operands[1].SelectFromSwizzled(i).Abs());
           a_.OpEq(dxbc::Dest::R(system_temp_result_, 0b0100),
                   dxbc::Src::R(system_temp_result_, dxbc::Src::kZZZZ), dxbc::Src::LF(0.0f));
-          a_.OpMovC(dxbc::Dest::R(system_temp_result_, i ? 0b0010 : 0b0001),
+          a_.OpMovC(dxbc::Dest::R(system_temp_result_, sum_started ? 0b0010 : 0b0001),
                     dxbc::Src::R(system_temp_result_, dxbc::Src::kZZZZ), dxbc::Src::LF(0.0f),
-                    dxbc::Src::R(system_temp_result_, i ? dxbc::Src::kYYYY : dxbc::Src::kXXXX));
+                    dxbc::Src::R(system_temp_result_,
+                                 sum_started ? dxbc::Src::kYYYY : dxbc::Src::kXXXX));
         }
-        if (i) {
+        if (sum_started) {
           // Not using DXBC dp# to avoid fused multiply-add, PC GPUs are scalar
           // as of 2020 anyway, and not using mad for the same reason (mul
           // followed by add may be optimized into non-fused mad by the driver
@@ -215,11 +223,7 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
                    dxbc::Src::R(system_temp_result_, dxbc::Src::kXXXX),
                    dxbc::Src::R(system_temp_result_, dxbc::Src::kYYYY));
         }
-      }
-      if (component_count == 2) {
-        a_.OpAdd(dxbc::Dest::R(system_temp_result_, 0b0001),
-                 dxbc::Src::R(system_temp_result_, dxbc::Src::kXXXX),
-                 operands[2].SelectFromSwizzled(0));
+        sum_started = true;
       }
     } break;
 
@@ -1062,9 +1066,21 @@ void DxbcShaderTranslator::ProcessAluInstruction(const ParsedAluInstruction& ins
   uint32_t vector_result_swizzle = dxbc::Src::kXYZW;
   ProcessVectorAluOperation(instr, memexport_eM_potentially_written_before, vector_result_swizzle,
                             predicate_written_vector);
+  // The predicate of the vector operation is kept if both write it.
+  uint32_t vector_predicate_temp = UINT32_MAX;
+  if (instr.BothOperationsWritePredicate()) {
+    vector_predicate_temp = PushSystemTemp();
+    a_.OpMov(dxbc::Dest::R(vector_predicate_temp, 0b0001),
+             dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kZZZZ));
+  }
   bool predicate_written_scalar = false;
   ProcessScalarAluOperation(instr, memexport_eM_potentially_written_before,
                             predicate_written_scalar);
+  if (vector_predicate_temp != UINT32_MAX) {
+    a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0100),
+             dxbc::Src::R(vector_predicate_temp, dxbc::Src::kXXXX));
+    PopSystemTemp();
+  }
   if (instr.scalar_result.is_clamped) {
     a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0001),
              dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kXXXX), true);

@@ -27,6 +27,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/pipeline/texture/info.h>
+#include <rex/graphics/pipeline/texture/point_fetch.h>
 #include <rex/graphics/pipeline/texture/replacement.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
@@ -1311,7 +1312,7 @@ uint32_t TextureCache::GetIntegerScaleBits(const xenos::xe_gpu_texture_fetch_t& 
     scale_bits |= component_scale << (i * 6);
   }
 
-  return scale_bits;
+  return scale_bits | texture_util::GetUnblendedScaleBits(fetch, scale_bits);
 }
 
 bool TextureCache::LoadTextureData(Texture& texture) {
@@ -1662,6 +1663,8 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
   key_out.width_minus_1 = width_minus_1;
   key_out.height_minus_1 = height_minus_1;
   key_out.depth_or_array_size_minus_1 = depth_or_array_size_minus_1;
+  key_out.single_layer_stacked = fetch.dimension == xenos::DataDimension::k2DOrStacked &&
+                                 fetch.stacked && depth_or_array_size_minus_1 == 0 && mip_page != 0;
   key_out.pitch = pitch;
   key_out.mip_max_level = mip_max_level;
   key_out.tiled = fetch.tiled;

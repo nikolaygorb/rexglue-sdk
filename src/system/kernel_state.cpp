@@ -47,7 +47,11 @@
 
 namespace rex::system {
 
-constexpr uint32_t kDeferredOverlappedDelayMillis = 100;
+// How soon after it is issued a deferred overlapped request may complete. Some
+// titles act only on a request they still see pending in a later frame, others
+// need it done by their next update; a console takes 8-15 ms (xenia-edge
+// a31f5419e).
+constexpr std::chrono::milliseconds kDeferredOverlappedLatency(15);
 
 namespace {
 
@@ -1300,15 +1304,20 @@ void KernelState::CompleteOverlappedDeferredEx(
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
   const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
+  // Counted from here, so requests queued together don't wait in turn.
+  const auto not_before = std::chrono::steady_clock::now() + kDeferredOverlappedLatency;
   if (!PostDeferred([this, completion_callback, overlapped_ptr, thread_handle, pre_callback,
-                     post_callback]() {
+                     post_callback, not_before]() {
         REXSYS_DEBUG("Deferred overlapped {:08X}: running pre_callback", overlapped_ptr);
         if (pre_callback) {
           pre_callback();
         }
-        REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr,
-                     kDeferredOverlappedDelayMillis);
-        rex::thread::Sleep(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+            not_before - std::chrono::steady_clock::now());
+        if (left > std::chrono::milliseconds::zero()) {
+          REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr, left.count());
+          rex::thread::Sleep(left);
+        }
         uint32_t extended_error, length;
         REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped_ptr);
         auto result = completion_callback(extended_error, length);

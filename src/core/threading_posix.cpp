@@ -376,6 +376,10 @@ class PosixConditionBase {
     }
     if (predicate()) {
       executed = true;
+    } else if (timeout <= std::chrono::milliseconds::zero()) {
+      // Avoid entering a timed condition-variable wait for a poll. Older
+      // Linux kernels may sleep for timer slack even with an expired deadline.
+      executed = false;
     } else {
       // Counted while blocked, so that a pulse knows whom it has to release.
       ++blocked_;

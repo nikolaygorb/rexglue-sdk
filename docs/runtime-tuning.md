@@ -48,6 +48,12 @@ first unconfirmed operation is a candidate, not proof of the faulting draw.
 A game that mixes audio on its own time critical thread shows the wait in the `audio health` line: its slowest guest
 callback is then about one or two scheduler quanta (12 to 17 ms, or 33 ms) while the rest of the line is quiet.
 
+## Sound in the background
+
+| Setting | Default | When it changes | Effect |
+|---|---|---|---|
+| `audio_mute_unfocused` | `false` | live | Mutes the game while its window is in the background, without the keyboard focus. The game keeps running and its sound keeps its place: frames are taken as before and played as silence. `audio_mute` mutes always. |
+
 ## Guest waits: Sleep(0) loops and the command-ring space wait
 
 | Setting | Default | When it changes | Effect |

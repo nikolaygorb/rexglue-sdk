@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/graphics/native/pass_pipelines.h>
 #include <rex/graphics/native/scale.h>
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/api.h>
@@ -79,6 +80,12 @@ class Composites {
   // Composites unused for a while are destroyed (after the GPU is done).
   void EndFrame(uint64_t frame);
 
+  // As EdramTransfers'.
+  void SetPipelineCache(VkPipelineCache pipeline_cache) { pipeline_cache_ = pipeline_cache; }
+  size_t pipeline_count() const { return pipelines_.size(); }
+  void AppendPipelineKeys(std::vector<PassPipelineKey>& keys_out) const;
+  bool MakePipeline(uint64_t key);
+
  private:
   struct KeyHasher {
     size_t operator()(const Key& key) const;
@@ -127,6 +134,7 @@ class Composites {
   std::deque<std::pair<uint64_t, VkDescriptorPool>> pools_in_flight_;
   std::vector<VkDescriptorPool> pools_free_;
   std::unordered_map<Key, Composite, KeyHasher> composites_;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   uint32_t logged_ = 0;
 };
 

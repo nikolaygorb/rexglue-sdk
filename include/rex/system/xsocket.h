@@ -11,8 +11,14 @@
  */
 
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <queue>
+#include <span>
+#include <thread>
+#include <vector>
 
 #include <rex/math.h>
 #include <rex/system/xobject.h>
@@ -105,6 +111,16 @@ class XSocket : public XObject {
     return guest_port > 0 && guest_port < 1024 ? uint16_t(guest_port + 10000) : guest_port;
   }
 
+  // The guest port of a host port seen as a sender's: the reverse of the above,
+  // so that a title gets the port its peer bound, and an answer to it goes back.
+  static constexpr uint16_t GuestPortFromHost(uint16_t host_port) {
+    return host_port > 10000 && host_port < 11024 ? uint16_t(host_port - 10000) : host_port;
+  }
+
+  // The guest Winsock error of the socket call that just failed on this thread:
+  // the host's, or the SDK's own for a call the host was not asked to make.
+  static uint32_t LastHostError();
+
   X_STATUS Initialize(AddressFamily af, Type type, Protocol proto);
   X_STATUS Close();
 
@@ -117,6 +133,7 @@ class XSocket : public XObject {
   X_STATUS Listen(int backlog);
   object_ref<XSocket> Accept(N_XSOCKADDR* name, int* name_len);
   X_STATUS GetSockName(N_XSOCKADDR* name, int* name_len);
+  X_STATUS GetPeerName(N_XSOCKADDR* name, int* name_len);
   int Shutdown(int how);
 
   int Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags);
@@ -125,6 +142,16 @@ class XSocket : public XObject {
   int RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
                uint32_t* from_len);
   int SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to, uint32_t to_len);
+
+  // Returns a guest Winsock error, or zero when the operation was queued.
+  // Completion is serialized with cancellation and close, and runs in the
+  // global kernel region. The data span is valid for the duration of the call.
+  using DatagramCompletion = std::function<void(uint32_t, std::span<const uint8_t>,
+                                                const XSOCKADDR_IN&)>;
+  uint32_t QueueDatagramReceive(uint32_t flags, const void* token, DatagramCompletion completion);
+  void CancelDatagramReceives();
+  bool IsDatagramReceivePending(const void* token);
+  uint32_t ReceiveDatagram(uint32_t flags, std::vector<uint8_t>& data, XSOCKADDR_IN& source);
 
   struct packet {
     // These values are in network byte order.
@@ -142,10 +169,25 @@ class XSocket : public XObject {
   XSocket(KernelState* kernel_state, uint64_t native_handle);
   uint64_t native_handle_ = -1;
 
+  // Settings of a new host socket, which make it answer as the console's does.
+  void PrepareHostSocket();
+  X_STATUS SetIpOption(uint32_t optname, const void* optval_ptr, uint32_t optlen);
+  X_STATUS GetIpOption(uint32_t optname, void* optval_ptr, uint32_t* optlen);
+  X_STATUS SetMulticastGroup(bool join, uint32_t group);
+  // Passes a receive's or send's result on, with the error of a time limit that
+  // ran out as Winsock's.
+  int TimedResult(int result) const;
+
   AddressFamily af_;    // Address family
   Type type_;           // Type (DGRAM/Stream/etc)
   Protocol proto_;      // Protocol (TCP/UDP/etc)
-  bool secure_ = true;  // Secure socket (encryption enabled)
+  std::atomic<bool> option_5801_{false};
+  std::atomic<bool> option_5802_{false};
+  std::atomic<bool> exclusive_address_{false};
+  std::atomic<bool> nonblocking_{false};
+  std::atomic<uint8_t> ip_dscp_{0};
+  // Under datagram_mutex_.
+  std::vector<uint32_t> multicast_groups_;
 
   bool bound_ = false;  // Explicitly bound to an IP address?
   uint16_t bound_port_ = 0;
@@ -159,6 +201,29 @@ class XSocket : public XObject {
   // host's error and returns true for such a socket. Upstream rexglue PR
   // #596.
   bool UnboundDatagramReceive();
+  // Whether the host socket has a local port (bound_seen_).
+  bool HasLocalPort();
+  // net_lan off: gives a socket without a local port one on the loopback
+  // address, before a send would bind it to every interface.
+  void BindToLoopbackIfUnbound();
+
+  struct PendingDatagram {
+    uint64_t id;
+    const void* token;
+    uint32_t flags;
+    DatagramCompletion completion;
+  };
+  void DatagramWorker(std::stop_token stop);
+  void CancelDatagramReceivesLocked();
+  uint32_t ReadDatagram(uint32_t flags, std::vector<uint8_t>& data, XSOCKADDR_IN& source,
+                        bool poll);
+  std::mutex receive_mutex_;
+  std::mutex datagram_mutex_;
+  std::condition_variable datagram_condition_;
+  std::deque<PendingDatagram> pending_datagrams_;
+  uint64_t next_datagram_id_ = 0;
+  std::jthread datagram_worker_;
+  bool receive_shutdown_ = false;
 
   bool broadcast_socket_ = false;
 

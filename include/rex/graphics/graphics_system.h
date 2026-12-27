@@ -89,6 +89,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking,
                                std::function<void()> completion_callback = nullptr) override;
+  bool GetShaderStorageProgress(uint32_t& done, uint32_t& total) const override;
+  void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) override;
 
   bool is_paused() const { return paused_; }
   void RequestFrameTrace() override;

@@ -1035,6 +1035,162 @@ const EdramTransfers::Source* EdramTransfers::GetSource(RenderTarget& src) {
   return &source;
 }
 
+VkPipeline EdramTransfers::CreatePipeline(const EdramTransferPipelineKey& key) {
+  const auto kind = PassKind(key.kind);
+  const bool dst_depth = key.dst_depth();
+  const bool stencil_pass = kind == PassKind::kStencilBit;
+  const bool depth_write = kind == PassKind::kMain || kind == PassKind::kDepthStencilExport;
+  const auto samples = VkSampleCountFlagBits(key.dst_samples);
+  const uint32_t transfer_variant = key.specialization ? key.specialization - 1 : 0;
+  VkRenderPass render_pass =
+      render_targets_->GetClearRenderPass(key.dst_format, samples, dst_depth);
+  VkShaderModule pixel_shader = GetPixelShader(key.variant);
+  if (pixel_shader == VK_NULL_HANDLE) {
+    LogOnce(kLogShader, "an EDRAM transfer shader failed to compile, transfers dropped");
+  }
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  if (render_pass != VK_NULL_HANDLE && pixel_shader != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vertex_shader_;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = pixel_shader;
+    stages[1].pName = "main";
+    const VkSpecializationMapEntry transfer_entry = {0, 0, sizeof(transfer_variant)};
+    const VkSpecializationInfo transfer_spec = {1, &transfer_entry, sizeof(transfer_variant),
+                                                &transfer_variant};
+    if (key.specialization) {
+      stages[1].pSpecializationInfo = &transfer_spec;
+    }
+    VkPipelineVertexInputStateCreateInfo vertex_input = {};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo input_assembly = {};
+    input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport = {};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rasterization = {};
+    rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rasterization.polygonMode = VK_POLYGON_MODE_FILL;
+    rasterization.cullMode = VK_CULL_MODE_NONE;
+    rasterization.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    rasterization.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample = {};
+    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = samples;
+    if (key.sample_shading()) {
+      multisample.sampleShadingEnable = VK_TRUE;
+      multisample.minSampleShading = 1.0f;
+    }
+    VkPipelineColorBlendAttachmentState blend_attachment = {};
+    blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend = {};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    if (!dst_depth) {
+      blend.attachmentCount = 1;
+      blend.pAttachments = &blend_attachment;
+    }
+    VkPipelineDepthStencilStateCreateInfo depth_stencil = {};
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    if (dst_depth) {
+      if (depth_write) {
+        depth_stencil.depthTestEnable = VK_TRUE;
+        depth_stencil.depthWriteEnable = VK_TRUE;
+        depth_stencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+      }
+      if (key.stencil_export()) {
+        // All 8 bits from the shader (gl_FragStencilRefARB replaces the
+        // reference).
+        depth_stencil.stencilTestEnable = VK_TRUE;
+        depth_stencil.front.failOp = VK_STENCIL_OP_REPLACE;
+        depth_stencil.front.passOp = VK_STENCIL_OP_REPLACE;
+        depth_stencil.front.depthFailOp = VK_STENCIL_OP_REPLACE;
+        depth_stencil.front.compareOp = VK_COMPARE_OP_ALWAYS;
+        depth_stencil.front.compareMask = 0xFF;
+        depth_stencil.front.writeMask = 0xFF;
+        depth_stencil.back = depth_stencil.front;
+      } else if (stencil_pass) {
+        // The pass's bit (dynamic write mask) set where the shader keeps the
+        // fragment; the reference is all ones.
+        depth_stencil.stencilTestEnable = VK_TRUE;
+        depth_stencil.front.failOp = VK_STENCIL_OP_REPLACE;
+        depth_stencil.front.passOp = VK_STENCIL_OP_REPLACE;
+        depth_stencil.front.depthFailOp = VK_STENCIL_OP_REPLACE;
+        depth_stencil.front.compareOp = VK_COMPARE_OP_ALWAYS;
+        depth_stencil.front.compareMask = 0xFF;
+        depth_stencil.back = depth_stencil.front;
+      }
+    }
+    VkDynamicState dynamic_states[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                        VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+    VkPipelineDynamicStateCreateInfo dynamic = {};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = stencil_pass ? 4 : 2;
+    dynamic.pDynamicStates = dynamic_states;
+    VkGraphicsPipelineCreateInfo pipeline_info = {};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipeline_info.stageCount = 2;
+    pipeline_info.pStages = stages;
+    pipeline_info.pVertexInputState = &vertex_input;
+    pipeline_info.pInputAssemblyState = &input_assembly;
+    pipeline_info.pViewportState = &viewport;
+    pipeline_info.pRasterizationState = &rasterization;
+    pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pDepthStencilState = dst_depth ? &depth_stencil : nullptr;
+    pipeline_info.pColorBlendState = &blend;
+    pipeline_info.pDynamicState = &dynamic;
+    pipeline_info.layout = pipeline_layout_;
+    pipeline_info.renderPass = render_pass;
+    pipeline_info.basePipelineIndex = -1;
+    if (vulkan_device->functions().vkCreateGraphicsPipelines(
+            vulkan_device->device(), pipeline_cache_, 1, &pipeline_info, nullptr, &pipeline) !=
+        VK_SUCCESS) {
+      pipeline = VK_NULL_HANDLE;
+    }
+  }
+  return pipeline;
+}
+
+void EdramTransfers::AppendPipelineKeys(std::vector<PassPipelineKey>& keys_out) const {
+  for (const auto& [key, pipeline] : pipelines_) {
+    if (pipeline != VK_NULL_HANDLE) {
+      keys_out.push_back({PassPipelineKind::kEdramTransfer, key});
+    }
+  }
+}
+
+bool EdramTransfers::MakePipeline(uint64_t packed_key, uint32_t scale4) {
+  if (!submitter_ || pipelines_.contains(packed_key)) {
+    return false;
+  }
+  const EdramTransferPipelineKey key = EdramTransferPipelineKey::Unpack(packed_key);
+  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  const VkFormatFeatureFlags attachment = key.dst_depth()
+                                              ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                              : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+  if (!key.IsUsable(scale4) ||
+      !(render_targets_->OptimalTilingFeatures(key.dst_format) & attachment) ||
+      (key.sample_shading() && !vulkan_device->properties().sampleRateShading) ||
+      (key.stencil_export() && !vulkan_device->extensions().ext_EXT_shader_stencil_export)) {
+    return false;
+  }
+  const VkPipeline pipeline = CreatePipeline(key);
+  if (pipeline == VK_NULL_HANDLE) {
+    // Not kept: a transfer that needs it tries, and logs, by itself.
+    return false;
+  }
+  pipelines_.emplace(packed_key, pipeline);
+  return true;
+}
+
 VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarget& dst,
                                        PassKind kind, bool sample_shading,
                                        bool stencil_sample_mask, bool same_layout,
@@ -1042,7 +1198,6 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
   const bool stencil_pass = kind == PassKind::kStencilBit;
   const bool stencil_export = kind == PassKind::kDepthStencilExport ||
                               kind == PassKind::kStencilExport;
-  const bool depth_write = kind == PassKind::kMain || kind == PassKind::kDepthStencilExport;
   stencil_sample_mask =
       stencil_sample_mask && stencil_pass && dst.samples != VK_SAMPLE_COUNT_1_BIT;
   if (stencil_sample_mask) {
@@ -1087,11 +1242,10 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
                      src.format < 16 && dst.format < 16 && specialize_scale);
   const uint32_t transfer_variant = src.format | (dst.format << 4) | (src.scale4 << 8) |
                                     (msaa_alias ? kTransferMsaaAliasBit : 0u);
-  uint64_t key = uint64_t(uint32_t(dst.vk_format)) | (uint64_t(variant) << 32) |
-                 (uint64_t(kind) << 40) | (uint64_t(dst.samples) << 42);
-  if (specialized_variant) {
-    key |= uint64_t(1 + transfer_variant) << 49;
-  }
+  const uint64_t key =
+      EdramTransferPipelineKey{dst.vk_format, variant, uint32_t(kind), uint32_t(dst.samples),
+                               specialized_variant ? 1 + transfer_variant : 0}
+          .Pack();
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
     if (specialized_variant && it->second == VK_NULL_HANDLE) {
@@ -1099,120 +1253,7 @@ VkPipeline EdramTransfers::GetPipeline(const RenderTarget& src, const RenderTarg
     }
     return it->second;
   }
-  VkRenderPass render_pass =
-      render_targets_->GetClearRenderPass(dst.vk_format, dst.samples, dst.depth);
-  VkShaderModule pixel_shader = GetPixelShader(variant);
-  if (pixel_shader == VK_NULL_HANDLE) {
-    LogOnce(kLogShader, "an EDRAM transfer shader failed to compile, transfers dropped");
-  }
-  VkPipeline pipeline = VK_NULL_HANDLE;
-  if (render_pass != VK_NULL_HANDLE && pixel_shader != VK_NULL_HANDLE) {
-    const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
-    VkPipelineShaderStageCreateInfo stages[2] = {};
-    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vertex_shader_;
-    stages[0].pName = "main";
-    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = pixel_shader;
-    stages[1].pName = "main";
-    const VkSpecializationMapEntry transfer_entry = {0, 0, sizeof(transfer_variant)};
-    const VkSpecializationInfo transfer_spec = {1, &transfer_entry, sizeof(transfer_variant),
-                                                &transfer_variant};
-    if (specialized_variant) {
-      stages[1].pSpecializationInfo = &transfer_spec;
-    }
-    VkPipelineVertexInputStateCreateInfo vertex_input = {};
-    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    VkPipelineInputAssemblyStateCreateInfo input_assembly = {};
-    input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo viewport = {};
-    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewport.viewportCount = 1;
-    viewport.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rasterization = {};
-    rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rasterization.polygonMode = VK_POLYGON_MODE_FILL;
-    rasterization.cullMode = VK_CULL_MODE_NONE;
-    rasterization.frontFace = VK_FRONT_FACE_CLOCKWISE;
-    rasterization.lineWidth = 1.0f;
-    VkPipelineMultisampleStateCreateInfo multisample = {};
-    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisample.rasterizationSamples = dst.samples;
-    if (sample_shading) {
-      multisample.sampleShadingEnable = VK_TRUE;
-      multisample.minSampleShading = 1.0f;
-    }
-    VkPipelineColorBlendAttachmentState blend_attachment = {};
-    blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    VkPipelineColorBlendStateCreateInfo blend = {};
-    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    if (!dst.depth) {
-      blend.attachmentCount = 1;
-      blend.pAttachments = &blend_attachment;
-    }
-    VkPipelineDepthStencilStateCreateInfo depth_stencil = {};
-    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    if (dst.depth) {
-      if (depth_write) {
-        depth_stencil.depthTestEnable = VK_TRUE;
-        depth_stencil.depthWriteEnable = VK_TRUE;
-        depth_stencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-      }
-      if (stencil_export) {
-        // All 8 bits from the shader (gl_FragStencilRefARB replaces the
-        // reference).
-        depth_stencil.stencilTestEnable = VK_TRUE;
-        depth_stencil.front.failOp = VK_STENCIL_OP_REPLACE;
-        depth_stencil.front.passOp = VK_STENCIL_OP_REPLACE;
-        depth_stencil.front.depthFailOp = VK_STENCIL_OP_REPLACE;
-        depth_stencil.front.compareOp = VK_COMPARE_OP_ALWAYS;
-        depth_stencil.front.compareMask = 0xFF;
-        depth_stencil.front.writeMask = 0xFF;
-        depth_stencil.back = depth_stencil.front;
-      } else if (stencil_pass) {
-        // The pass's bit (dynamic write mask) set where the shader keeps the
-        // fragment; the reference is all ones.
-        depth_stencil.stencilTestEnable = VK_TRUE;
-        depth_stencil.front.failOp = VK_STENCIL_OP_REPLACE;
-        depth_stencil.front.passOp = VK_STENCIL_OP_REPLACE;
-        depth_stencil.front.depthFailOp = VK_STENCIL_OP_REPLACE;
-        depth_stencil.front.compareOp = VK_COMPARE_OP_ALWAYS;
-        depth_stencil.front.compareMask = 0xFF;
-        depth_stencil.back = depth_stencil.front;
-      }
-    }
-    VkDynamicState dynamic_states[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                                        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                        VK_DYNAMIC_STATE_STENCIL_REFERENCE};
-    VkPipelineDynamicStateCreateInfo dynamic = {};
-    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = stencil_pass ? 4 : 2;
-    dynamic.pDynamicStates = dynamic_states;
-    VkGraphicsPipelineCreateInfo pipeline_info = {};
-    pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipeline_info.stageCount = 2;
-    pipeline_info.pStages = stages;
-    pipeline_info.pVertexInputState = &vertex_input;
-    pipeline_info.pInputAssemblyState = &input_assembly;
-    pipeline_info.pViewportState = &viewport;
-    pipeline_info.pRasterizationState = &rasterization;
-    pipeline_info.pMultisampleState = &multisample;
-    pipeline_info.pDepthStencilState = dst.depth ? &depth_stencil : nullptr;
-    pipeline_info.pColorBlendState = &blend;
-    pipeline_info.pDynamicState = &dynamic;
-    pipeline_info.layout = pipeline_layout_;
-    pipeline_info.renderPass = render_pass;
-    pipeline_info.basePipelineIndex = -1;
-    if (vulkan_device->functions().vkCreateGraphicsPipelines(
-            vulkan_device->device(), VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline) !=
-        VK_SUCCESS) {
-      pipeline = VK_NULL_HANDLE;
-    }
-  }
+  VkPipeline pipeline = CreatePipeline(EdramTransferPipelineKey::Unpack(key));
   pipelines_.emplace(key, pipeline);
   if (pipeline != VK_NULL_HANDLE && msaa_alias && !(logged_ & kLogSpecializedMsaaAlias)) {
     logged_ |= kLogSpecializedMsaaAlias;

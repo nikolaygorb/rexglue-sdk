@@ -52,6 +52,13 @@ set(REXSYSTEM_SOURCES
     xex_module.cpp
     xex_identity.cpp
     thread_sampler.cpp
+
+    # Shader storage: shaders taken from the title's own files (its unpackers
+    # and file system are here)
+    ../graphics/pipeline/shader/game_data_unpack.cpp
+    ../graphics/pipeline/shader/recipes.cpp
+    ../graphics/pipeline/shader/restore.cpp
+    ../graphics/title_shader.cpp
 )
 
 add_library(rexruntime SHARED ${REXSYSTEM_SOURCES})

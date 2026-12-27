@@ -249,6 +249,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
   if (alertable && XThread::IsInThread() && XThread::GetCurrentThread()->HasPendingUserApc()) {
     return X_STATUS_USER_APC;
   }
+  SyncFromGuest();
   auto wait_handle = GetWaitHandle();
   if (!wait_handle) {
     // Object doesn't support waiting.
@@ -291,6 +292,8 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
                                 : std::chrono::milliseconds::max();
 
   WaitTimeout timeout(timeout_ms);
+  signal_object->SyncFromGuest();
+  wait_object->SyncFromGuest();
   auto result =
       rex::thread::SignalAndWait(signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
                                  alertable ? true : false, timeout_ms);
@@ -325,6 +328,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
   }
   std::vector<rex::thread::WaitHandle*> wait_handles(count);
   for (size_t i = 0; i < count; ++i) {
+    objects[i]->SyncFromGuest();
     wait_handles[i] = objects[i]->GetWaitHandle();
     assert_not_null(wait_handles[i]);
   }

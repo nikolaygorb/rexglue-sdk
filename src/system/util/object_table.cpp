@@ -20,6 +20,17 @@
 
 namespace rex::system::util {
 
+namespace {
+
+string::string_key_case GuestNameKey(std::string_view name) {
+  if (string::utf8_is_valid(name)) {
+    return string::string_key_case(name);
+  }
+  return string::string_key_case(string::guest_ansi_to_utf8(name));
+}
+
+}  // namespace
+
 ObjectTable::ObjectTable() {}
 
 ObjectTable::~ObjectTable() {
@@ -254,7 +265,7 @@ X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
     // The name moves to another of the object's guest handles and goes with its last.
     if (!object->name().empty()) {
       std::lock_guard<std::mutex> name_lock(name_mutex_);
-      auto it = name_table_.find(string::string_key_case(object->name()));
+      auto it = name_table_.find(GuestNameKey(object->name()));
       if (it != name_table_.end() && it->second == handle) {
         auto next = std::find_if(object->handles().begin(), object->handles().end(),
                                  [](X_HANDLE h) { return !XObject::is_handle_host_object(h); });
@@ -469,17 +480,18 @@ X_HANDLE ObjectTable::TranslateHandle(X_HANDLE handle) {
 
 X_STATUS ObjectTable::AddNameMapping(const std::string_view name, X_HANDLE handle) {
   std::lock_guard<std::mutex> name_lock(name_mutex_);
-  if (name_table_.count(string::string_key_case(name))) {
+  auto key = string::string_key_case(string::guest_ansi_to_utf8(name));
+  if (name_table_.count(key)) {
     return X_STATUS_OBJECT_NAME_COLLISION;
   }
-  name_table_.insert({string::string_key_case::create(name), handle});
+  name_table_.insert({std::move(key), handle});
   return X_STATUS_SUCCESS;
 }
 
 void ObjectTable::RemoveNameMapping(const std::string_view name) {
   // Names are case-insensitive.
   std::lock_guard<std::mutex> name_lock(name_mutex_);
-  auto it = name_table_.find(string::string_key_case(name));
+  auto it = name_table_.find(GuestNameKey(name));
   if (it != name_table_.end()) {
     name_table_.erase(it);
   }
@@ -494,7 +506,7 @@ X_STATUS ObjectTable::GetObjectByName(const std::string_view name, X_HANDLE* out
   X_HANDLE handle;
   {
     std::lock_guard<std::mutex> name_lock(name_mutex_);
-    auto it = name_table_.find(string::string_key_case(name));
+    auto it = name_table_.find(GuestNameKey(name));
     if (it == name_table_.end()) {
       *out_handle = X_INVALID_HANDLE_VALUE;
       return X_STATUS_OBJECT_NAME_NOT_FOUND;

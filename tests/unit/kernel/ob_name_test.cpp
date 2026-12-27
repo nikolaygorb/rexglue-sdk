@@ -11,9 +11,29 @@
 #include <string>
 
 #include <rex/kernel/xboxkrnl/ob.h>
+#include <rex/system/kernel_state.h>
 
 using rex::kernel::xboxkrnl::xeObStripDosDevicesPrefix;
 using rex::kernel::xboxkrnl::xeObSymbolicLinkName;
+
+TEST_CASE("Only exact kernel object type addresses select the built-in allocator", "[kernel][ob]") {
+  using rex::kernel::xboxkrnl::IsBuiltinObjectType;
+  using rex::system::KernelGuestGlobals;
+  constexpr uint32_t base = 0x40000000;
+  constexpr uint32_t first = base + offsetof(KernelGuestGlobals, ExThreadObjectType);
+  constexpr uint32_t last = base + offsetof(KernelGuestGlobals, ObSymbolicLinkObjectType);
+  CHECK(IsBuiltinObjectType(base, first));
+  CHECK(IsBuiltinObjectType(base, last));
+  CHECK(IsBuiltinObjectType(base, base + offsetof(KernelGuestGlobals, ExEventObjectType)));
+  CHECK_FALSE(IsBuiltinObjectType(base, first + 4));
+  CHECK_FALSE(IsBuiltinObjectType(base, first - 1));
+  CHECK_FALSE(IsBuiltinObjectType(base, last + sizeof(rex::system::X_OBJECT_TYPE)));
+  CHECK_FALSE(IsBuiltinObjectType(0, first));
+}
+
+TEST_CASE("Guest symbolic link paths decode legacy ANSI bytes", "[kernel][ob]") {
+  CHECK(xeObSymbolicLinkName("\\??\\Caf\xE9:") == xeObSymbolicLinkName("\\??\\Caf\xC3\xA9:"));
+}
 
 TEST_CASE("xeObStripDosDevicesPrefix drops a leading DOS devices directory", "[kernel][ob]") {
   std::string path = "\\??\\game:\\file.bin";

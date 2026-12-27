@@ -59,7 +59,8 @@ class SpirvShader : public Shader {
 
     // Bits read by the translator for the layer clamp mode, result exponent,
     // LOD and volume filters, actual dimensionality and layer border color. Addresses, swizzles
-    // and sampler state continue to come from the usual bindings.
+    // and sampler state continue to come from the usual bindings. The gradient exponent biases
+    // (word 4, bits 22:31) are not read.
     struct FetchParameters {
       uint32_t clamp = 0;
       uint32_t exponent = 0;
@@ -85,7 +86,7 @@ class SpirvShader : public Shader {
     void AddFetchParameters(uint32_t slot, const xenos::xe_gpu_texture_fetch_t& fetch) {
       fetch_parameters[std::popcount(fetch_parameter_slots)] = {
           fetch.dword_0 & UINT32_C(0x00060000), fetch.dword_3 & UINT32_C(0x0007E000),
-          fetch.dword_4 & UINT32_C(0xFFFFF3FF), fetch.dword_5 & UINT32_C(0x00000603)};
+          fetch.dword_4 & UINT32_C(0x003FF3FF), fetch.dword_5 & UINT32_C(0x00000603)};
       fetch_parameter_slots |= UINT32_C(1) << slot;
     }
 

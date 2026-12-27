@@ -75,6 +75,24 @@ bool utf8_is_valid(const std::string_view view) {
   return utfcpp::is_valid(view.cbegin(), view.cend());
 }
 
+std::string guest_ansi_to_utf8(std::string_view view) {
+  if (utf8_is_valid(view)) {
+    return std::string(view);
+  }
+  constexpr char32_t kWindows1252[] = {
+      0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+      0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+      0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+      0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178};
+  std::string result;
+  result.reserve(view.size());
+  for (unsigned char byte : view) {
+    const char32_t codepoint = byte >= 0x80 && byte <= 0x9F ? kWindows1252[byte - 0x80] : byte;
+    utfcpp::append(codepoint, result);
+  }
+  return result;
+}
+
 std::string utf8_lower_ascii(const std::string_view view) {
   auto [begin, end] = make_citer(view);
   std::string result;

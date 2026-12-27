@@ -253,6 +253,9 @@ class RenderTargets {
   VkFormat DepthVkFormat(xenos::DepthRenderTargetFormat format) const;
   VkFormatFeatureFlags OptimalTilingFeatures(VkFormat format) const;
 
+  // Null where transfers failed to initialise.
+  EdramTransfers* transfers() const { return transfers_.get(); }
+
   // A render pass with the target's only attachment, loaded and stored, in
   // its attachment layout (clears, EDRAM transfers; target.framebuffer).
   VkRenderPass GetClearRenderPass(VkFormat format, VkSampleCountFlagBits samples, bool depth);

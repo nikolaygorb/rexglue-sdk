@@ -2276,11 +2276,13 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   }
 
   // Given the address we've reserved in the parent heap, pin that here.
-  // Shouldn't be possible for it to be allocated already.
+  // Shouldn't be possible for it to be allocated already. The parent has aligned
+  // the address; BaseHeap::AllocFixed rounds the size to the alignment, which
+  // would take over pages of the allocation above (canary 743ad36f0).
   uint32_t address = heap_base_ + parent_address - parent_heap_start;
-  if (!BaseHeap::AllocFixed(address, size, alignment, allocation_type, protect)) {
+  if (!BaseHeap::AllocFixed(address, size, page_size_, allocation_type, protect)) {
     REXSYS_ERROR("PhysicalHeap::Alloc unable to pin physical memory in physical heap");
-    // TODO(benvanik): don't leak parent memory.
+    parent_heap_->Release(parent_address);
     return false;
   }
   *out_address = address;
@@ -2382,7 +2384,7 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
   uint32_t address = heap_base_ + parent_address - GetPhysicalAddress(heap_base_);
   if (!BaseHeap::AllocFixed(address, size, page_size_, allocation_type, protect)) {
     REXSYS_ERROR("PhysicalHeap::Alloc unable to pin physical memory in physical heap");
-    // TODO(benvanik): don't leak parent memory.
+    parent_heap_->Release(parent_address);
     return false;
   }
   *out_address = address;

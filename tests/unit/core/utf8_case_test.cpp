@@ -33,3 +33,12 @@ TEST_CASE("utf8_ends_with_case matches a suffix in any case", "[utf8]") {
   CHECK_FALSE(rex::string::utf8_ends_with_case("foo", "o.foo"));
   CHECK_FALSE(rex::string::utf8_ends_with_case("", "foo"));
 }
+
+TEST_CASE("Guest ANSI names preserve UTF-8 and decode Windows-1252", "[utf8]") {
+  using rex::string::guest_ansi_to_utf8;
+  CHECK(guest_ansi_to_utf8("Caf\xE9") == "Caf\xC3\xA9");
+  CHECK(guest_ansi_to_utf8("Caf\xC3\xA9") == "Caf\xC3\xA9");
+  CHECK(guest_ansi_to_utf8("\x80\x96") == "\xE2\x82\xAC\xE2\x80\x93");
+  CHECK(rex::string::utf8_is_valid(guest_ansi_to_utf8("\x81\xFF")));
+  CHECK(guest_ansi_to_utf8("").empty());
+}

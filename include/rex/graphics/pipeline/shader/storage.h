@@ -8,6 +8,7 @@
  ******************************************************************************
  */
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 
 #include <rex/assert.h>
 #include <rex/filesystem.h>
+#include <rex/graphics/pipeline/shader/restore.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/shader/storage_seed.h>
 #include <rex/graphics/xenos.h>
@@ -204,6 +206,9 @@ class ShaderStorageWriter {
     std::string file_suffix;  // e.g., ".fsi.vk.xpso" or ".rov.d3d12.xpso"
     uint32_t api_magic;       // e.g., 'VKPS' or 'DXRO'
     uint32_t version;         // Pipeline description version
+    // Older versions with the very same records: a file of one of them is kept
+    // and becomes this version's.
+    std::vector<uint32_t> compatible_versions = {};
   };
 
   // Callback for loading a shader from ucode data.
@@ -255,21 +260,45 @@ class ShaderStorageWriter {
       seed_header.magic = kPipelineStorageMagic;
       seed_header.magic_api = pipeline_config.api_magic;
       seed_header.version_swapped = rex::byte_swap(pipeline_config.version);
+      std::vector<uint32_t> compatible_versions_swapped;
+      for (uint32_t version : pipeline_config.compatible_versions) {
+        compatible_versions_swapped.push_back(rex::byte_swap(version));
+      }
       // Check the player's version before a shipped cache can replace it.
       // The local driver cache also belongs to the old descriptions.
+      bool compatible = false;
       if (FILE* previous = rex::filesystem::OpenFile(pipeline_storage_file_path, "rb")) {
         PipelineStorageFileHeader previous_header;
-        pipeline_storage_invalidated_ =
-            fread(&previous_header, sizeof(previous_header), 1, previous) != 1 ||
-            previous_header.magic != seed_header.magic ||
-            previous_header.magic_api != seed_header.magic_api ||
-            previous_header.version_swapped != seed_header.version_swapped;
+        const bool same_format =
+            fread(&previous_header, sizeof(previous_header), 1, previous) == 1 &&
+            previous_header.magic == seed_header.magic &&
+            previous_header.magic_api == seed_header.magic_api;
+        const bool same_version =
+            same_format && previous_header.version_swapped == seed_header.version_swapped;
+        const uint32_t previous_version_swapped =
+            same_format ? uint32_t(previous_header.version_swapped) : 0;
+        compatible = same_format && !same_version &&
+                     std::find(compatible_versions_swapped.begin(),
+                               compatible_versions_swapped.end(),
+                               previous_version_swapped) != compatible_versions_swapped.end();
+        pipeline_storage_invalidated_ = !same_version && !compatible;
         fclose(previous);
+      }
+      if (compatible) {
+        // Only the header differs. If it can't be written, the file is dropped
+        // below as another version's.
+        if (FILE* previous = rex::filesystem::OpenFile(pipeline_storage_file_path, "r+b")) {
+          const bool written = fwrite(&seed_header, sizeof(seed_header), 1, previous) == 1;
+          if (fclose(previous) == 0 && written) {
+            REXGPU_INFO("Pipeline storage of an older version with the same records kept: {}",
+                        rex::path_to_utf8(pipeline_storage_file_path.filename()));
+          }
+        }
       }
       SeedFromShippedShaderCache(
           pipeline_storage_file_path,
           {std::span(reinterpret_cast<const uint8_t*>(&seed_header), sizeof(seed_header)),
-           sizeof(TPipelineStoredDescription)});
+           sizeof(TPipelineStoredDescription), compatible_versions_swapped});
     }
     pipeline_storage_file_ = rex::filesystem::OpenFile(pipeline_storage_file_path, "a+b");
     if (!pipeline_storage_file_) {
@@ -345,9 +374,10 @@ class ShaderStorageWriter {
       ShaderStorageFileHeader seed_header;
       seed_header.magic = kShaderStorageMagic;
       seed_header.version_swapped = rex::byte_swap(ShaderStoredHeader::kVersion);
-      SeedFromShippedShaderCache(
-          shader_storage_file_path,
-          {std::span(reinterpret_cast<const uint8_t*>(&seed_header), sizeof(seed_header)), 0});
+      const StorageFormat format{
+          std::span(reinterpret_cast<const uint8_t*>(&seed_header), sizeof(seed_header)), 0};
+      SeedFromShippedShaderCache(shader_storage_file_path, format);
+      RestoreShadersFromGame(shader_storage_file_path, format);
     }
     shader_storage_file_ = rex::filesystem::OpenFile(shader_storage_file_path, "a+b");
     if (!shader_storage_file_) {

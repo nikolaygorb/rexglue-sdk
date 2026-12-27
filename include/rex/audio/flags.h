@@ -14,6 +14,7 @@
 #include <rex/cvar.h>
 
 REXCVAR_DECLARE(bool, audio_mute);
+REXCVAR_DECLARE(bool, audio_mute_unfocused);
 REXCVAR_DECLARE(bool, ffmpeg_verbose);
 REXCVAR_DECLARE(std::string, audio_output_channels);
 REXCVAR_DECLARE(int32_t, audio_thread_priority);

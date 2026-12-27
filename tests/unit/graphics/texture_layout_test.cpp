@@ -190,6 +190,27 @@ TEST_CASE("Base sharing the mip page is dropped with a nonzero minimum mip level
   CHECK(mip_min_level == 2);
 }
 
+// xenia-canary dad040183, edge d4406a27a: a minimum mip level above the maximum one reads the
+// maximum one, it doesn't raise it.
+TEST_CASE("An inverted mip range reads the maximum mip level", "[graphics][texture]") {
+  auto fetch = Make2DFetch(0x100, 0x200, 5);
+  fetch.mip_max_level = 2;
+  uint32_t base_page, mip_page, mip_min_level, mip_max_level;
+  texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, &base_page,
+                                                 &mip_page, &mip_min_level, &mip_max_level);
+  CHECK(base_page == 0x100);
+  CHECK(mip_page == 0x200);
+  CHECK(mip_min_level == 2);
+  CHECK(mip_max_level == 2);
+  // Only the base level.
+  fetch.mip_max_level = 0;
+  texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, &base_page,
+                                                 &mip_page, &mip_min_level, &mip_max_level);
+  CHECK(base_page == 0x100);
+  CHECK(mip_min_level == 0);
+  CHECK(mip_max_level == 0);
+}
+
 TEST_CASE("Missing base clamps the minimum mip level to 1", "[graphics][texture]") {
   uint32_t base_page, mip_page, mip_min_level, mip_max_level;
   texture_util::GetSubresourcesFromFetchConstant(Make2DFetch(0, 0x200, 0), nullptr, nullptr,
@@ -216,6 +237,47 @@ TEST_CASE("3D mip slice stride uses the reduced depth", "[graphics][texture]") {
       texture_util::GetGuestTextureLayout(xenos::DataDimension::k3D, 32 >> 5, 32, 32, 16, true,
                                           xenos::TextureFormat::k_8_8_8_8, false, true, 2);
   CHECK(layout.mips[1].array_slice_stride_bytes == 4096 * 8);
+}
+
+TEST_CASE("Packed volume tail beyond 1x1 uses the console Z placement", "[graphics][texture]") {
+  struct Case { uint32_t width, height, depth, mip, z; };
+  for (const Case& c : {Case{4, 4, 256, 3, 128}, Case{4, 4, 256, 8, 4},
+                        Case{8, 8, 65, 4, 32}, Case{16, 32, 256, 6, 16},
+                        Case{64, 32, 256, 7, 8}}) {
+    CAPTURE(c.width, c.height, c.depth, c.mip);
+    uint32_t x, y, z;
+    REQUIRE(texture_util::GetPackedMipOffset(c.width, c.height, c.depth,
+        xenos::TextureFormat::k_8_8_8_8, c.mip, x, y, z));
+    CHECK(x == 0);
+    CHECK(y == 0);
+    CHECK(z == c.z);
+  }
+  const auto layout = texture_util::GetGuestTextureLayout(xenos::DataDimension::k3D, 1, 4, 4,
+      65, true, xenos::TextureFormat::k_8_8_8_8, true, true, 6);
+  REQUIRE(layout.packed_level == 0);
+  CHECK(layout.base.z_extent == 65);
+  CHECK(layout.mips[0].z_extent == 72);
+}
+
+TEST_CASE("One-layer stacked mips have four stored layers and a distinct key", "[graphics][texture]") {
+  for (bool tiled : {false, true}) {
+    for (bool packed : {false, true}) {
+      const uint32_t size = packed ? 64 : 32;
+      const uint32_t max_level = packed ? 6 : 5;
+      const auto plain = texture_util::GetGuestTextureLayout(xenos::DataDimension::k2DOrStacked,
+          size / 32, size, size, 1, tiled, xenos::TextureFormat::k_8_8_8_8, packed, true, max_level);
+      const auto stack = texture_util::GetGuestTextureLayout(xenos::DataDimension::k2DOrStacked,
+          size / 32, size, size, 1, tiled, xenos::TextureFormat::k_8_8_8_8, packed, true, max_level, true);
+      CHECK(plain.mip_offsets_bytes[2] == (tiled ? 4096u : 8192u));
+      CHECK(stack.mip_offsets_bytes[2] == 4 * plain.mip_offsets_bytes[2]);
+      CHECK(stack.base.level_data_extent_bytes == plain.base.level_data_extent_bytes);
+    }
+  }
+  TextureKeyTestAccess::TextureKey plain;
+  plain.is_valid = 1;
+  auto stack = plain;
+  stack.single_layer_stacked = 1;
+  CHECK(stack != plain);
 }
 
 // xenia-canary 19da17403: linear mip row blocks are aligned to max(256 / block size, 32), not

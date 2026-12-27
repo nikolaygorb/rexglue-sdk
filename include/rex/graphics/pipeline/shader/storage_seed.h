@@ -13,6 +13,8 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace rex::graphics {
 
@@ -28,6 +30,9 @@ struct StorageFormat {
   // head (the hash, then a 32-bit field whose low 31 bits are the ucode's
   // dword count) and the ucode, which the hash covers.
   size_t record_size = 0;
+  // Older versions with the same records, as they stand in the last 4 bytes of
+  // the header: a file with one of them is read as the running version's.
+  std::span<const uint32_t> compatible_versions = {};
 };
 
 enum class SeedResult {
@@ -54,6 +59,13 @@ struct SeedOutcome {
 // was.
 SeedOutcome SeedStorageFile(const std::filesystem::path& shipped, const std::filesystem::path& user,
                             const StorageFormat& format);
+// The same, from a shipped file's bytes.
+SeedOutcome SeedStorageBytes(const std::vector<uint8_t>& shipped, const std::filesystem::path& user,
+                             const StorageFormat& format);
+
+// The identities of the valid records in a storage file.
+std::unordered_set<uint64_t> ReadStorageHashes(const std::filesystem::path& path,
+                                               const StorageFormat& format);
 
 // Seeds the player's storage file `user_file` from the file of the same name in
 // the shader cache shipped with the title (shader_cache_shipped, by default
@@ -62,5 +74,9 @@ SeedOutcome SeedStorageFile(const std::filesystem::path& shipped, const std::fil
 // Logs what it did.
 void SeedFromShippedShaderCache(const std::filesystem::path& user_file,
                                 const StorageFormat& format);
+
+// The shader recipes (recipes.h) shipped in the same folder, for the title
+// whose storage file `user_file` is.
+std::filesystem::path GetShippedRecipesPath(const std::filesystem::path& user_file);
 
 }  // namespace rex::graphics

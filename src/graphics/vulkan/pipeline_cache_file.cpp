@@ -21,6 +21,45 @@
 
 namespace rex::graphics::vulkan {
 
+namespace {
+
+// 'RXPC'.
+constexpr uint32_t kTrailerMagic = 0x43505852;
+
+struct Trailer {
+  uint32_t magic;
+  uint32_t code_version;
+  uint64_t data_size;
+  uint64_t base_size;
+};
+static_assert(sizeof(Trailer) == 24);
+
+bool WriteFile(const std::filesystem::path& path, const std::vector<uint8_t>& data,
+               const Trailer* trailer) {
+  std::filesystem::path temporary_path = path;
+  temporary_path += ".tmp";
+  FILE* file = rex::filesystem::OpenFile(temporary_path, "wb");
+  if (!file) {
+    return false;
+  }
+  bool written = fwrite(data.data(), 1, data.size(), file) == data.size();
+  if (trailer) {
+    written = written && fwrite(trailer, sizeof(*trailer), 1, file) == 1;
+  }
+  written &= fclose(file) == 0;
+  std::error_code error_code;
+  if (written) {
+    std::filesystem::rename(temporary_path, path, error_code);
+  }
+  if (!written || error_code) {
+    std::filesystem::remove(temporary_path, error_code);
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 PipelineCacheFileStamp PipelineCacheFileStamp::Of(const std::vector<uint8_t>& data) {
   PipelineCacheFileStamp stamp;
   stamp.size = data.size();
@@ -53,23 +92,37 @@ std::vector<uint8_t> ReadPipelineCacheFile(const std::filesystem::path& path) {
 }
 
 bool WritePipelineCacheFile(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
-  std::filesystem::path temporary_path = path;
-  temporary_path += ".tmp";
-  FILE* file = rex::filesystem::OpenFile(temporary_path, "wb");
-  if (!file) {
-    return false;
+  return WriteFile(path, data, nullptr);
+}
+
+std::vector<uint8_t> ReadTaggedPipelineCacheFile(const std::filesystem::path& path,
+                                                 PipelineCacheFileTag& tag_out) {
+  tag_out = {};
+  std::vector<uint8_t> data = ReadPipelineCacheFile(path);
+  Trailer trailer;
+  if (data.size() < sizeof(trailer)) {
+    return {};
   }
-  bool written = fwrite(data.data(), 1, data.size(), file) == data.size();
-  written &= fclose(file) == 0;
-  std::error_code error_code;
-  if (written) {
-    std::filesystem::rename(temporary_path, path, error_code);
+  const size_t data_size = data.size() - sizeof(trailer);
+  std::memcpy(&trailer, data.data() + data_size, sizeof(trailer));
+  if (trailer.magic != kTrailerMagic || trailer.data_size != data_size) {
+    return {};
   }
-  if (!written || error_code) {
-    std::filesystem::remove(temporary_path, error_code);
-    return false;
-  }
-  return true;
+  data.resize(data_size);
+  tag_out.code_version = trailer.code_version;
+  tag_out.base_size = trailer.base_size;
+  return data;
+}
+
+bool WriteTaggedPipelineCacheFile(const std::filesystem::path& path,
+                                  const std::vector<uint8_t>& data,
+                                  const PipelineCacheFileTag& tag) {
+  const Trailer trailer = {kTrailerMagic, tag.code_version, data.size(), tag.base_size};
+  return WriteFile(path, data, &trailer);
+}
+
+bool IsPipelineCacheOversized(uint64_t size, uint64_t base_size, uint64_t limit) {
+  return limit && size > limit && size / 2 >= base_size;
 }
 
 const char* PipelineCacheHeaderMismatch(const std::vector<uint8_t>& data, uint32_t vendor_id,

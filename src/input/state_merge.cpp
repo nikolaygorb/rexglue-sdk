@@ -43,6 +43,18 @@ void MergeInto(X_INPUT_STATE& dst, const X_INPUT_STATE& src) {
   }
 }
 
+uint16_t CancelOppositeDpadDirections(uint16_t buttons) {
+  constexpr uint16_t vertical = X_INPUT_GAMEPAD_DPAD_UP | X_INPUT_GAMEPAD_DPAD_DOWN;
+  constexpr uint16_t horizontal = X_INPUT_GAMEPAD_DPAD_LEFT | X_INPUT_GAMEPAD_DPAD_RIGHT;
+  if ((buttons & vertical) == vertical) {
+    buttons &= ~vertical;
+  }
+  if ((buttons & horizontal) == horizontal) {
+    buttons &= ~horizontal;
+  }
+  return buttons;
+}
+
 bool IsNeutral(const X_INPUT_GAMEPAD& gamepad) {
   if (static_cast<uint16_t>(gamepad.buttons) != 0) {
     return false;

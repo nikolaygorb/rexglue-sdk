@@ -123,6 +123,25 @@ class IGraphicsSystem {
   }
 
   virtual void Shutdown() = 0;
+
+  // How far InitializeShaderStorage's work has got, after its callback too, as
+  // pipelines are created in the background: done of total. False when it
+  // isn't known (nothing should wait for it then). Any thread.
+  virtual bool GetShaderStorageProgress(uint32_t& done, uint32_t& total) const {
+    (void)done;
+    (void)total;
+    return false;
+  }
+
+  // The title has created a shader (rex/graphics/title_shader.h): what is
+  // stored for it can be made before its first draw. ucode: big-endian, before
+  // Direct3D writes a vertex declaration into it; only read during the call.
+  // Any thread.
+  virtual void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) {
+    (void)pixel;
+    (void)ucode;
+    (void)dword_count;
+  }
 };
 
 }  // namespace rex::system

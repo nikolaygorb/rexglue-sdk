@@ -12,6 +12,8 @@ add_executable(unit_tests
     kernel/session_stats_test.cpp
     kernel/notify_listener_test.cpp
     kernel/speaker_config_test.cpp
+    kernel/audio_ducker_test.cpp
+    kernel/dialog_input_test.cpp
     kernel/workspace_test.cpp
     kernel/bug_check_test.cpp
     ppc/reservation_test.cpp
@@ -21,9 +23,11 @@ add_executable(unit_tests
     ui/overlay_font_test.cpp
     ui/guest_output_liveness_test.cpp
     ui/shader_compile_filter_test.cpp
+    ui/shader_compile_gate_test.cpp
     ui/display_aspect_test.cpp
     ui/deferred_call_test.cpp
     ui/window_dispatch_test.cpp
+    ui/presenter_focus_recovery_test.cpp
     ui/dxgi_present_mode_test.cpp
     ui/focus_log_test.cpp
     ui/sdl_fullscreen_mode_test.cpp
@@ -38,14 +42,17 @@ add_executable(unit_tests
     kernel/format_test.cpp
     kernel/crt_secure_test.cpp
     kernel/bignum_rsa_test.cpp
+    kernel/xecrypt_signature_test.cpp
     kernel/xecrypt_md5_test.cpp
     kernel/ob_name_test.cpp
     kernel/xnet_startup_params_test.cpp
     kernel/wsa_startup_test.cpp
+    kernel/random_bytes_test.cpp
     kernel/mutant_and_wait_test.cpp
     kernel/file_segments_test.cpp
     kernel/xnaddr_test.cpp
     kernel/socket_bind_port_test.cpp
+    kernel/guest_fd_set_test.cpp
     kernel/critical_section_test.cpp
     core/cvar_test.cpp
     launcher/settings_test.cpp
@@ -98,6 +105,8 @@ add_executable(unit_tests
     ppc/upstream_multiply_add_test.cpp
     system/guest_path_test.cpp
     system/xsocket_accept_test.cpp
+    system/xsocket_send_test.cpp
+    system/xsocket_options_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     system/content_name_test.cpp
@@ -111,6 +120,7 @@ add_executable(unit_tests
     audio/xma_work_test.cpp
     audio/audio_output_fallback_test.cpp
     audio/audio_health_test.cpp
+    audio/output_mute_test.cpp
     audio/audio_callback_pacer_test.cpp
     input/input_assignment_test.cpp
     input/mnk_stick_test.cpp
@@ -180,6 +190,7 @@ add_executable(unit_tests
     graphics/event_write_shd_test.cpp
     graphics/frame_stats_test.cpp
     graphics/storage_seed_test.cpp
+    graphics/shader_restore_test.cpp
     graphics/native_scale_test.cpp
     graphics/native_edram_tiles_test.cpp
     graphics/native_edram_ownership_test.cpp
@@ -251,6 +262,8 @@ if(REXGLUE_USE_VULKAN)
         ${PROJECT_SOURCE_DIR}/src/graphics/native/draw_state.cpp
         # The driver cache file (header check, stamp, atomic write; no device).
         graphics/pipeline_cache_file_test.cpp
+        graphics/native_pipeline_storage_policy_test.cpp
+        graphics/native_pass_pipelines_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/vulkan/pipeline_cache_file.cpp
         # The SPIR-V translator (both Vulkan renderers), as shader_spirv_fuzzer
         # builds it.

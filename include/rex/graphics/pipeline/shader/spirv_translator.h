@@ -30,12 +30,22 @@ namespace rex::graphics {
 class SpirvShaderTranslator : public ShaderTranslator {
  public:
   union Modification {
-    // If anything in this is structure is changed in a way not compatible with
-    // the previous layout, invalidate the pipeline storages by increasing this
-    // version number (0xYYYYMMDD), which is added to the pipeline description
-    // version by CombinePipelineStorageVersions.
+    // Layout version (0xYYYYMMDD): increase it only when anything in this
+    // structure (a field, its place or its meaning) is changed in a way not
+    // compatible with the previous layout. The native renderer's stored
+    // pipeline descriptions of another layout are dropped, and players collect
+    // them again while playing. spirv_translator_test pins the layout.
     static constexpr uint32_t kVersion = 0x20261221;
-    // Added to kVersion for the classic Vulkan fragment-interlock path.
+    // Generated code version (0xYYYYMMDD): increase it whenever the same
+    // shader and modification translate to other SPIR-V. The native renderer
+    // then drops only the driver's cache: the descriptions are still right,
+    // and are translated and compiled again from the guest shaders. The
+    // classic Vulkan renderer drops both.
+    static constexpr uint32_t kCodeVersion = 0x20261229;
+    static_assert(kCodeVersion >= kVersion);
+    // Versions before the two were told apart, all of kVersion's layout.
+    static constexpr uint32_t kSameLayoutVersions[] = {0x20261226, 0x20261227, 0x20261228};
+    // Added to kCodeVersion for the classic Vulkan fragment-interlock path.
     // Changes local to FSI need not invalidate host-render-target storage.
     static constexpr uint32_t kInterlockRevision = 1;
 
@@ -360,6 +370,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     //   bits 4:5 = xenos::TextureSign
     // bit 24 = normalized num_format
     // bit 26 = point sampled fetch constant
+    // bits 27, 28 = filters of an integer num_format (see point_fetch.h)
     // Zero means no conversion.
     uint32_t texture_integer_scale_bits[32];
 

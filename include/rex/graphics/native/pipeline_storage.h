@@ -12,14 +12,22 @@
 
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <future>
+#include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <rex/graphics/native/draw_state.h>
+#include <rex/graphics/native/pass_pipelines.h>
 #include <rex/graphics/native/pipelines.h>
+#include <rex/graphics/pipeline/shader/recipes.h>
 #include <rex/graphics/pipeline/shader/storage.h>
 #include <rex/graphics/vulkan/pipeline_cache_file.h>
 
@@ -46,14 +54,30 @@ struct NativePipelineDescription {
   PipelineState state;
   uint8_t padding[8 - (sizeof(Pipelines::RenderPassKey) + sizeof(PipelineState)) % 8];
 
-  // Any change to this, to PipelineState or to RenderPassKey changes it.
+  // Any change to this, to PipelineState or to RenderPassKey changes it (and
+  // drops what players have collected).
   static constexpr uint32_t kVersion = 0x20261110;
 };
+// The layout of kVersion, field by field: when one of these fails, the stored
+// files hold something else, and kVersion must change with it.
+static_assert(sizeof(PipelineState) == 53 && offsetof(PipelineState, depth_bias) == 8 &&
+              offsetof(PipelineState, stencil_front) == 13 &&
+              offsetof(PipelineState, color) == 21 && sizeof(PipelineState::ColorTarget) == 8);
+static_assert(sizeof(Pipelines::RenderPassKey) == 24 &&
+              offsetof(Pipelines::RenderPassKey, depth) == 16 &&
+              offsetof(Pipelines::RenderPassKey, samples) == 20);
+static_assert(sizeof(NativePipelineDescription) == 112 &&
+              offsetof(NativePipelineDescription, render_pass) == 32 &&
+              offsetof(NativePipelineDescription, state) == 56);
 static_assert(sizeof(NativePipelineDescription) ==
                   sizeof(uint64_t) * 4 + sizeof(Pipelines::RenderPassKey) +
                       sizeof(PipelineState) +
                       sizeof(NativePipelineDescription::padding),
               "NativePipelineDescription is stored and hashed as memory");
+
+class Composites;
+class EdramTransfers;
+class ResolvePass;
 
 struct NativePipelineStoredDescription {
   uint64_t description_hash;
@@ -62,7 +86,8 @@ struct NativePipelineStoredDescription {
 
 // The guest shaders in the SDK's shader storage (<title>.xsh, shared with the
 // other backends) and the native pipelines in <title>.native.vk.xpso, plus
-// the driver's pipeline cache in <title>.native.vk.bin (local). Load creates
+// the driver's pipeline cache in <title>.native.<GPU>.vk.bin and the pipelines
+// of the renderer's own passes in <title>.native.<GPU>.passes (local). Load creates
 // every stored pipeline in the background (Pipelines' workers); a draw that
 // needs one before it is done waits for it as for any other. Command
 // processor thread only.
@@ -74,18 +99,60 @@ class PipelineStorage {
   ~PipelineStorage();
 
   void Initialize(Shaders& shaders, Pipelines& pipelines);
+  // The renderer's passes whose pipelines are remembered as well, kept until
+  // Shutdown; null: not that one.
+  struct Passes {
+    EdramTransfers* transfers = nullptr;
+    ResolvePass* resolve = nullptr;
+    Composites* composites = nullptr;
+  };
+  void SetPasses(const Passes& passes) { passes_ = passes; }
   // Saves and closes the storage open (if any).
   void Shutdown();
 
+  // The device the pipelines are for.
+  struct Device {
+    uint32_t vendor_id = 0;
+    uint32_t device_id = 0;
+    bool sample_rate_shading = false;
+    // What the guest's D24S8 and D24FS8 are drawn with.
+    VkFormat depth_unorm24 = VK_FORMAT_UNDEFINED;
+    VkFormat depth_float24 = VK_FORMAT_UNDEFINED;
+    // The renderer's resolution scale, in quarters.
+    uint32_t scale4 = kScale4Min;
+  };
+
   // Opens the title's storage (closing the one open), loads its shaders and
   // queues its pipelines; blocking: also waits until they are created.
-  void Load(const std::filesystem::path& cache_root, uint32_t title_id, bool blocking);
+  void Load(const std::filesystem::path& cache_root, uint32_t title_id, const Device& device,
+            bool blocking);
+
+  // Of the last Load's pipelines, the passes' included. Any thread.
+  void GetProgress(uint32_t& done, uint32_t& total) const {
+    total = progress_total_.load(std::memory_order_acquire);
+    // First what isn't handed to the workers: one being handed over is counted
+    // twice then, not missed.
+    uint32_t left = progress_ahead_.load(std::memory_order_acquire);
+    if (total) {
+      left += pipelines_->warmup_left();
+    }
+    done = total - std::min(left, total);
+  }
 
   bool is_active() const { return writer_.is_active(); }
   // A shader a draw uses, written once per storage.
   void StoreShader(const Shader& shader);
   // A pipeline a draw has just requested for the first time.
   void StorePipeline(const NativePipelineDescription& description);
+
+  // Whether some stored pipelines wait for a shader that isn't stored. Any
+  // thread.
+  bool awaits_shaders() const { return awaits_shaders_.load(std::memory_order_relaxed); }
+  // The title has created a shader (ucode: big-endian, before Direct3D writes
+  // a vertex declaration into it): what draws will use of it is stored, and
+  // the stored pipelines that waited for it are made in the background,
+  // before their first draws.
+  void PrepareShader(bool pixel, std::span<const uint32_t> ucode);
 
   // Flush shader and pipeline descriptions periodically. After new pipelines,
   // while the pipeline workers are idle, save a bounded driver cache in the
@@ -103,14 +170,51 @@ class PipelineStorage {
   // Snapshots the driver's cache (any thread: Vulkan synchronizes it; not while
   // it is replaced) and writes it unless it is the file's bytes (`last`).
   static SaveResult SaveDriverCache(Pipelines& pipelines, const std::filesystem::path& path,
-                                    size_t max_size, const vulkan::PipelineCacheFileStamp& last);
+                                    size_t max_size, const vulkan::PipelineCacheFileStamp& last,
+                                    uint64_t base_size);
+  // The driver's cache file of this GPU, or nothing when it is to start empty.
+  std::vector<uint8_t> ReadDriverCache();
   void FlushDriverCache();
+  enum class Queued {
+    kYes,
+    kNoShader,
+    kFailed,
+    // In the background: its shaders are being translated.
+    kNotYet,
+  };
+  // Hands a stored pipeline to the workers. Its translations are made on the
+  // calling thread if they aren't yet, or, in the background, after those the
+  // draws wait for.
+  Queued QueueStoredPipeline(const NativePipelineDescription& description, bool in_background);
+  bool HasShaders(const NativePipelineDescription& description) const;
+  // The stored pipelines without their shaders, and how to know these when the
+  // title creates them.
+  void AwaitShaders(std::vector<NativePipelineDescription> pipelines,
+                    const std::filesystem::path& recipes_path);
+  void QueuePreparedPipelines();
   void FinishSave();
+  // The passes' pipelines used in earlier runs, made on this thread.
+  void ReadPassPipelines();
+  void MakePassPipelines(uint32_t scale4);
+  void SetPassPipelineCache(VkPipelineCache pipeline_cache);
+  // Of the passes, made so far.
+  size_t PassPipelineCount() const;
+  // The passes' file when it is to change: empty otherwise. Remembers it as
+  // written.
+  std::vector<uint8_t> TakePassPipelinesToSave();
+  // Of all pipelines: another count than at the last save, something to save.
+  uint64_t RequestCount() const {
+    return pipelines_->pipeline_request_count() + PassPipelineCount();
+  }
 
   Shaders* shaders_ = nullptr;
   Pipelines* pipelines_ = nullptr;
   ShaderStorageWriter<NativePipelineStoredDescription> writer_;
+  Passes passes_;
   std::filesystem::path pipeline_cache_path_;
+  std::filesystem::path pass_pipelines_path_;
+  // What the passes' file holds.
+  std::vector<PassPipelineKey> stored_passes_;
   std::chrono::steady_clock::time_point last_save_;
   std::chrono::steady_clock::time_point last_description_flush_;
   uint64_t saved_pipeline_count_ = 0;
@@ -118,11 +222,29 @@ class PipelineStorage {
   // The bytes of the driver cache file, as loaded or last written: the warm-up
   // recreates every stored pipeline, which alone changes nothing to save.
   vulkan::PipelineCacheFileStamp saved_cache_stamp_;
+  // PipelineCacheFileTag::base_size to write; 0 while this session's cache
+  // started empty: the size written is then the base.
+  uint64_t driver_cache_base_size_ = 0;
   bool logged_large_cache_ = false;
   // The stored pipelines queued at Load, logged once all are created.
   uint32_t warmup_count_ = 0;
+  // GetProgress: all, and those neither made nor handed to the workers yet.
+  std::atomic<uint32_t> progress_total_{0};
+  std::atomic<uint32_t> progress_ahead_{0};
   std::chrono::steady_clock::time_point warmup_start_;
   std::future<SaveResult> saver_;
+
+  // Stored pipelines without their shaders, and those shaders' hashes.
+  std::vector<NativePipelineDescription> awaiting_;
+  std::unordered_set<uint64_t> awaited_shaders_;
+  // Of awaited vertex shaders, by ShaderRecipe::key.
+  std::unordered_multimap<uint64_t, ShaderRecipe> awaited_recipes_;
+  // True until the first Load says otherwise: the title may be faster.
+  std::atomic<bool> awaits_shaders_{true};
+  // Their shaders have come: being translated.
+  std::vector<NativePipelineDescription> prepared_;
+  uint32_t prepared_shader_count_ = 0;
+  uint32_t prepared_pipeline_count_ = 0;
 };
 
 }  // namespace rex::graphics::native

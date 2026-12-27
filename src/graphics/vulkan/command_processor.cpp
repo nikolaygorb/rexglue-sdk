@@ -129,7 +129,8 @@ REXCVAR_DEFINE_INT32(vulkan_render_target_trim_percent, 0, "GPU/Vulkan",
 REXCVAR_DEFINE_INT32(vulkan_submission_draw_limit, -1, "GPU/Vulkan",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into the Windows 2 s GPU timeout): "
-                     "-1 = 1000 on integrated GPUs with a small carve-out, else none; 0 = none")
+                     "-1 = on integrated GPUs 100 on Windows, 1000 elsewhere, else none; "
+                     "0 = none")
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
@@ -4492,7 +4493,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       submission_watch::ShouldSplit(
           draws_in_submission,
           submission_watch::DrawLimit(REXCVAR_GET(vulkan_submission_draw_limit),
-                                      device_memory::Get().integrated()))) {
+                                      integrated_gpu_ || device_memory::Get().integrated()))) {
     if (EndSubmission(false)) {
       ++submission_splits;
     }

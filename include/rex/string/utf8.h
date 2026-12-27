@@ -35,6 +35,10 @@ size_t utf8_count(const std::string_view view);
 // isn't, so names from files are checked before they become paths.
 bool utf8_is_valid(const std::string_view view);
 
+// Guest ANSI strings may use Windows-1252. Keep valid UTF-8 verbatim and
+// decode the legacy byte encoding when it is not valid UTF-8.
+std::string guest_ansi_to_utf8(std::string_view view);
+
 std::string utf8_lower_ascii(const std::string_view view);
 std::string utf8_upper_ascii(const std::string_view view);
 

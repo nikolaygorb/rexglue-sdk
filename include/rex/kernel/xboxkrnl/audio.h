@@ -2,6 +2,7 @@
 /**
  * @file        rex/kernel/xboxkrnl/audio.h
  * @brief       Speaker configuration values reported by XAudioGetSpeakerConfig
+ *              and the ducker settings titles read
  *
  * @copyright   Copyright (c) 2026 ReXGlue fork contributors
  *              All rights reserved.
@@ -10,6 +11,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -43,5 +45,25 @@ inline std::optional<uint32_t> SpeakerConfigFromSetting(std::string_view setting
   }
   return std::nullopt;
 }
+
+// The console's ducker lowers the game's sound while a chat voice is heard.
+// Titles that mix for themselves (XAudio2 and Wwise ones) read its settings and
+// apply it: they compare a channel's level with the threshold and, once it is
+// reached, lower the others to the level for the hold time.
+//
+// There is no chat to duck for, so until a title sets its own values the
+// threshold is one no level reaches and the level changes nothing. The times
+// are never used then; they are not 0 because titles divide by what they make
+// of them. The console's own defaults are not known.
+struct DuckerSettings {
+  static constexpr float kUnreachableThreshold = 1.0e9f;
+
+  std::atomic<bool> enabled{false};
+  std::atomic<float> level{1.0f};
+  std::atomic<float> threshold{kUnreachableThreshold};
+  std::atomic<float> attack_time{1.0f};
+  std::atomic<float> release_time{1.0f};
+  std::atomic<float> hold_time{1.0f};
+};
 
 }  // namespace rex::kernel::xboxkrnl

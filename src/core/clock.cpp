@@ -32,7 +32,7 @@ REXCVAR_DEFINE_BOOL(clock_source_raw, false, "Clock", "Use raw clock source with
 namespace rex::chrono {
 
 // Time scalar applied to all time operations.
-double guest_time_scalar_ = 1.0;
+std::atomic<double> guest_time_scalar_{1.0};
 // Tick frequency of guest.
 uint64_t guest_tick_frequency_ = Clock::host_tick_frequency_platform();
 // Base FILETIME of the guest system from app start.
@@ -82,12 +82,13 @@ void RecomputeGuestTickScalar() {
   auto frac = std::make_pair(guest_tick_frequency_, Clock::QueryHostTickFrequency());
   // Doing it this way ensures we don't mess up our frequency scaling and
   // precisely controls the precision the guest_time_scalar_ can have.
-  if (guest_time_scalar_ > 1.0) {
-    frac.first *= static_cast<uint64_t>(guest_time_scalar_ * 10.0);
+  const double scalar = guest_time_scalar_.load(std::memory_order_relaxed);
+  if (scalar > 1.0) {
+    frac.first *= static_cast<uint64_t>(scalar * 10.0);
     frac.second *= 10;
   } else {
     frac.first *= 10;
-    frac.second *= static_cast<uint64_t>(10.0 / guest_time_scalar_);
+    frac.second *= static_cast<uint64_t>(10.0 / scalar);
   }
   // Keep this a rational calculation and reduce the fraction
   reduce_fraction(frac);
@@ -169,7 +170,7 @@ uint64_t Clock::QueryHostTickCount() {
 }
 
 double Clock::guest_time_scalar() {
-  return guest_time_scalar_;
+  return guest_time_scalar_.load(std::memory_order_relaxed);
 }
 
 void Clock::set_guest_time_scalar(double scalar) {
@@ -177,7 +178,7 @@ void Clock::set_guest_time_scalar(double scalar) {
     return;
   }
 
-  guest_time_scalar_ = scalar;
+  guest_time_scalar_.store(scalar, std::memory_order_relaxed);
   RecomputeGuestTickScalar();
 }
 

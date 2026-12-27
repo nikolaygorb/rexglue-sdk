@@ -8,9 +8,16 @@
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
  */
+#include <atomic>
 #include <mutex>
 
 #include <rex/audio/downmix.h>
+#include <rex/audio/flags.h>
+#include <rex/cvar.h>
+
+REXCVAR_DEFINE_BOOL(audio_mute_unfocused, false, "Audio",
+                    "Mute audio output while the game's window is in the background (without the "
+                    "keyboard focus). The game itself keeps running");
 
 namespace rex::audio {
 namespace {
@@ -22,6 +29,7 @@ std::mutex g_mutex;
 StereoFold g_fold = {};
 SurroundMix g_mix = {};
 float g_gain = 1.0f;
+std::atomic<bool> g_window_focused{true};
 
 }  // namespace
 
@@ -53,6 +61,15 @@ void SetOutputGain(float linear) {
 float GetOutputGain() {
   std::lock_guard<std::mutex> lock(g_mutex);
   return g_gain;
+}
+
+void SetOutputWindowFocused(bool focused) {
+  g_window_focused.store(focused, std::memory_order_relaxed);
+}
+
+bool IsOutputMuted() {
+  return REXCVAR_GET(audio_mute) ||
+         (REXCVAR_GET(audio_mute_unfocused) && !g_window_focused.load(std::memory_order_relaxed));
 }
 
 }  // namespace rex::audio

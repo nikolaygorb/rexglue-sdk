@@ -131,3 +131,36 @@ TEST_CASE("Pipeline cache file write failure keeps the old file",
   CHECK(fs::is_directory(path));
   CHECK_FALSE(fs::exists(scratch.root / "cache.bin.tmp"));
 }
+
+TEST_CASE("Tagged pipeline cache file gives the driver's data back without the trailer",
+          "[graphics][pipeline_cache_file]") {
+  Scratch scratch("tagged");
+  const fs::path path = scratch.root / "cache.bin";
+  const std::vector<uint8_t> data = MakeCache();
+  REQUIRE(WriteTaggedPipelineCacheFile(path, data, {0x20261228, 1234}));
+  PipelineCacheFileTag tag;
+  CHECK(ReadTaggedPipelineCacheFile(path, tag) == data);
+  CHECK(tag.code_version == 0x20261228);
+  CHECK(tag.base_size == 1234);
+
+  // Without a trailer (written before there was one), or cut off: not used.
+  REQUIRE(WritePipelineCacheFile(path, data));
+  CHECK(ReadTaggedPipelineCacheFile(path, tag).empty());
+  CHECK(tag.code_version == 0);
+  REQUIRE(WriteTaggedPipelineCacheFile(path, data, {1, 2}));
+  fs::resize_file(path, fs::file_size(path) - 1);
+  CHECK(ReadTaggedPipelineCacheFile(path, tag).empty());
+  CHECK(ReadTaggedPipelineCacheFile(scratch.root / "missing.bin", tag).empty());
+}
+
+TEST_CASE("Pipeline cache starts again when it has outgrown its use",
+          "[graphics][pipeline_cache_file]") {
+  CHECK_FALSE(IsPipelineCacheOversized(100, 50, 256));
+  CHECK(IsPipelineCacheOversized(300, 100, 256));
+  CHECK(IsPipelineCacheOversized(300, 0, 256));
+  // A title that needs more than the limit isn't compiled anew at every start.
+  CHECK_FALSE(IsPipelineCacheOversized(300, 290, 256));
+  CHECK(IsPipelineCacheOversized(600, 290, 256));
+  // No limit.
+  CHECK_FALSE(IsPipelineCacheOversized(1ull << 40, 0, 0));
+}

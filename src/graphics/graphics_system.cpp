@@ -485,6 +485,17 @@ void GraphicsSystem::InitializeShaderStorage(const std::filesystem::path& cache_
   }
 }
 
+bool GraphicsSystem::GetShaderStorageProgress(uint32_t& done, uint32_t& total) const {
+  return REXCVAR_GET(store_shaders) && command_processor_ &&
+         command_processor_->GetShaderStorageProgress(done, total);
+}
+
+void GraphicsSystem::PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) {
+  if (REXCVAR_GET(store_shaders) && command_processor_) {
+    command_processor_->PrepareShader(pixel, ucode, dword_count);
+  }
+}
+
 void GraphicsSystem::RequestFrameTrace() {
   const std::string& prefix = REXCVAR_GET(trace_gpu_prefix);
   if (prefix.empty()) {

@@ -19,6 +19,9 @@ namespace xam {
 
 bool xeXamIsUIActive();
 
+X_RESULT GetPrivateEnumStructureFromHandle(system::util::ObjectTable& objects, uint32_t handle,
+                                           rex::be<uint32_t>* out_object_ptr);
+
 // XamUserGetSigninState for user_index; 0 when nobody is signed in there.
 uint32_t xeXamUserGetSigninState(uint32_t user_index);
 

@@ -24,6 +24,19 @@ REXCVAR_DEFINE_BOOL(native_2x_msaa, true, "GPU", "Enable native 2x MSAA");
 // only with D3D12, so the definition must not live there.
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
                     "Scale texture offsets with draw resolution");
+REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_alignment, true, "GPU/Shader",
+                    "With resolution scaling, keep the part of the texture offsets that lines "
+                    "texels up with pixels (shared by all the fetches of a texture, such as the "
+                    "half-texel one) in guest texels, scaling only the distance between samples. "
+                    "Has no effect with draw_resolution_scaled_half_pixel_offset or without "
+                    "draw_resolution_scaled_texture_offsets.")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// Also read by the translators (GetTextureAlignmentOffset).
+REXCVAR_DEFINE_BOOL(draw_resolution_scaled_half_pixel_offset, false, "GPU",
+                    "With resolution scaling, apply the Direct3D 9 half-pixel offset as half a "
+                    "host pixel instead of half a guest pixel. Every host pixel of a render "
+                    "target stays covered, so scaled resolves need no edge fill and resolve "
+                    "boundaries inside the frame (predicated tiling) show no seam.");
 REXCVAR_DEFINE_BOOL(precise_interpolation, true, "GPU",
                     "Interpolate pixel shader inputs manually from the per-vertex values (Vulkan "
                     "with VK_KHR_fragment_shader_barycentric) to avoid host interpolation "

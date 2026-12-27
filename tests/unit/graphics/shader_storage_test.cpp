@@ -284,6 +284,51 @@ TEST_CASE("Shader storage discards pipelines of another version", "[graphics][sh
   writer.ShutdownShaderStorage();
 }
 
+// An SDK update that changes the shaders generated, not the descriptions.
+TEST_CASE("Shader storage keeps pipelines of a compatible version", "[graphics][shader_storage]") {
+  Scratch scratch("compatible_version");
+  Load(scratch.root);
+  fs::path pipeline_path = GetShaderStorageShareableRoot(scratch.root) / "4D5307E6.test.xpso";
+  const TestPipelineStoredDescription stored = MakePipeline(1, 2, 3, 4);
+  {
+    FILE* file = rex::filesystem::OpenFile(pipeline_path, "ab");
+    REQUIRE(file);
+    fwrite(&stored, sizeof(stored), 1, file);
+    fclose(file);
+  }
+
+  auto open = [&](uint32_t version, std::vector<uint32_t> compatible, bool& invalidated) {
+    ShaderStorageWriter<TestPipelineStoredDescription> writer;
+    auto config = TestConfig();
+    config.version = version;
+    config.compatible_versions = std::move(compatible);
+    std::vector<TestPipelineStoredDescription> pipelines;
+    REQUIRE(writer.InitializeShaderStorage(
+        scratch.root, kTestTitleId, config,
+        [](xenos::ShaderType, const uint32_t*, uint32_t, uint64_t) { return true; }, nullptr,
+        pipelines));
+    invalidated = writer.pipeline_storage_invalidated();
+    writer.ShutdownShaderStorage();
+    return pipelines;
+  };
+
+  bool invalidated = true;
+  auto kept = open(kTestVersion + 5, {kTestVersion + 1, kTestVersion}, invalidated);
+  CHECK_FALSE(invalidated);
+  REQUIRE(kept.size() == 1);
+  CHECK(kept[0].description_hash == stored.description_hash);
+
+  // The file is the new version's now: read without the list.
+  kept = open(kTestVersion + 5, {}, invalidated);
+  CHECK_FALSE(invalidated);
+  CHECK(kept.size() == 1);
+
+  // A version not in the list is still dropped.
+  kept = open(kTestVersion + 9, {kTestVersion, kTestVersion + 1}, invalidated);
+  CHECK(invalidated);
+  CHECK(kept.empty());
+}
+
 TEST_CASE("Shader storage doesn't report a new pipeline file as invalidated",
           "[graphics][shader_storage]") {
   Scratch scratch("new_file");

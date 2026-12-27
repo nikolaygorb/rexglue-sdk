@@ -92,9 +92,9 @@ bool GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch
     mip_min_level = 0;
     mip_max_level = 0;
   } else {
-    mip_min_level = std::min(uint32_t(fetch.mip_min_level), size_mip_max_level);
-    mip_max_level =
-        std::max(std::min(uint32_t(fetch.mip_max_level), size_mip_max_level), mip_min_level);
+    // A MipMinLevel above MipMaxLevel reads MipMaxLevel (canary dad040183).
+    mip_max_level = std::min(uint32_t(fetch.mip_max_level), size_mip_max_level);
+    mip_min_level = std::min(uint32_t(fetch.mip_min_level), mip_max_level);
   }
   if (mip_max_level != 0) {
     if (mip_min_level != 0 && base_page == mip_page) {
@@ -199,12 +199,9 @@ bool GetPackedMipOffset(uint32_t width, uint32_t height, uint32_t depth,
     }
     if (offset < 4) {
       // Pack 1x1 Z mipmaps along Z - not reached for 2D.
-      uint32_t log2_depth = rex::log2_ceil(depth);
-      if (log2_depth > 1 + mip) {
-        z_blocks = (log2_depth - mip) * 4;
-      } else {
-        z_blocks = 4;
-      }
+      x_blocks = 0;
+      y_blocks = 0;
+      z_blocks = 4u << (std::max(rex::log2_ceil(depth), mip) - mip);
     } else {
       z_blocks = 0;
     }
@@ -221,7 +218,7 @@ TextureGuestLayout GetGuestTextureLayout(xenos::DataDimension dimension,
                                          uint32_t height_texels, uint32_t depth_or_array_size,
                                          bool is_tiled, xenos::TextureFormat format,
                                          bool has_packed_levels, bool has_base,
-                                         uint32_t max_level) {
+                                         uint32_t max_level, bool single_layer_stacked) {
   TextureGuestLayout layout;
 
   if (dimension == xenos::DataDimension::k1D) {
@@ -255,7 +252,8 @@ TextureGuestLayout GetGuestTextureLayout(xenos::DataDimension dimension,
     return layout;
   }
   // D3D's FindTextureSize aligns non-base 2D array levels to four slices.
-  uint32_t mip_array_size = dimension == xenos::DataDimension::k2DOrStacked && layout.array_size > 1
+  uint32_t mip_array_size = dimension == xenos::DataDimension::k2DOrStacked &&
+                                    (layout.array_size > 1 || single_layer_stacked)
                                 ? rex::align(layout.array_size, xenos::kTextureTileDepth)
                                 : layout.array_size;
 

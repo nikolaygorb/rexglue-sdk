@@ -34,6 +34,17 @@
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
 
+u32 ExAllocatePoolTypeWithTag_entry(u32 size, u32 tag, u32 pool);
+void ExFreePool_entry(mapped_void base_address);
+
+bool IsBuiltinObjectType(uint32_t globals, uint32_t type_ptr) {
+  if (!globals || type_ptr < globals) return false;
+  constexpr auto first = offsetof(KernelGuestGlobals, ExThreadObjectType);
+  constexpr auto last = offsetof(KernelGuestGlobals, ObSymbolicLinkObjectType);
+  const uint32_t offset = type_ptr - globals;
+  return offset >= first && offset <= last && (offset - first) % sizeof(X_OBJECT_TYPE) == 0;
+}
+
 namespace {
 
 // In front of the X_OBJECT_HEADER of a named object.
@@ -139,7 +150,13 @@ class XGuestObject : public XObject {
 };
 
 // Calls the type's allocate procedure; returns the allocation or 0.
-uint32_t AllocateObjectMemory(const X_OBJECT_TYPE& type, uint32_t size, uint32_t pool) {
+uint32_t AllocateObjectMemory(uint32_t type_ptr, const X_OBJECT_TYPE& type, uint32_t size,
+                              uint32_t pool) {
+  if (IsBuiltinObjectType(REX_KERNEL_STATE()->GetKernelGuestGlobals(), type_ptr)) {
+    // Built-in types in our static runtime have no executable guest allocator
+    // trampoline. Use the same host pool allocator exposed to the title.
+    return ExAllocatePoolTypeWithTag_entry(size, type.pool_tag, pool);
+  }
   if (!IsGuestFunction(type.constructor) || !XThread::IsInThread()) {
     return 0;
   }
@@ -162,9 +179,10 @@ void RunPendingGuestObjectDeletes() {
   auto* dispatcher = REX_KERNEL_STATE()->function_dispatcher();
   for (const PendingGuestObjectDelete& object : pending) {
     const auto* type = REX_KERNEL_MEMORY()->TranslateVirtual<const X_OBJECT_TYPE*>(object.type_ptr);
+    const bool builtin = IsBuiltinObjectType(REX_KERNEL_STATE()->GetKernelGuestGlobals(), object.type_ptr);
     const uint32_t delete_proc = type->unk_0C;
     const uint32_t free_proc = type->destructor;
-    if (IsGuestFunction(delete_proc)) {
+    if (!builtin && IsGuestFunction(delete_proc)) {
       uint64_t args[] = {object.body};
       dispatcher->Execute(thread_state, delete_proc, args, 1);
     }
@@ -173,6 +191,10 @@ void RunPendingGuestObjectDeletes() {
     if (REX_KERNEL_MEMORY()->TranslateVirtual<X_OBJECT_HEADER*>(allocation)->flags &
         kObjectHeaderNamedObject) {
       allocation -= uint32_t(sizeof(X_OBJECT_HEADER_NAME_INFO));
+    }
+    if (builtin) {
+      ExFreePool_entry(mapped_void(REX_KERNEL_MEMORY()->TranslateVirtual(allocation), allocation));
+      continue;
     }
     if (IsGuestFunction(free_proc)) {
       uint64_t args[] = {allocation};
@@ -212,7 +234,7 @@ u32 ObCreateObject_entry(ppc_ptr_t<X_OBJECT_TYPE> object_type,
 
   if (!attributes || !attributes->name_ptr) {
     uint32_t allocation =
-        AllocateObjectMemory(*object_type, object_size + sizeof(X_OBJECT_HEADER), pool);
+        AllocateObjectMemory(type_ptr, *object_type, object_size + sizeof(X_OBJECT_HEADER), pool);
     if (!allocation) {
       return X_STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -243,7 +265,7 @@ u32 ObCreateObject_entry(ppc_ptr_t<X_OBJECT_TYPE> object_type,
 
   // The name info, header, body and name string in one allocation.
   const uint32_t aligned_size = (object_size + 3) & ~3u;
-  uint32_t allocation = AllocateObjectMemory(
+  uint32_t allocation = AllocateObjectMemory(type_ptr,
       *object_type,
       name.length + aligned_size + uint32_t(sizeof(X_OBJECT_HEADER_NAME_INFO)) +
           uint32_t(sizeof(X_OBJECT_HEADER)),
@@ -530,8 +552,8 @@ u32 ObLookupAnyThreadByThreadId_entry(u32 thread_id, mapped_u32 out_object_ptr) 
 u32 ObCreateSymbolicLink_entry(ppc_ptr_t<X_ANSI_STRING> path_ptr,
                                ppc_ptr_t<X_ANSI_STRING> target_ptr) {
   auto path = xeObSymbolicLinkName(util::TranslateAnsiPath(REX_KERNEL_MEMORY(), path_ptr));
-  auto target = rex::string::utf8_canonicalize_guest_path(
-      util::TranslateAnsiPath(REX_KERNEL_MEMORY(), target_ptr));
+  auto target = rex::string::utf8_canonicalize_guest_path(rex::string::guest_ansi_to_utf8(
+      util::TranslateAnsiPath(REX_KERNEL_MEMORY(), target_ptr)));
 
   // A link that is already registered is not an error (4D5307DC expects success).
   std::string existing_target;

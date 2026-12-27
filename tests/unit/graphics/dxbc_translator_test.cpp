@@ -14,13 +14,16 @@
 
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <string>
 #include <vector>
 
+#include <rex/graphics/flags.h>
 #include <rex/graphics/format/ucode.h>
 #include <rex/graphics/pipeline/shader/dxbc.h>
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
+#include <rex/graphics/pipeline/texture/point_fetch.h>
 #include <rex/string/buffer.h>
 
 using namespace rex::graphics;
@@ -204,6 +207,33 @@ TEST_CASE("Stacked texture fetches with layer filtering translate to DXBC", "[gr
   }
 }
 
+TEST_CASE("Cube fetch offset Z is ignored in DXBC", "[graphics][shader]") {
+  constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
+  for (bool bindless : {false, true}) {
+    auto translate = [&](uint32_t offset) {
+      const uint32_t ucode[] = {
+          1 | (1 << 12) | (0b01 << 16), uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12, 0,
+          uint32_t(ucode::FetchOpcode::kTextureFetch) | (1 << 12) | (0b10'01'00u << 26),
+          (0 | (1 << 3) | (2 << 6) | (3 << 9)) | (kFetchConst << 12) | (kFetchConst << 14) |
+              (kFetchConst << 16) | (1u << 28),
+          (uint32_t(xenos::FetchOpDimension::kCube) << 14) | (offset << 26),
+      };
+      DxbcShader shader(xenos::ShaderType::kPixel, 0, ucode, std::size(ucode), std::endian::native);
+      rex::string::StringBuffer disasm;
+      shader.AnalyzeUcode(disasm);
+      DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID::kNvidia, bindless, false);
+      auto* translation = shader.GetOrCreateTranslation(translator.GetDefaultPixelShaderModification(
+          shader.GetDynamicAddressableRegisterCount(0)));
+      REQUIRE(translator.TranslateAnalyzedShader(*translation));
+      REQUIRE(translation->is_valid());
+      return translation->translated_binary();
+    };
+    const auto expected = translate(0);
+    CHECK(translate(1) == expected);
+    CHECK(translate(31) == expected);
+  }
+}
+
 namespace {
 
 // Translates to DXBC with the default modification; empty if not valid.
@@ -247,6 +277,73 @@ TEST_CASE("max4, cube and muls_prev2 translate to DXBC", "[graphics][shader]") {
       CHECK_FALSE(TranslateDxbc(xenos::ShaderType::kPixel, ucode, std::size(ucode)).empty());
     }
   }
+}
+
+// edge d8572d792, rexglue db2de673: dot products summed from the last component,
+// and the predicate of a vector setp co-issued with a scalar one. The semantics
+// are in alu_reference_test.cpp; here every variant must translate.
+TEST_CASE("Dot products and co-issued setp translate to DXBC", "[graphics][shader]") {
+  auto translate = [](ucode::AluVectorOpcode vector_opcode, ucode::AluScalarOpcode scalar_opcode,
+                      uint32_t src1) {
+    const uint32_t ucode[] = {
+        1 | (1 << 12),
+        uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+        0,
+        1u | (2u << 8) | (0b1111u << 16) | (0b0001u << 20) | (uint32_t(scalar_opcode) << 26),
+        0u,
+        (src1 << 8) | (uint32_t(vector_opcode) << 24) | (0b111u << 29),
+    };
+    return TranslateDxbc(xenos::ShaderType::kPixel, ucode, std::size(ucode));
+  };
+  for (auto vector_opcode : {ucode::AluVectorOpcode::kDp4, ucode::AluVectorOpcode::kDp3,
+                             ucode::AluVectorOpcode::kDp2Add}) {
+    // A square, and operands of different registers.
+    for (uint32_t src1 : {0u, 1u}) {
+      INFO("vector opcode " << uint32_t(vector_opcode) << ", src1 " << src1);
+      CHECK_FALSE(translate(vector_opcode, ucode::AluScalarOpcode::kRetainPrev, src1).empty());
+    }
+  }
+  CHECK_FALSE(
+      translate(ucode::AluVectorOpcode::kSetpEqPush, ucode::AluScalarOpcode::kSetpClr, 1).empty());
+}
+
+// edge 5d829fb1c, 8f2ab14eb (the choice of the offset is tested with the SPIR-V
+// translator).
+TEST_CASE("Scaled draws keep the alignment offset in guest texels in DXBC", "[graphics][shader]") {
+  constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
+  // exece of tfetch2D r1, r0.xy, tf0 with the offset (0.5, 0.5).
+  const uint32_t ucode[] = {
+      1 | (1 << 12) | (0b01 << 16),
+      uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+      0,
+      uint32_t(ucode::FetchOpcode::kTextureFetch) | (1 << 12) | (0b0100u << 26),
+      (0 | (1 << 3) | (2 << 6) | (3 << 9)) | (kFetchConst << 12) | (kFetchConst << 14) |
+          (kFetchConst << 16) | (1u << 28),
+      (uint32_t(xenos::FetchOpDimension::k2D) << 14) | (1u << 16) | (1u << 21),
+  };
+  auto translate = [&](uint32_t scale, bool alignment, bool scale_native) {
+    REXCVAR_SET(draw_resolution_scaled_texture_alignment, alignment);
+    DxbcShader shader(xenos::ShaderType::kPixel, 0, ucode, std::size(ucode), std::endian::native);
+    rex::string::StringBuffer disasm;
+    shader.AnalyzeUcode(disasm);
+    DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID::kNvidia, true, false,
+                                    false, false, scale, scale);
+    DxbcShaderTranslator::Modification modification(
+        translator.GetDefaultPixelShaderModification(shader.GetDynamicAddressableRegisterCount(0)));
+    modification.pixel.resolution_scale_native = scale_native;
+    Shader::Translation* translation = shader.GetOrCreateTranslation(modification.value);
+    const bool translated = translator.TranslateAnalyzedShader(*translation);
+    REXCVAR_SET(draw_resolution_scaled_texture_alignment, true);
+    REQUIRE(translated);
+    REQUIRE(translation->is_valid());
+    return translation->translated_binary();
+  };
+  for (uint32_t scale : {2u, 3u}) {
+    CAPTURE(scale);
+    CHECK(translate(scale, true, false) != translate(scale, false, false));
+    CHECK(translate(scale, true, true) == translate(scale, false, true));
+  }
+  CHECK(translate(1, true, false) == translate(1, false, false));
 }
 
 // edge 10e2b9646: a vertex shader's computed LOD without register gradients is
@@ -298,4 +395,43 @@ TEST_CASE("dst writes W of its second operand in DXBC", "[graphics][shader]") {
   REQUIRE_FALSE(plain.empty());
   CHECK(plain == translate(1u << 4));
   CHECK(plain != translate(1u << 6));
+}
+
+// edge 297b4e531 (see the SPIR-V translator's test).
+TEST_CASE("Point filters of a fetch instruction round scaled integers in DXBC",
+          "[graphics][shader]") {
+  constexpr uint32_t kPoint = uint32_t(xenos::TextureFilter::kPoint);
+  constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
+  constexpr uint32_t kBoth =
+      texture_util::kScaleBitsNoAnisotropy | texture_util::kScaleBitsNoMipBlend;
+  // exece of tfetch r1, r0.xyz, tf0.
+  const auto translate = [&](uint32_t mag_min, xenos::FetchOpDimension dimension) {
+    const uint32_t ucode[] = {
+        1 | (1 << 12) | (0b01 << 16),
+        uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12,
+        0,
+        uint32_t(ucode::FetchOpcode::kTextureFetch) | (1 << 12) | (0b10'01'00u << 26),
+        (0 | (1 << 3) | (2 << 6) | (3 << 9)) | (mag_min << 12) | (mag_min << 14) |
+            (kFetchConst << 16) | (uint32_t(xenos::AnisoFilter::kUseFetchConst) << 18) | (1u << 28),
+        uint32_t(dimension) << 14,
+    };
+    return TranslateDxbc(xenos::ShaderType::kPixel, ucode, std::size(ucode));
+  };
+  const auto count = [](const std::vector<uint8_t>& binary, uint32_t value) {
+    size_t matches = 0;
+    for (size_t i = 0; i + sizeof(value) <= binary.size(); i += sizeof(value)) {
+      matches += std::memcmp(binary.data() + i, &value, sizeof(value)) == 0;
+    }
+    return matches;
+  };
+  const auto from_constant = translate(kFetchConst, xenos::FetchOpDimension::k2D);
+  const auto from_instruction = translate(kPoint, xenos::FetchOpDimension::k2D);
+  REQUIRE_FALSE(from_constant.empty());
+  REQUIRE_FALSE(from_instruction.empty());
+  // Once in the mask, once in the comparison.
+  CHECK(count(from_constant, kBoth) == 0);
+  CHECK(count(from_instruction, kBoth) == 2);
+  const auto stacked = translate(kPoint, xenos::FetchOpDimension::k3DOrStacked);
+  REQUIRE_FALSE(stacked.empty());
+  CHECK(count(stacked, kBoth) == 0);
 }

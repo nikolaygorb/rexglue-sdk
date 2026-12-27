@@ -22,6 +22,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -101,6 +102,10 @@ class Shaders {
                                                     bool allow_async = false,
                                                     uint32_t wait_ms = 0,
                                                     bool* pending_out = nullptr);
+  // For a draw expected later: on the background thread, after what draws wait
+  // for, until a draw asks for it. nullptr with pending set until done.
+  vulkan::VulkanShader::VulkanTranslation* TranslateAhead(vulkan::VulkanShader& shader,
+                                                         uint64_t modification, bool& pending);
   // Runtime-only variants with exact per-fetch formats. Their modules use the
   // original shader's binding layout and are kept alive with its translations.
   VkShaderModule GetTextureFormatVariant(vulkan::VulkanShader& shader, uint64_t modification,
@@ -138,7 +143,7 @@ class Shaders {
                            vulkan::VulkanShader::VulkanTranslation& translation);
   vulkan::VulkanShader::VulkanTranslation* Translate(
       vulkan::VulkanShader::VulkanTranslation* translation, bool allow_async, uint32_t wait_ms,
-      bool* pending_out);
+      bool* pending_out, bool ahead = false);
   void WorkerMain();
   void StopWorker();
 
@@ -156,17 +161,22 @@ class Shaders {
   struct AsyncTranslation {
     std::atomic<bool> done{false};
     bool succeeded = false;
+    // In ahead_jobs_. Command processor thread only.
+    bool ahead = false;
   };
   struct TranslationJob {
     vulkan::VulkanShader::VulkanTranslation* translation;
     AsyncTranslation* state;
   };
   std::unordered_map<const void*, std::unique_ptr<AsyncTranslation>> async_translations_;
+  // Of which TranslateAhead was asked for translations.
+  std::unordered_set<const Shader*> ahead_shaders_;
   std::thread worker_;
   std::mutex jobs_mutex_;
   std::condition_variable jobs_cv_;
   std::deque<TranslationJob> jobs_;
   std::deque<TranslationJob> texture_format_jobs_;
+  std::deque<TranslationJob> ahead_jobs_;
   bool worker_busy_ = false;
   bool worker_exit_ = false;
   std::condition_variable done_cv_;

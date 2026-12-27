@@ -9,6 +9,7 @@
 
 #include <rex/input/device_assignment.h>
 #include <rex/input/input_system.h>
+#include <rex/input/button_tap_latch.h>
 
 // The X_STATUS_* / X_ERROR_* macros cast through these unqualified, so
 // FakeDriver cannot match the base class signatures without them.
@@ -64,10 +65,21 @@ class FakeDriver final : public InputDriver {
   void Remove(uint64_t id) {
     std::erase_if(devices_, [&](const DeviceInfo& d) { return d.id == static_cast<DeviceId>(id); });
     states_.erase(static_cast<DeviceId>(id));
+    taps_.erase(static_cast<DeviceId>(id));
   }
 
   void SetButtons(uint64_t id, uint16_t buttons) {
     states_[static_cast<DeviceId>(id)].gamepad.buttons = buttons;
+  }
+
+  void Tap(uint64_t id, uint16_t buttons) {
+    taps_[static_cast<DeviceId>(id)].Press(buttons);
+  }
+
+  void DiscardPendingState() override {
+    for (auto& [id, tap] : taps_) {
+      tap.Clear();
+    }
   }
 
   void QueueKeystroke(uint64_t id, uint16_t vk) {
@@ -84,11 +96,20 @@ class FakeDriver final : public InputDriver {
   size_t enumerations() const { return enumerations_; }
 
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override {
+    return ReadState(id, out_state, false);
+  }
+
+  X_RESULT GetDeviceStateForUI(DeviceId id, X_INPUT_STATE* out_state) override {
+    return ReadState(id, out_state, true);
+  }
+
+  X_RESULT ReadState(DeviceId id, X_INPUT_STATE* out_state, bool ui) {
     auto it = states_.find(id);
     if (it == states_.end()) {
       return X_ERROR_DEVICE_NOT_CONNECTED;
     }
     *out_state = it->second;
+    out_state->gamepad.buttons = taps_[id].Read(out_state->gamepad.buttons, ui);
     return X_ERROR_SUCCESS;
   }
 
@@ -122,6 +143,7 @@ class FakeDriver final : public InputDriver {
   std::vector<DeviceInfo> devices_;
   size_t enumerations_ = 0;
   std::map<DeviceId, X_INPUT_STATE> states_;
+  std::map<DeviceId, rex::input::ButtonTapLatch> taps_;
   std::map<DeviceId, X_INPUT_KEYSTROKE> keystrokes_;
 };
 
@@ -180,6 +202,87 @@ TEST_CASE("Unplugging one controller leaves the other working", "[input]") {
   driver->SetButtons(2, X_INPUT_GAMEPAD_B);
   REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
   REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
+}
+
+TEST_CASE("Opposite D-pad directions cancel across merged controllers", "[input]") {
+  FakeDriver* driver = nullptr;
+  auto system = SharedSystem(&driver);
+  driver->Add(1);
+  driver->Add(2);
+  driver->SetButtons(1, rex::input::X_INPUT_GAMEPAD_DPAD_UP | X_INPUT_GAMEPAD_A);
+  driver->SetButtons(2, rex::input::X_INPUT_GAMEPAD_DPAD_DOWN | rex::input::X_INPUT_GAMEPAD_DPAD_LEFT);
+  X_INPUT_STATE state = {};
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == (X_INPUT_GAMEPAD_A | rex::input::X_INPUT_GAMEPAD_DPAD_LEFT));
+}
+
+TEST_CASE("A short button press reaches the game despite intervening UI reads", "[input]") {
+  rex::input::ButtonTapLatch latch;
+  latch.Press(X_INPUT_GAMEPAD_A);
+  CHECK(latch.Read(0, true) == X_INPUT_GAMEPAD_A);
+  CHECK(latch.Read(0, true) == 0);
+  CHECK(latch.Read(0, false) == X_INPUT_GAMEPAD_A);
+  CHECK(latch.Read(0, false) == 0);
+  latch.Press(X_INPUT_GAMEPAD_B);
+  CHECK(latch.Read(X_INPUT_GAMEPAD_B, false) == X_INPUT_GAMEPAD_B);
+  CHECK(latch.Read(0, false) == 0);
+  latch.Press(X_INPUT_GAMEPAD_A);
+  latch.Clear();
+  CHECK(latch.Read(0, false) == 0);
+  CHECK(latch.Read(0, true) == 0);
+}
+
+TEST_CASE("Dialogs read the gamepads without the keyboard standing in for one", "[input]") {
+  FakeDriver* driver = nullptr;
+  auto system = SharedSystem(&driver);
+  driver->Add(1, /*synthetic=*/true);
+  driver->SetButtons(1, X_INPUT_GAMEPAD_A);
+  X_INPUT_STATE state = {};
+  CHECK(system->GetPadStateForUI(&state) == X_ERROR_DEVICE_NOT_CONNECTED);
+  CHECK(static_cast<uint16_t>(state.gamepad.buttons) == 0);
+
+  // Any player's, also while the dialog keeps them from the title.
+  driver->Add(10);
+  driver->Add(11);
+  driver->SetButtons(11, X_INPUT_GAMEPAD_B);
+  system->AddUIInputBlocker();
+  REQUIRE(system->GetPadStateForUI(&state) == X_ERROR_SUCCESS);
+  CHECK(static_cast<uint16_t>(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(static_cast<uint16_t>(state.gamepad.buttons) == 0);
+  // The press that closes the dialog stays with it.
+  system->RemoveUIInputBlocker();
+  driver->SetButtons(1, 0);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(static_cast<uint16_t>(state.gamepad.buttons) == 0);
+}
+
+TEST_CASE("InputSystem routes guest and UI taps independently across overlays", "[input]") {
+  FakeDriver* driver = nullptr;
+  auto system = SharedSystem(&driver);
+  driver->Add(1);
+  X_INPUT_STATE state = {};
+  driver->Tap(1, X_INPUT_GAMEPAD_A);
+  REQUIRE(system->GetStateForUI(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_A);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_A);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == 0);
+
+  system->AddUIInputBlocker();
+  driver->Tap(1, X_INPUT_GAMEPAD_B);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == 0);
+  REQUIRE(system->GetStateForUI(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
+  driver->Tap(1, X_INPUT_GAMEPAD_B);
+  system->RemoveUIInputBlocker();
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == 0);
+  driver->Tap(1, X_INPUT_GAMEPAD_B);
+  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
+  CHECK(uint16_t(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
 }
 
 TEST_CASE("An unchanged device list still polls live state and hotplug",

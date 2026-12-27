@@ -269,7 +269,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   pipeline_config.api_magic = kPipelineStorageAPIMagicVulkan;
   pipeline_config.version =
       CombinePipelineStorageVersions(PipelineDescription::kVersion,
-                                     SpirvShaderTranslator::Modification::kVersion +
+                                     SpirvShaderTranslator::Modification::kCodeVersion +
                                          (edram_fsi_used
                                               ? SpirvShaderTranslator::Modification::kInterlockRevision
                                               : 0));

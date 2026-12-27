@@ -15,6 +15,7 @@
 #include <rex/ui/window.h>
 #include <rex/ui/window_listener.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -42,6 +43,8 @@ class MnkInputDriver final : public InputDriver,
 
   void EnumerateDevices(std::vector<DeviceInfo>& out) override;
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
+  X_RESULT GetDeviceStateForUI(DeviceId id, X_INPUT_STATE* out_state) override;
+  void DiscardPendingState() override;
   X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
                                  X_INPUT_CAPABILITIES* out_caps) override;
   X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override;
@@ -100,6 +103,10 @@ class MnkInputDriver final : public InputDriver,
   /// Lets go of the recovered keys the keyboard no longer holds. Call with
   /// state_mutex_ held, while focused.
   void ReleaseLiftedRecoveredKeysLocked();
+  /// Takes the keybind_* cvars again after one changed; true if a bind did.
+  /// The keys held at that moment move the sticks but press nothing until
+  /// pressed anew (recovered_keys_). Call with state_mutex_ held.
+  bool SyncBindsLocked();
 
   // Called from the guest thread. The rest of the capture path stays on the UI
   // thread, since every Window call in it reaches SDL.
@@ -116,13 +123,20 @@ class MnkInputDriver final : public InputDriver,
   std::mutex state_mutex_;
   bool key_down_[256] = {};
   // Under state_mutex_: keys down again since a focus return
-  // (SynchronizeFocusedKeyboard), until released: no button or keystroke.
+  // (SynchronizeFocusedKeyboard) or held through a change of the binds
+  // (SyncBindsLocked), until released: no button or keystroke.
   bool recovered_keys_[256] = {};
+  // Under state_mutex_: the keybind_* cvars as of binds_version_. Their own
+  // strings may be replaced by another thread at any time.
+  std::array<std::string, 25> binds_;
+  uint32_t binds_version_ = 0;
   std::function<bool(uint16_t)> physical_key_held_;
   // Under state_mutex_: keys that went down since the last GetDeviceState (a
   // tap released before the poll still counts once), and the order of the
   // presses (press_seq_ counts them) for opposite stick keys.
   bool key_tapped_[256] = {};
+  bool ui_key_tapped_[256] = {};
+  X_RESULT ReadDeviceState(DeviceId id, X_INPUT_STATE* out_state, bool for_ui);
   uint32_t key_press_seq_[256] = {};
   uint32_t press_seq_ = 0;
   // Under state_mutex_: the wheel's keys (WheelUp, WheelDown) are held for a

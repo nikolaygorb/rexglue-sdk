@@ -333,10 +333,36 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
 X_RESULT InputSystem::GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
   std::lock_guard lock(devices_mutex_);
-  return GetStateLocked(user_index, out_state);
+  return GetStateLocked(user_index, out_state, true);
 }
 
-X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_state) {
+X_RESULT InputSystem::GetPadStateForUI(X_INPUT_STATE* out_state) {
+  std::lock_guard lock(devices_mutex_);
+  RefreshDevices();
+  X_INPUT_STATE merged = {};
+  bool any = false;
+  for (size_t i = 0; i < devices_.size(); i++) {
+    X_INPUT_STATE state = {};
+    if (devices_[i].synthetic ||
+        device_owners_[i]->GetDeviceStateForUI(devices_[i].id, &state) != X_ERROR_SUCCESS) {
+      continue;
+    }
+    if (any) {
+      MergeInto(merged, state);
+    } else {
+      merged = state;
+      any = true;
+    }
+  }
+  if (!any) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  merged.gamepad.buttons = CancelOppositeDpadDirections(merged.gamepad.buttons);
+  *out_state = merged;
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_state, bool for_ui) {
   if (!assignment_) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
@@ -353,7 +379,9 @@ X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_sta
       continue;
     }
     X_INPUT_STATE state = {};
-    if (driver->GetDeviceState(id, &state) != X_ERROR_SUCCESS) {
+    const X_RESULT result = for_ui ? driver->GetDeviceStateForUI(id, &state)
+                                  : driver->GetDeviceState(id, &state);
+    if (result != X_ERROR_SUCCESS) {
       continue;
     }
     active_devices_.Observe(user_index, id, state.gamepad);
@@ -370,6 +398,7 @@ X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_sta
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
   UpdateConnectedUser(user_index, true);
+  merged.gamepad.buttons = CancelOppositeDpadDirections(merged.gamepad.buttons);
   AdjustDeadzoneLevels(user_index, &merged.gamepad);
   if (static_cast<uint16_t>(merged.gamepad.buttons) != 0 && user_index < kMaxGuestUsers) {
     last_used_user_ = user_index;
@@ -381,22 +410,31 @@ X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_sta
 }
 
 void InputSystem::AddUIInputBlocker() {
-  ui_input_blockers_.fetch_add(1);
+  std::lock_guard lock(devices_mutex_);
+  if (ui_input_blockers_.fetch_add(1) == 0) {
+    for (auto& driver : drivers_) {
+      driver->DiscardPendingState();
+    }
+  }
 }
 
 void InputSystem::RemoveUIInputBlocker() {
   // Whatever is held right now stays masked until released, so the press that
   // dismissed the dialog is not also read as a press in the game.
   std::lock_guard lock(devices_mutex_);
+  for (auto& driver : drivers_) {
+    driver->DiscardPendingState();
+  }
   X_INPUT_STATE state = {};
   for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
-    if (GetStateLocked(user_index, &state) == X_ERROR_SUCCESS) {
+    if (GetStateLocked(user_index, &state, true) == X_ERROR_SUCCESS) {
       consumed_buttons_[user_index] |= static_cast<uint16_t>(state.gamepad.buttons);
     }
   }
 
   // Discarded before unblocking so the title gets no keystrokes made in the UI.
   for (auto& driver : drivers_) {
+    driver->DiscardPendingState();
     driver->DiscardKeystrokes();
   }
   ui_input_blockers_.fetch_sub(1);

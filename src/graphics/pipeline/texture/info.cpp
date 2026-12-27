@@ -71,8 +71,9 @@ bool TextureInfo::Prepare(const xe_gpu_texture_fetch_t& fetch, TextureInfo* out_
   }
   info.pitch = fetch.pitch << 5;
 
-  info.mip_min_level = fetch.mip_min_level;
-  info.mip_max_level = std::max(uint32_t(fetch.mip_min_level), uint32_t(fetch.mip_max_level));
+  // A MipMinLevel above MipMaxLevel reads MipMaxLevel.
+  info.mip_max_level = fetch.mip_max_level;
+  info.mip_min_level = std::min(uint32_t(fetch.mip_min_level), uint32_t(fetch.mip_max_level));
 
   info.is_tiled = fetch.tiled;
   info.has_packed_mips = fetch.packed_mips;
@@ -83,6 +84,7 @@ bool TextureInfo::Prepare(const xe_gpu_texture_fetch_t& fetch, TextureInfo* out_
   // We've gotten this far and mip_address is zero, assume no extra mips.
   if (info.mip_max_level > 0 && !info.memory.mip_address) {
     info.mip_max_level = 0;
+    info.mip_min_level = 0;
   }
 
   assert_true(info.mip_min_level <= info.mip_max_level);

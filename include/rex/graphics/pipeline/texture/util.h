@@ -190,7 +190,8 @@ TextureGuestLayout GetGuestTextureLayout(xenos::DataDimension dimension,
                                          uint32_t base_pitch_texels_div_32, uint32_t width_texels,
                                          uint32_t height_texels, uint32_t depth_or_array_size,
                                          bool is_tiled, xenos::TextureFormat format,
-                                         bool has_packed_levels, bool has_base, uint32_t max_level);
+                                         bool has_packed_levels, bool has_base, uint32_t max_level,
+                                         bool single_layer_stacked = false);
 
 // Returns the total size of memory the texture uses starting from its base and
 // mip addresses, in bytes (both are optional).

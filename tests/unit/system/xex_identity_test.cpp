@@ -94,6 +94,21 @@ TEST_CASE("Only the descriptor table decides the match", "[xex_identity]") {
     loaded.page_count = 318;
     CHECK(CompareXexImageIdentity(expected, loaded) == XexImageMatch::kMismatch);
   }
+  SECTION("another build the title lists") {
+    const std::array<uint64_t, 2> compatible{0x1111111111111111ull, 0x42947AF0D2B6220Full};
+    PPCImageIdentity loaded = expected;
+    loaded.fingerprint = compatible[1];
+    CHECK(CompareXexImageIdentity(expected, loaded) == XexImageMatch::kMismatch);
+    CHECK(CompareXexImageIdentity(expected, loaded, compatible) == XexImageMatch::kCompatible);
+    CHECK(CompareXexImageIdentity(expected, expected, compatible) == XexImageMatch::kMatch);
+    loaded.fingerprint ^= 1;
+    CHECK(CompareXexImageIdentity(expected, loaded, compatible) == XexImageMatch::kMismatch);
+    loaded.fingerprint = compatible[1];
+    loaded.page_count = 318;
+    CHECK(CompareXexImageIdentity(expected, loaded, compatible) == XexImageMatch::kMismatch);
+    CHECK(CompareXexImageIdentity(PPCImageIdentity{}, loaded, compatible) ==
+          XexImageMatch::kNotRecorded);
+  }
   SECTION("code generated before the identity was recorded") {
     CHECK(CompareXexImageIdentity(PPCImageIdentity{}, expected) == XexImageMatch::kNotRecorded);
   }

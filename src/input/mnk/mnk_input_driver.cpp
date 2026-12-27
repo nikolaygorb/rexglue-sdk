@@ -20,6 +20,7 @@
 #include <rex/ui/window.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include <iterator>
 #include <optional>
 #include <string_view>
+#include <tuple>
 
 REXCVAR_DEFINE_BOOL(mnk_mode, false, "Input", "Enable keyboard/mouse controller emulation");
 REXCVAR_DEFINE_BOOL(mnk_mouse, false, "Input",
@@ -293,41 +295,84 @@ uint8_t VirtualKeyToHIDUsage(rex::ui::VirtualKey vk_enum) {
   }
 }
 
-// Sticks and triggers are included: XInput reports those as directional pad
-// keys, which is what menu navigation reads.
+// The binds by their place in MnkInputDriver::binds_.
+enum BindSlot : size_t {
+  kBindA,
+  kBindB,
+  kBindX,
+  kBindY,
+  kBindLeftShoulder,
+  kBindRightShoulder,
+  kBindLeftTrigger,
+  kBindRightTrigger,
+  kBindLstickPress,
+  kBindRstickPress,
+  kBindBack,
+  kBindStart,
+  kBindDpadUp,
+  kBindDpadDown,
+  kBindDpadLeft,
+  kBindDpadRight,
+  kBindLstickUp,
+  kBindLstickDown,
+  kBindLstickLeft,
+  kBindLstickRight,
+  kBindRstickUp,
+  kBindRstickDown,
+  kBindRstickLeft,
+  kBindRstickRight,
+  // The binds before it send keystrokes.
+  kBindGuide,
+  kBindSlots,
+};
+
 struct PadBind {
-  const std::string& keys;
+  const char* cvar;
   VirtualKey pad_key;
 };
 
-// Rebuilt per call because the cvars are live-editable.
-std::array<PadBind, 24> PadBinds() {
-  return {{
-      {REXCVAR_GET(keybind_a), VirtualKey::kXInputPadA},
-      {REXCVAR_GET(keybind_b), VirtualKey::kXInputPadB},
-      {REXCVAR_GET(keybind_x), VirtualKey::kXInputPadX},
-      {REXCVAR_GET(keybind_y), VirtualKey::kXInputPadY},
-      {REXCVAR_GET(keybind_left_shoulder), VirtualKey::kXInputPadLShoulder},
-      {REXCVAR_GET(keybind_right_shoulder), VirtualKey::kXInputPadRShoulder},
-      {REXCVAR_GET(keybind_left_trigger), VirtualKey::kXInputPadLTrigger},
-      {REXCVAR_GET(keybind_right_trigger), VirtualKey::kXInputPadRTrigger},
-      {REXCVAR_GET(keybind_lstick_press), VirtualKey::kXInputPadLThumbPress},
-      {REXCVAR_GET(keybind_rstick_press), VirtualKey::kXInputPadRThumbPress},
-      {REXCVAR_GET(keybind_back), VirtualKey::kXInputPadBack},
-      {REXCVAR_GET(keybind_start), VirtualKey::kXInputPadStart},
-      {REXCVAR_GET(keybind_dpad_up), VirtualKey::kXInputPadDpadUp},
-      {REXCVAR_GET(keybind_dpad_down), VirtualKey::kXInputPadDpadDown},
-      {REXCVAR_GET(keybind_dpad_left), VirtualKey::kXInputPadDpadLeft},
-      {REXCVAR_GET(keybind_dpad_right), VirtualKey::kXInputPadDpadRight},
-      {REXCVAR_GET(keybind_lstick_up), VirtualKey::kXInputPadLThumbUp},
-      {REXCVAR_GET(keybind_lstick_down), VirtualKey::kXInputPadLThumbDown},
-      {REXCVAR_GET(keybind_lstick_left), VirtualKey::kXInputPadLThumbLeft},
-      {REXCVAR_GET(keybind_lstick_right), VirtualKey::kXInputPadLThumbRight},
-      {REXCVAR_GET(keybind_rstick_up), VirtualKey::kXInputPadRThumbUp},
-      {REXCVAR_GET(keybind_rstick_down), VirtualKey::kXInputPadRThumbDown},
-      {REXCVAR_GET(keybind_rstick_left), VirtualKey::kXInputPadRThumbLeft},
-      {REXCVAR_GET(keybind_rstick_right), VirtualKey::kXInputPadRThumbRight},
-  }};
+// Sticks and triggers are included: XInput reports those as directional pad
+// keys, which is what menu navigation reads.
+constexpr PadBind kPadBinds[kBindSlots] = {
+    {"keybind_a", VirtualKey::kXInputPadA},
+    {"keybind_b", VirtualKey::kXInputPadB},
+    {"keybind_x", VirtualKey::kXInputPadX},
+    {"keybind_y", VirtualKey::kXInputPadY},
+    {"keybind_left_shoulder", VirtualKey::kXInputPadLShoulder},
+    {"keybind_right_shoulder", VirtualKey::kXInputPadRShoulder},
+    {"keybind_left_trigger", VirtualKey::kXInputPadLTrigger},
+    {"keybind_right_trigger", VirtualKey::kXInputPadRTrigger},
+    {"keybind_lstick_press", VirtualKey::kXInputPadLThumbPress},
+    {"keybind_rstick_press", VirtualKey::kXInputPadRThumbPress},
+    {"keybind_back", VirtualKey::kXInputPadBack},
+    {"keybind_start", VirtualKey::kXInputPadStart},
+    {"keybind_dpad_up", VirtualKey::kXInputPadDpadUp},
+    {"keybind_dpad_down", VirtualKey::kXInputPadDpadDown},
+    {"keybind_dpad_left", VirtualKey::kXInputPadDpadLeft},
+    {"keybind_dpad_right", VirtualKey::kXInputPadDpadRight},
+    {"keybind_lstick_up", VirtualKey::kXInputPadLThumbUp},
+    {"keybind_lstick_down", VirtualKey::kXInputPadLThumbDown},
+    {"keybind_lstick_left", VirtualKey::kXInputPadLThumbLeft},
+    {"keybind_lstick_right", VirtualKey::kXInputPadLThumbRight},
+    {"keybind_rstick_up", VirtualKey::kXInputPadRThumbUp},
+    {"keybind_rstick_down", VirtualKey::kXInputPadRThumbDown},
+    {"keybind_rstick_left", VirtualKey::kXInputPadRThumbLeft},
+    {"keybind_rstick_right", VirtualKey::kXInputPadRThumbRight},
+    {"keybind_guide", VirtualKey::kNone},
+};
+
+// Counts the changes of the binds' cvars. From 1, so a new driver reads them.
+std::atomic<uint32_t> binds_version{1};
+
+void WatchBinds() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    for (const PadBind& bind : kPadBinds) {
+      rex::cvar::RegisterChangeCallback(bind.cvar, [](std::string_view, std::string_view) {
+        binds_version.fetch_add(1, std::memory_order_release);
+      });
+    }
+  });
 }
 
 }  // namespace
@@ -341,7 +386,10 @@ bool IsMouseLookActive() {
 }
 
 MnkInputDriver::MnkInputDriver(rex::ui::Window* window, size_t window_z_order)
-    : InputDriver(window, window_z_order), physical_key_held_(rex::ui::IsPhysicalKeyHeld) {}
+    : InputDriver(window, window_z_order), physical_key_held_(rex::ui::IsPhysicalKeyHeld) {
+  static_assert(std::tuple_size_v<decltype(binds_)> == kBindSlots);
+  WatchBinds();
+}
 
 MnkInputDriver::~MnkInputDriver() {
   // Detach handled by OnClosing / OnDestroying; if the window outlives the
@@ -421,15 +469,14 @@ namespace {
 // combination can claim its key from the plain binds of it (BindClaims).
 class BindMatcher {
  public:
-  explicit BindMatcher(const bool (&key_down)[256]) : BindMatcher(key_down, key_down) {}
   // Modifiers from modifiers_down: a modifier tapped between two polls doesn't
   // make a held combination claim its key for a poll.
-  BindMatcher(const bool (&key_down)[256], const bool (&modifiers_down)[256])
+  BindMatcher(const std::array<std::string, kBindSlots>& binds, const bool (&key_down)[256],
+              const bool (&modifiers_down)[256])
       : claims_(key_down, LiveModifiers(modifiers_down)) {
-    for (const PadBind& bind : PadBinds()) {
-      ForEachBindToken(bind.keys, [this](BindToken t) { claims_.Claim(t); });
+    for (const std::string& bind : binds) {
+      ForEachBindToken(bind, [this](BindToken t) { claims_.Claim(t); });
     }
-    ForEachBindToken(REXCVAR_GET(keybind_guide), [this](BindToken t) { claims_.Claim(t); });
   }
 
   bool Pressed(const std::string& bind) const {
@@ -498,6 +545,20 @@ X_RESULT MnkInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
 }
 
 X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+  return ReadDeviceState(id, out_state, false);
+}
+
+X_RESULT MnkInputDriver::GetDeviceStateForUI(DeviceId id, X_INPUT_STATE* out_state) {
+  return ReadDeviceState(id, out_state, true);
+}
+
+void MnkInputDriver::DiscardPendingState() {
+  std::lock_guard lock(state_mutex_);
+  std::memset(key_tapped_, 0, sizeof(key_tapped_));
+  std::memset(ui_key_tapped_, 0, sizeof(ui_key_tapped_));
+}
+
+X_RESULT MnkInputDriver::ReadDeviceState(DeviceId id, X_INPUT_STATE* out_state, bool for_ui) {
   if (!IsEnabled() || id != kMnkDevice) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
@@ -518,6 +579,7 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     // Keys tapped while an overlay has the input (the one closing it) are not
     // for the title.
     std::memset(key_tapped_, 0, sizeof(key_tapped_));
+    std::memset(ui_key_tapped_, 0, sizeof(ui_key_tapped_));
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
       out_state->packet_number = PacketNumberForLocked(out_state->gamepad);
@@ -526,6 +588,9 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   }
 
   std::lock_guard lock(state_mutex_);
+  if (SyncBindsLocked()) {
+    RefreshBoundKeystrokesLocked();
+  }
   // A wheel notch's key held long enough and seen by a poll goes up first.
   ReleaseWheelLocked();
   ReleaseLiftedRecoveredKeysLocked();
@@ -536,8 +601,9 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   // they move the sticks again but press no button until pressed anew.
   bool action_keys[256];
   bool any_recovered = false;
+  auto& taps = for_ui ? ui_key_tapped_ : key_tapped_;
   for (size_t i = 0; i < 256; i++) {
-    keys_seen[i] = key_down_[i] || key_tapped_[i];
+    keys_seen[i] = key_down_[i] || taps[i];
     action_keys[i] = keys_seen[i] && !recovered_keys_[i];
     any_recovered = any_recovered || recovered_keys_[i];
   }
@@ -546,11 +612,11 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
       wheel_polled_[i] = true;
     }
   }
-  std::memset(key_tapped_, 0, sizeof(key_tapped_));
-  const BindMatcher binds_held(keys_seen, key_down_);
+  std::memset(taps, 0, sizeof(taps));
+  const BindMatcher binds_held(binds_, keys_seen, key_down_);
   std::optional<BindMatcher> recovered_binds;
   if (any_recovered) {
-    recovered_binds.emplace(action_keys, key_down_);
+    recovered_binds.emplace(binds_, action_keys, key_down_);
   }
   const BindMatcher& action_binds = recovered_binds ? *recovered_binds : binds_held;
   // Of two opposite stick keys the one pressed last wins, as a stick goes
@@ -563,39 +629,39 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   };
 
   uint16_t buttons = 0;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_a)))
+  if (action_binds.Pressed(binds_[kBindA]))
     buttons |= X_INPUT_GAMEPAD_A;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_b)))
+  if (action_binds.Pressed(binds_[kBindB]))
     buttons |= X_INPUT_GAMEPAD_B;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_x)))
+  if (action_binds.Pressed(binds_[kBindX]))
     buttons |= X_INPUT_GAMEPAD_X;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_y)))
+  if (action_binds.Pressed(binds_[kBindY]))
     buttons |= X_INPUT_GAMEPAD_Y;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_left_shoulder)))
+  if (action_binds.Pressed(binds_[kBindLeftShoulder]))
     buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_right_shoulder)))
+  if (action_binds.Pressed(binds_[kBindRightShoulder]))
     buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_lstick_press)))
+  if (action_binds.Pressed(binds_[kBindLstickPress]))
     buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_rstick_press)))
+  if (action_binds.Pressed(binds_[kBindRstickPress]))
     buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_back)))
+  if (action_binds.Pressed(binds_[kBindBack]))
     buttons |= X_INPUT_GAMEPAD_BACK;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_start)))
+  if (action_binds.Pressed(binds_[kBindStart]))
     buttons |= X_INPUT_GAMEPAD_START;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_guide)))
+  if (action_binds.Pressed(binds_[kBindGuide]))
     buttons |= X_INPUT_GAMEPAD_GUIDE;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_up)))
+  if (action_binds.Pressed(binds_[kBindDpadUp]))
     buttons |= X_INPUT_GAMEPAD_DPAD_UP;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_down)))
+  if (action_binds.Pressed(binds_[kBindDpadDown]))
     buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_left)))
+  if (action_binds.Pressed(binds_[kBindDpadLeft]))
     buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
-  if (action_binds.Pressed(REXCVAR_GET(keybind_dpad_right)))
+  if (action_binds.Pressed(binds_[kBindDpadRight]))
     buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
 
-  uint8_t lt = action_binds.Pressed(REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
-  uint8_t rt = action_binds.Pressed(REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+  uint8_t lt = action_binds.Pressed(binds_[kBindLeftTrigger]) ? 0xFF : 0;
+  uint8_t rt = action_binds.Pressed(binds_[kBindRightTrigger]) ? 0xFF : 0;
 
   // The game polls at its own rate (several times a frame at times), so the
   // ramp and the mouse speed go by the time between polls.
@@ -606,19 +672,16 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   last_poll_ = now;
   dt = std::clamp(dt, 0.0f, 0.1f);
 
-  const float lx_target =
-      stick_axis(REXCVAR_GET(keybind_lstick_left), REXCVAR_GET(keybind_lstick_right));
-  const float ly_target =
-      stick_axis(REXCVAR_GET(keybind_lstick_down), REXCVAR_GET(keybind_lstick_up));
+  const float lx_target = stick_axis(binds_[kBindLstickLeft], binds_[kBindLstickRight]);
+  const float ly_target = stick_axis(binds_[kBindLstickDown], binds_[kBindLstickUp]);
   const float ramp = static_cast<float>(REXCVAR_GET(mnk_stick_ramp));
   int32_t lx = static_cast<int32_t>(RampStickAxis(left_stick_x_, lx_target, dt, ramp) * INT16_MAX);
   int32_t ly = static_cast<int32_t>(RampStickAxis(left_stick_y_, ly_target, dt, ramp) * INT16_MAX);
 
-  int32_t rx = static_cast<int32_t>(
-      stick_axis(REXCVAR_GET(keybind_rstick_left), REXCVAR_GET(keybind_rstick_right)) *
-      INT16_MAX);
-  int32_t ry = static_cast<int32_t>(
-      stick_axis(REXCVAR_GET(keybind_rstick_down), REXCVAR_GET(keybind_rstick_up)) * INT16_MAX);
+  int32_t rx = static_cast<int32_t>(stick_axis(binds_[kBindRstickLeft], binds_[kBindRstickRight]) *
+                                    INT16_MAX);
+  int32_t ry =
+      static_cast<int32_t>(stick_axis(binds_[kBindRstickDown], binds_[kBindRstickUp]) * INT16_MAX);
 
   // The cursor stays captured without mnk_mouse_to_stick (the title reads the
   // mouse itself); only the stick emulation is off then.
@@ -780,17 +843,16 @@ void MnkInputDriver::EnqueueRawKeystroke(const rex::ui::KeyEvent& e, bool down) 
 }
 
 void MnkInputDriver::RefreshBoundKeystrokesLocked(bool emit_events) {
-  const auto binds = PadBinds();
   // Keys held across a focus loss send no keystroke until pressed anew (a
   // menu must not take them as a press).
   bool action_keys[256];
   for (size_t i = 0; i < 256; ++i) {
     action_keys[i] = key_down_[i] && !recovered_keys_[i];
   }
-  const BindMatcher binds_held(action_keys, key_down_);
+  const BindMatcher binds_held(binds_, action_keys, key_down_);
   uint32_t pressed = 0;
-  for (size_t i = 0; i < binds.size(); i++) {
-    if (binds_held.Pressed(binds[i].keys)) {
+  for (size_t i = 0; i < kBindGuide; i++) {
+    if (binds_held.Pressed(binds_[i])) {
       pressed |= uint32_t(1) << i;
     }
   }
@@ -802,10 +864,10 @@ void MnkInputDriver::RefreshBoundKeystrokesLocked(bool emit_events) {
   if (!changed || !emit_events) {
     return;
   }
-  for (size_t i = 0; i < binds.size(); i++) {
+  for (size_t i = 0; i < kBindGuide; i++) {
     const uint32_t bit = uint32_t(1) << i;
     if (changed & bit) {
-      EnqueueKeystroke(static_cast<uint16_t>(binds[i].pad_key), (pressed & bit) != 0);
+      EnqueueKeystroke(static_cast<uint16_t>(kPadBinds[i].pad_key), (pressed & bit) != 0);
     }
   }
 }
@@ -911,7 +973,38 @@ void MnkInputDriver::RecenterCursorFromUIThread(int32_t x, int32_t y) {
   }
 }
 
+bool MnkInputDriver::SyncBindsLocked() {
+  const uint32_t version = binds_version.load(std::memory_order_acquire);
+  if (version == binds_version_) {
+    return false;
+  }
+  const bool first = binds_version_ == 0;
+  // Before the reads: a change during them counts as a new one.
+  binds_version_ = version;
+  bool changed = false;
+  for (size_t i = 0; i < kBindSlots; i++) {
+    std::string value = rex::cvar::GetFlagByName(kPadBinds[i].cvar);
+    if (value != binds_[i]) {
+      binds_[i] = std::move(value);
+      changed = true;
+    }
+  }
+  if (!changed || first) {
+    return changed;
+  }
+  // The key that confirmed the change is likely still down: it must not press
+  // its new button.
+  for (size_t i = 0; i < 256; i++) {
+    recovered_keys_[i] = recovered_keys_[i] || key_down_[i];
+  }
+  std::memset(key_tapped_, 0, sizeof(key_tapped_));
+  std::memset(ui_key_tapped_, 0, sizeof(ui_key_tapped_));
+  return true;
+}
+
 void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
+  // Before the key moves, so a press after a change of the binds is a new one.
+  SyncBindsLocked();
   SetKeyLevel(vk, down);
   const auto generic =
       static_cast<uint16_t>(rex::ui::GenericModifierKey(static_cast<VirtualKey>(vk)));
@@ -930,6 +1023,7 @@ void MnkInputDriver::SetKeyLevel(uint16_t vk, bool down) {
     // Auto-repeat neither taps nor reorders.
     if (down && !key_down_[vk]) {
       key_tapped_[vk] = true;
+      ui_key_tapped_[vk] = true;
       key_press_seq_[vk] = ++press_seq_;
     }
     key_down_[vk] = down;
@@ -1117,6 +1211,7 @@ void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
     mouse_capture_retry_ = false;
     std::memset(key_down_, 0, sizeof(key_down_));
     std::memset(key_tapped_, 0, sizeof(key_tapped_));
+    std::memset(ui_key_tapped_, 0, sizeof(ui_key_tapped_));
     std::memset(recovered_keys_, 0, sizeof(recovered_keys_));
     std::memset(wheel_release_ns_, 0, sizeof(wheel_release_ns_));
     std::memset(wheel_polled_, 0, sizeof(wheel_polled_));
@@ -1171,7 +1266,9 @@ void MnkInputDriver::ReleaseLiftedRecoveredKeysLocked() {
 
 void MnkInputDriver::SynchronizeFocusedKeyboard(const bool (&physical)[256]) {
   std::lock_guard lock(state_mutex_);
+  SyncBindsLocked();
   RestoreKeyboardLevels(physical, key_down_, key_tapped_, key_press_seq_, press_seq_);
+  std::memset(ui_key_tapped_, 0, sizeof(ui_key_tapped_));
   std::copy(std::begin(key_down_), std::end(key_down_), std::begin(recovered_keys_));
   // The sticks only: buttons (polled) and keystrokes (menus) wait for a new
   // press after the recovered key's release.

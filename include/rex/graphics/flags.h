@@ -28,6 +28,8 @@ REXCVAR_DECLARE(int32_t, draw_resolution_scale_x);
 REXCVAR_DECLARE(int32_t, draw_resolution_scale_y);
 REXCVAR_DECLARE(bool, resolve_resolution_scale_fill_half_pixel_offset);
 REXCVAR_DECLARE(bool, draw_resolution_scaled_texture_offsets);
+REXCVAR_DECLARE(bool, draw_resolution_scaled_texture_alignment);
+REXCVAR_DECLARE(bool, draw_resolution_scaled_half_pixel_offset);
 REXCVAR_DECLARE(bool, tiled_shared_memory);
 REXCVAR_DECLARE(std::string, readback_resolve);
 REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);

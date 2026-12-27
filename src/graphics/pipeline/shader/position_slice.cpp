@@ -440,7 +440,8 @@ class Slicer {
         if (scalar_info.changed_state & kAluOpChangedStateAddressRegister) {
           new_a0 = state;
         }
-        if (scalar_predicate) {
+        // The vector operation's predicate is kept if both write one.
+        if (scalar_predicate && !vector_predicate) {
           new_p0 = state;
         }
       }

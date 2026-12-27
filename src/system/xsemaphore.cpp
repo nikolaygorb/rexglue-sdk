@@ -53,6 +53,7 @@ bool XSemaphore::ReleaseSemaphore(int32_t release_count, int32_t* out_previous_c
   bool success;
   {
     auto global_lock = global_critical_region_.Acquire();
+    SyncFromGuest();
     success = semaphore_->Release(release_count, &previous_count);
     if (success) {
       host_count_ += release_count;
@@ -84,6 +85,11 @@ void XSemaphore::SyncFromGuest() {
   auto global_lock = global_critical_region_.Acquire();
   const int32_t guest_count =
       static_cast<int32_t>(guest_object<X_KSEMAPHORE>()->header.signal_state);
+  if (guest_count < 0 || uint32_t(guest_count) > maximum_count_) {
+    // A corrupted or transient header must not overflow the delta below.
+    WriteGuestCount();
+    return;
+  }
   if (guest_count == host_count_) {
     return;
   }

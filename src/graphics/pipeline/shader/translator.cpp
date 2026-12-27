@@ -10,6 +10,8 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <set>
@@ -1877,6 +1879,76 @@ bool ParsedAluInstruction::IsNop() const {
          !scalar_result.is_clamped &&
          !scalar_result.GetUsedWriteMask() && !vector_and_constant_result.GetUsedWriteMask() &&
          !ucode::GetAluVectorOpcodeInfo(vector_opcode).changed_state;
+}
+
+std::array<float, 2> Shader::GetTextureAlignmentOffset(uint32_t fetch_constant) const {
+  std::vector<std::array<float, 2>> offsets;
+  for (const TextureBinding& binding : texture_bindings_) {
+    if (binding.fetch_constant != fetch_constant) {
+      continue;
+    }
+    switch (binding.fetch_instr.opcode) {
+      case ucode::FetchOpcode::kGetTextureWeights:
+        // Filtered in the shader.
+        return {};
+      case ucode::FetchOpcode::kTextureFetch:
+      case ucode::FetchOpcode::kGetTextureBorderColorFrac:
+        offsets.push_back({binding.fetch_instr.attributes.offset_x,
+                           binding.fetch_instr.attributes.offset_y});
+        break;
+      default:
+        break;
+    }
+  }
+  if (offsets.empty()) {
+    return {};
+  }
+  // Samples at texel centers around the one at the pixel, which is (0.5, 0.5)
+  // with the Direct3D 9 pixel centers, unless they're a kernel centered on 0.
+  constexpr std::array<float, 2> kPixelCenter = {0.5f, 0.5f};
+  auto has_offset = [&offsets](const std::array<float, 2>& offset) {
+    return std::find(offsets.cbegin(), offsets.cend(), offset) != offsets.cend();
+  };
+  if (has_offset(kPixelCenter) &&
+      std::all_of(offsets.cbegin(), offsets.cend(),
+                  [](const std::array<float, 2>& offset) {
+                    return offset[0] - std::floor(offset[0]) == 0.5f &&
+                           offset[1] - std::floor(offset[1]) == 0.5f;
+                  }) &&
+      !std::all_of(offsets.cbegin(), offsets.cend(),
+                   [&has_offset](const std::array<float, 2>& offset) {
+                     return has_offset({-offset[0], -offset[1]});
+                   })) {
+    return kPixelCenter;
+  }
+  // Otherwise, only along the axes where all the offsets are the same.
+  std::array<float, 2> alignment = offsets.front();
+  for (const std::array<float, 2>& offset : offsets) {
+    for (size_t i = 0; i < alignment.size(); ++i) {
+      if (offset[i] != alignment[i]) {
+        alignment[i] = 0.0f;
+      }
+    }
+  }
+  return alignment;
+}
+
+std::array<float, 2> ShaderTranslator::GetScaledTextureAlignmentOffset(
+    uint32_t fetch_constant) const {
+  // With the half-pixel offset in host pixels, the samples of a scaled draw are
+  // placed for offsets in host texels already.
+  if (!is_pixel_shader() || !REXCVAR_GET(draw_resolution_scaled_texture_offsets) ||
+      !REXCVAR_GET(draw_resolution_scaled_texture_alignment) ||
+      REXCVAR_GET(draw_resolution_scaled_half_pixel_offset)) {
+    return {};
+  }
+  return current_shader().GetTextureAlignmentOffset(fetch_constant);
+}
+
+bool ParsedAluInstruction::BothOperationsWritePredicate() const {
+  return (ucode::GetAluVectorOpcodeInfo(vector_opcode).changed_state &
+          ucode::GetAluScalarOpcodeInfo(scalar_opcode).changed_state &
+          ucode::kAluOpChangedStatePredicate) != 0;
 }
 
 uint32_t ParsedAluInstruction::GetMemExportStreamConstant() const {

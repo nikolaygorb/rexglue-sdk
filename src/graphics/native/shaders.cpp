@@ -77,12 +77,15 @@ void Shaders::WorkerMain() {
     {
       std::unique_lock<std::mutex> lock(jobs_mutex_);
       jobs_cv_.wait(lock, [this]() {
-        return worker_exit_ || !jobs_.empty() || !texture_format_jobs_.empty();
+        return worker_exit_ || !jobs_.empty() || !texture_format_jobs_.empty() ||
+               !ahead_jobs_.empty();
       });
       if (worker_exit_) {
         return;
       }
-      auto& queue = jobs_.empty() ? texture_format_jobs_ : jobs_;
+      auto& queue = !jobs_.empty()         ? jobs_
+                    : !ahead_jobs_.empty() ? ahead_jobs_
+                                           : texture_format_jobs_;
       job = queue.front();
       queue.pop_front();
       worker_busy_ = true;
@@ -110,6 +113,7 @@ void Shaders::StopWorker() {
   // Not started: their translations stay not made (the shaders go next).
   jobs_.clear();
   texture_format_jobs_.clear();
+  ahead_jobs_.clear();
   worker_busy_ = false;
 }
 
@@ -117,7 +121,8 @@ void Shaders::AwaitIdle() {
   std::unique_lock<std::mutex> lock(jobs_mutex_);
   done_cv_.wait(lock, [this]() {
     return !worker_.joinable() ||
-           (jobs_.empty() && texture_format_jobs_.empty() && !worker_busy_);
+           (jobs_.empty() && texture_format_jobs_.empty() && ahead_jobs_.empty() &&
+            !worker_busy_);
   });
 }
 
@@ -198,6 +203,7 @@ void Shaders::Shutdown() {
     }
   }
   async_translations_.clear();
+  ahead_shaders_.clear();
   for (auto& variants : texture_format_variants_) {
     variants.clear();
   }
@@ -375,6 +381,15 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(vulkan::VulkanShader
                    allow_async, wait_ms, pending_out);
 }
 
+vulkan::VulkanShader::VulkanTranslation* Shaders::TranslateAhead(vulkan::VulkanShader& shader,
+                                                                uint64_t modification,
+                                                                bool& pending) {
+  ahead_shaders_.insert(&shader);
+  return Translate(static_cast<vulkan::VulkanShader::VulkanTranslation*>(
+                       shader.GetOrCreateTranslation(modification)),
+                   true, 0, &pending, true);
+}
+
 // Variants requested more recently than this are never retired, so what the
 // view turns away from for a moment stays.
 static constexpr uint64_t kTextureFormatVariantIdleFrames = 120;
@@ -536,7 +551,7 @@ uint32_t Shaders::ReclaimTextureFormatVariants(uint64_t completed_frame, Pipelin
 
 vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(
     vulkan::VulkanShader::VulkanTranslation* translation, bool allow_async, uint32_t wait_ms,
-    bool* pending_out) {
+    bool* pending_out, bool ahead) {
   if (pending_out) {
     *pending_out = false;
   }
@@ -544,17 +559,23 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(
     return nullptr;
   }
   Shader& shader = translation->shader();
+  // The background thread may be translating this shader for a later draw, and
+  // two threads can't have one shader: it makes this one too, waited for.
+  const bool must_wait = !allow_async && ahead_shaders_.contains(&shader);
   // Queued to the background thread (now or before): only read once done.
   auto async_it = async_translations_.find(translation);
-  if (async_it == async_translations_.end() && !translation->is_translated() && allow_async &&
-      worker_.joinable()) {
+  if (async_it == async_translations_.end() && !translation->is_translated() &&
+      (allow_async || must_wait) && worker_.joinable()) {
     if (!shader.is_ucode_analyzed()) {
       shader.AnalyzeUcode(ucode_disasm_buffer_);
     }
     async_it = async_translations_.emplace(translation, std::make_unique<AsyncTranslation>()).first;
+    async_it->second->ahead = ahead;
     {
       std::lock_guard<std::mutex> lock(jobs_mutex_);
-      auto& queue = translation->texture_formats().empty() ? jobs_ : texture_format_jobs_;
+      auto& queue = ahead                                    ? ahead_jobs_
+                    : translation->texture_formats().empty() ? jobs_
+                                                             : texture_format_jobs_;
       queue.push_back(TranslationJob{translation, async_it->second.get()});
     }
     jobs_cv_.notify_one();
@@ -562,8 +583,24 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(
   if (async_it != async_translations_.end()) {
     AsyncTranslation& state = *async_it->second;
     if (!state.done.load(std::memory_order_acquire)) {
+      if (state.ahead && !ahead) {
+        // A draw wants it already.
+        state.ahead = false;
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        const auto job = std::find_if(ahead_jobs_.begin(), ahead_jobs_.end(),
+                                      [&](const auto& queued) { return queued.state == &state; });
+        if (job != ahead_jobs_.end()) {
+          const TranslationJob wanted = *job;
+          ahead_jobs_.erase(job);
+          jobs_.push_back(wanted);
+        }
+      }
       bool done = false;
-      if (wait_ms) {
+      if (must_wait) {
+        std::unique_lock<std::mutex> lock(jobs_mutex_);
+        done_cv_.wait(lock, [&state]() { return state.done.load(std::memory_order_acquire); });
+        done = true;
+      } else if (wait_ms) {
         std::unique_lock<std::mutex> lock(jobs_mutex_);
         done = done_cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [&state]() {
           return state.done.load(std::memory_order_acquire);

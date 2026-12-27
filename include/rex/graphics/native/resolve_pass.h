@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <rex/graphics/native/pass_pipelines.h>
 #include <rex/graphics/native/scale.h>
 #include <rex/ui/vulkan/api.h>
 
@@ -79,6 +80,12 @@ class ResolvePass {
                 uint32_t sample_mask, int32_t source_x = 0, int32_t source_y = 0,
                 bool fixed16_to_float16 = false);
 
+  // As EdramTransfers'.
+  void SetPipelineCache(VkPipelineCache pipeline_cache) { pipeline_cache_ = pipeline_cache; }
+  size_t pipeline_count() const { return pipelines_.size(); }
+  void AppendPipelineKeys(std::vector<PassPipelineKey>& keys_out) const;
+  bool MakePipeline(uint64_t key);
+
  private:
   struct Source {
     // Depth sources: a depth-aspect view; colour ones use the target's view.
@@ -105,6 +112,7 @@ class ResolvePass {
   // By the destination VkFormat | src depth << 32 | src multisampled << 33;
   // VK_NULL_HANDLE for a failed one.
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   uint32_t logged_ = 0;
 };
 

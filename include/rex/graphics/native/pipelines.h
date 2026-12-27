@@ -132,6 +132,10 @@ class Pipelines {
   bool IsIdle();
   // Warm-up pipelines not created yet.
   uint32_t warmup_left() const { return warmup_left_.load(std::memory_order_relaxed); }
+  // When the last of them was.
+  std::chrono::steady_clock::time_point warmup_end() const {
+    return warmup_end_.load(std::memory_order_relaxed);
+  }
   // At exit: the warm-up not started is dropped, leaving the processor to the
   // cache save. Its entries are forgotten (a later draw creates the pipeline
   // again). On the thread calling GetPipeline.
@@ -140,11 +144,14 @@ class Pipelines {
   // (once no pipeline is being created; what the old one held is dropped).
   // Without await_idle, what is created so far (Vulkan synchronizes the cache
   // internally), from any thread while the cache isn't replaced or destroyed.
-  // Stored data from another GPU or driver (its header) starts an empty one.
+  // Stored data from another GPU or driver (its header) starts an empty one:
+  // ReplacePipelineCache returns whether the data was used.
   bool GetPipelineCacheData(std::vector<uint8_t>& data_out,
                             size_t max_size = std::numeric_limits<size_t>::max(),
                             size_t* cache_size_out = nullptr, bool await_idle = true);
-  void ReplacePipelineCache(const std::vector<uint8_t>& data);
+  bool ReplacePipelineCache(const std::vector<uint8_t>& data);
+  // Until the next ReplacePipelineCache.
+  VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
 
   // Tessellation (the device's tessellationShader): the host stages before the
   // guest's vertex shader (vulkan/tessellation_shaders.h), compiled on first
@@ -251,6 +258,7 @@ class Pipelines {
   std::deque<Job> variant_jobs_;
   std::deque<Job> warmup_jobs_;
   std::atomic<uint32_t> warmup_left_{0};
+  std::atomic<std::chrono::steady_clock::time_point> warmup_end_{};
   // Jobs taken by a worker and not done yet; idle_cv_ notified when a worker
   // finishes one.
   uint32_t jobs_running_ = 0;

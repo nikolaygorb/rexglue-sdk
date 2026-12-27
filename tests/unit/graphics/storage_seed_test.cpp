@@ -152,3 +152,28 @@ TEST_CASE("Pipeline descriptions merge by their hash, damaged ones dropped",
   CHECK(outcome.added == 1);
   CHECK(dir.Get("user.xpso") == File(header, {Pipeline(2), Pipeline(1)}));
 }
+
+TEST_CASE("Files of a compatible version seed and are kept", "[graphics][shader_cache]") {
+  TempDir dir;
+  const uint8_t header[] = {'X', 'E', 'P', 'S', 'V', 'K', 'P', 'N', 1, 2, 3, 4};
+  const uint8_t older[] = {'X', 'E', 'P', 'S', 'V', 'K', 'P', 'N', 1, 2, 3, 3};
+  const uint8_t oldest[] = {'X', 'E', 'P', 'S', 'V', 'K', 'P', 'N', 1, 2, 3, 2};
+  const uint8_t other_api[] = {'X', 'E', 'P', 'S', 'D', 'X', 'R', 'T', 1, 2, 3, 3};
+  uint32_t compatible[1];
+  std::memcpy(compatible, &older[8], 4);
+  const StorageFormat pipelines{header, 32, compatible};
+
+  // Both older: merged under the running version's header.
+  dir.Put("shipped.xpso", File(older, {Pipeline(1), Pipeline(2)}));
+  dir.Put("user.xpso", File(older, {Pipeline(2), Pipeline(3)}));
+  CHECK(SeedStorageFile(dir.path / "shipped.xpso", dir.path / "user.xpso", pipelines).result ==
+        SeedResult::kMerged);
+  CHECK(dir.Get("user.xpso") == File(header, {Pipeline(2), Pipeline(3), Pipeline(1)}));
+
+  // Another version, or another API of the same version: not used.
+  for (const auto& foreign : {std::span<const uint8_t>(oldest), std::span<const uint8_t>(other_api)}) {
+    dir.Put("shipped.xpso", File(foreign, {Pipeline(4)}));
+    CHECK(SeedStorageFile(dir.path / "shipped.xpso", dir.path / "user.xpso", pipelines).result ==
+          SeedResult::kStale);
+  }
+}

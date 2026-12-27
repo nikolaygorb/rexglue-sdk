@@ -13,11 +13,14 @@
 
 #include <string>
 #include <string_view>
+#include <cstdint>
 
 #include <rex/string.h>
 #include <rex/string/utf8.h>
 
 namespace rex::kernel::xboxkrnl {
+
+bool IsBuiltinObjectType(uint32_t globals, uint32_t type_ptr);
 
 // Drops a leading \??\, the DOS devices directory the ObDosDevices root also
 // names, or \System??\ in any case, so both \??\game:\file and
@@ -37,7 +40,7 @@ inline void xeObStripDosDevicesPrefix(std::string& path) {
 
 // Canonical link name without the \??\ or \System??\ object directory.
 inline std::string xeObSymbolicLinkName(const std::string_view name) {
-  auto path = rex::string::utf8_canonicalize_guest_path(name);
+  auto path = rex::string::utf8_canonicalize_guest_path(rex::string::guest_ansi_to_utf8(name));
   xeObStripDosDevicesPrefix(path);
   return path;
 }

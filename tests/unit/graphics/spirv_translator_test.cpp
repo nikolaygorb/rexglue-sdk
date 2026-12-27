@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -23,9 +24,11 @@
 #include <vector>
 
 #include <rex/cvar.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/format/ucode.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
+#include <rex/graphics/pipeline/texture/point_fetch.h>
 #include <rex/graphics/vulkan/geometry_shader_distances.h>
 #include <rex/graphics/vulkan/transfer_component16.h>
 #include <rex/graphics/xenos.h>
@@ -204,7 +207,7 @@ std::vector<uint8_t> TranslatePixelShader(
     uint32_t scale4 = 4,
     SpirvShaderTranslator::Modification::DepthStencilMode depth_mode =
         SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers,
-    bool quad_control = true) {
+    bool quad_control = true, bool resolution_scale_native = false, bool param_gen = false) {
   SpirvShader shader(xenos::ShaderType::kPixel, 0, ucode.data(), ucode.size(),
                      std::endian::native);
   rex::string::StringBuffer ucode_disasm_buffer;
@@ -218,6 +221,11 @@ std::vector<uint8_t> TranslatePixelShader(
   SpirvShaderTranslator::Modification modification(
       translator.GetDefaultPixelShaderModification(shader.GetDynamicAddressableRegisterCount(0)));
   modification.pixel.depth_stencil_mode = depth_mode;
+  modification.pixel.resolution_scale_native = resolution_scale_native;
+  if (param_gen) {
+    modification.pixel.param_gen_enable = 1;
+    modification.pixel.param_gen_interpolator = 0;
+  }
   SpirvShader::SpirvTranslation translation(shader, modification.value, texture_formats);
   if (!translator.TranslateAnalyzedShader(translation) || !translation.is_valid()) {
     return {};
@@ -325,6 +333,35 @@ TEST_CASE("Stacked texture fetches with layer filtering translate", "[graphics][
        {xenos::TextureFilter::kPoint, xenos::TextureFilter::kLinear,
         xenos::TextureFilter::kUseFetchConst}) {
     CHECK_FALSE(TranslatePixelShader(StackedFetchProgram(vol_filter)).empty());
+  }
+}
+
+TEST_CASE("Cube fetch offset Z is ignored at scene and output scales", "[graphics][shader][spirv]") {
+  const auto plain = StackedFetchProgram(xenos::TextureFilter::kPoint, 0,
+                                        xenos::FetchOpDimension::kCube);
+  for (uint32_t scale4 : {4u, 5u, 6u, 8u, 16u}) {
+    for (bool native : {false, true}) {
+      for (bool specialized : {false, true}) {
+        SpirvShader::TextureFormatSpecialization formats;
+        if (specialized) {
+          formats.Set(0, formats.kNormalized | formats.kPoint);
+          formats.scaled_slots = 1;
+          formats.scaled_mask = native ? 0 : 1;
+        }
+        auto translate = [&](const std::vector<uint32_t>& program) {
+          return TranslatePixelShader(program, true, formats, nullptr, nullptr, scale4,
+              SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers, true, native);
+        };
+        const auto expected = translate(plain);
+        REQUIRE_FALSE(expected.empty());
+        for (uint32_t offset : {1u, 7u, 16u, 31u}) {
+          auto program = plain;
+          program.back() |= offset << 26;
+          CAPTURE(scale4, native, specialized, offset);
+          CHECK(translate(program) == expected);
+        }
+      }
+    }
   }
 }
 
@@ -527,6 +564,16 @@ TEST_CASE("Known layer and LOD parameters use only texture fetch fields read by 
   fetch.lod_bias = 4;
   changed_bias.AddFetchParameters(31, fetch);
   CHECK(TranslatePixelShader(program, true, changed_bias) != specialized);
+
+  // The gradient exponent biases are ignored, so they make no new variants.
+  SpirvShader::TextureFormatSpecialization gradient_bias;
+  fetch.lod_bias = -16;
+  gradient_bias.AddFetchParameters(0, fetch);
+  fetch.lod_bias = 4;
+  fetch.grad_exp_adjust_h = -3;
+  fetch.grad_exp_adjust_v = 5;
+  gradient_bias.AddFetchParameters(31, fetch);
+  CHECK(gradient_bias == changed_bias);
 }
 
 TEST_CASE("Known stacked fetch parameters preserve every layer border color",
@@ -755,6 +802,73 @@ TEST_CASE("A saturated retain_prev is emitted even without a destination", "[gra
   REQUIRE_FALSE(clamped.empty());
   CHECK(CountGlslExtInst(clamped, GLSLstd450NClamp) >
         CountGlslExtInst(unchanged, GLSLstd450NClamp));
+}
+
+// Counts the instructions with the opcode whose second operand is the float
+// constant.
+size_t CountSpirvOpsWithFloatOperand1(const std::vector<uint8_t>& binary, uint32_t opcode,
+                                      float value) {
+  std::vector<uint32_t> words(binary.size() / sizeof(uint32_t));
+  std::memcpy(words.data(), binary.data(), words.size() * sizeof(uint32_t));
+  uint32_t constant_id = 0;
+  size_t count = 0;
+  // The header is 5 words.
+  for (size_t i = 5; i < words.size() && (words[i] >> 16);) {
+    const uint32_t word_count = words[i] >> 16;
+    const uint32_t word_opcode = words[i] & 0xFFFF;
+    if (word_opcode == spv::OpConstant && word_count == 4 &&
+        words[i + 3] == std::bit_cast<uint32_t>(value)) {
+      constant_id = words[i + 2];
+    } else if (word_opcode == opcode && word_count == 5 && constant_id &&
+               words[i + 4] == constant_id) {
+      ++count;
+    }
+    i += word_count;
+  }
+  return count;
+}
+
+// A layer gradient above one layer per pixel minifies (it was tested with the
+// opposite comparison).
+TEST_CASE("Stacked fetches minify along layers above a gradient of one",
+          "[graphics][shader][spirv]") {
+  auto program = StackedFetchProgram(xenos::TextureFilter::kUseFetchConst);
+  const auto computed = TranslatePixelShader(program);
+  program.back() |= 1u;  // use_reg_gradients.
+  const auto gradients = TranslatePixelShader(program);
+  REQUIRE_FALSE(computed.empty());
+  REQUIRE_FALSE(gradients.empty());
+  CHECK(CountSpirvOpsWithFloatOperand1(gradients, spv::OpFOrdGreaterThan, 1.0f) ==
+        CountSpirvOpsWithFloatOperand1(computed, spv::OpFOrdGreaterThan, 1.0f) + 1);
+  CHECK(CountSpirvOpsWithFloatOperand1(gradients, spv::OpFOrdLessThan, 1.0f) ==
+        CountSpirvOpsWithFloatOperand1(computed, spv::OpFOrdLessThan, 1.0f));
+}
+
+// edge 6a51130c9: the lerp factor between layers has 8 bits.
+TEST_CASE("Stacked fetches quantize the layer lerp factor", "[graphics][shader][spirv]") {
+  const auto point = TranslatePixelShader(StackedFetchProgram(xenos::TextureFilter::kPoint));
+  const auto linear = TranslatePixelShader(StackedFetchProgram(xenos::TextureFilter::kLinear));
+  REQUIRE_FALSE(point.empty());
+  REQUIRE_FALSE(linear.empty());
+  CHECK(CountSpirvOpsWithFloatOperand1(point, spv::OpFMul, 256.0f) == 0);
+  CHECK(CountSpirvOpsWithFloatOperand1(linear, spv::OpFMul, 256.0f) == 1);
+  CHECK(CountSpirvOpsWithFloatOperand1(linear, spv::OpFMul, 1.0f / 256.0f) == 1);
+}
+
+// rexglue db2de673: the semantics are checked on ShaderInterpreter
+// (alu_reference_test.cpp), here the pair must translate and keep the predicate
+// of the vector operation in an additional load.
+TEST_CASE("The predicate of a co-issued vector setp is kept", "[graphics][shader][spirv]") {
+  auto translate = [](ucode::AluScalarOpcode scalar_opcode) {
+    return TranslatePixelShader(
+        AluProgram(Alu(ucode::AluVectorOpcode::kSetpEqPush, 0b0001, scalar_opcode)));
+  };
+  const auto vector_only = translate(ucode::AluScalarOpcode::kRetainPrev);
+  const auto both = translate(ucode::AluScalarOpcode::kSetpClr);
+  REQUIRE_FALSE(vector_only.empty());
+  REQUIRE_FALSE(both.empty());
+  // The scalar operation's store and the one restoring the predicate.
+  CHECK(CountSpirvOps(both, spv::OpStore) >= CountSpirvOps(vector_only, spv::OpStore) + 2);
 }
 
 // edge cc7d8c583, 8adec000a: max4 compares the lanes from W down (no NMax),
@@ -1204,4 +1318,168 @@ TEST_CASE("A predicated exec votes over the subgroup when votes are supported",
   std::vector<uint8_t> per_lane = TranslatePixelShaderWithVotes(ucode, false);
   REQUIRE_FALSE(per_lane.empty());
   CHECK(CountSpirvOps(per_lane, kOpGroupNonUniformAny) == 0);
+}
+
+namespace {
+
+// tfetch2D r1, r0.xy, tf0 (computed LOD, filters from the fetch constant) with
+// each of the offsets, in half texels as in the instruction, in one exece.
+std::vector<uint32_t> OffsetFetchProgram(const std::vector<std::array<int32_t, 2>>& offsets,
+                                         ucode::FetchOpcode last_opcode =
+                                             ucode::FetchOpcode::kTextureFetch) {
+  constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
+  std::vector<uint32_t> fetches;
+  uint32_t sequence = 0;
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    const ucode::FetchOpcode opcode =
+        i + 1 == offsets.size() ? last_opcode : ucode::FetchOpcode::kTextureFetch;
+    fetches.push_back(uint32_t(opcode) | (1 << 12) | (0b0100u << 26));
+    fetches.push_back((0 | (1 << 3) | (2 << 6) | (3 << 9)) | (kFetchConst << 12) |
+                      (kFetchConst << 14) | (kFetchConst << 16) | (1u << 28));
+    fetches.push_back((uint32_t(xenos::FetchOpDimension::k2D) << 14) |
+                      ((uint32_t(offsets[i][0]) & 0x1F) << 16) |
+                      ((uint32_t(offsets[i][1]) & 0x1F) << 21));
+    sequence |= 0b01u << (2 * i);
+  }
+  return Program({Exec(1, uint32_t(offsets.size()), sequence, true)}, fetches);
+}
+
+std::array<float, 2> AlignmentOffset(const std::vector<uint32_t>& ucode,
+                                     uint32_t fetch_constant = 0) {
+  Shader shader(xenos::ShaderType::kPixel, 0, ucode.data(), ucode.size(), std::endian::native);
+  rex::string::StringBuffer disasm;
+  shader.AnalyzeUcode(disasm);
+  return shader.GetTextureAlignmentOffset(fetch_constant);
+}
+
+}  // namespace
+
+// edge 5d829fb1c, 8f2ab14eb.
+TEST_CASE("The alignment part of the texture offsets is told from a kernel",
+          "[graphics][shader]") {
+  using Offset = std::array<float, 2>;
+  // One fetch, or the same offset in all of them.
+  CHECK(AlignmentOffset(OffsetFetchProgram({{1, 1}})) == Offset{0.5f, 0.5f});
+  CHECK(AlignmentOffset(OffsetFetchProgram({{2, 0}, {2, 0}})) == Offset{1.0f, 0.0f});
+  CHECK(AlignmentOffset(OffsetFetchProgram({{0, 0}})) == Offset{});
+  // The offset along one axis only: a vertical blur at the texel center.
+  CHECK(AlignmentOffset(OffsetFetchProgram({{1, -2}, {1, 0}, {1, 2}})) == Offset{0.5f, 0.0f});
+  // Texel centers around the one at the pixel.
+  CHECK(AlignmentOffset(OffsetFetchProgram({{1, 1}, {3, 1}, {1, 3}, {-1, 1}, {1, -1}})) ==
+        Offset{0.5f, 0.5f});
+  // Kernels centered on 0.
+  CHECK(AlignmentOffset(OffsetFetchProgram({{1, 1}, {-1, 1}, {1, -1}, {-1, -1}})) == Offset{});
+  CHECK(AlignmentOffset(OffsetFetchProgram({{0, 0}, {2, 0}, {-2, 0}})) == Offset{});
+  // Filtered in the shader.
+  CHECK(AlignmentOffset(OffsetFetchProgram({{1, 1}, {1, 1}},
+                                           ucode::FetchOpcode::kGetTextureWeights)) == Offset{});
+  // Another texture.
+  CHECK(AlignmentOffset(OffsetFetchProgram({{1, 1}}), 1) == Offset{});
+}
+
+TEST_CASE("Scaled draws keep the alignment offset in guest texels", "[graphics][shader][spirv]") {
+  using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
+  auto translate = [](const std::vector<uint32_t>& ucode, uint32_t scale4, bool alignment,
+                      bool scale_native = false, bool param_gen = false,
+                      bool host_half_pixel = false) {
+    REXCVAR_SET(draw_resolution_scaled_texture_alignment, alignment);
+    REXCVAR_SET(draw_resolution_scaled_half_pixel_offset, host_half_pixel);
+    auto binary = TranslatePixelShader(ucode, true, {}, nullptr, nullptr, scale4,
+                                       DepthStencilMode::kNoModifiers, true, scale_native,
+                                       param_gen);
+    REXCVAR_SET(draw_resolution_scaled_texture_alignment, true);
+    REXCVAR_SET(draw_resolution_scaled_half_pixel_offset, false);
+    REQUIRE_FALSE(binary.empty());
+    return binary;
+  };
+  const auto aligned = OffsetFetchProgram({{1, 1}});
+  const auto kernel = OffsetFetchProgram({{1, 1}, {-1, 1}, {1, -1}, {-1, -1}});
+  constexpr uint32_t kOpSelect = spv::OpSelect;
+  for (uint32_t scale4 : {5u, 6u, 8u, 12u}) {
+    CAPTURE(scale4);
+    const auto off = translate(aligned, scale4, false);
+    const auto on = translate(aligned, scale4, true);
+    // One selection by whether the texture is scaled for each axis.
+    CHECK(CountSpirvOps(on, kOpSelect) == CountSpirvOps(off, kOpSelect) + 2);
+    CHECK(translate(kernel, scale4, true) == translate(kernel, scale4, false));
+    // The scene drawn at 1x for an upscaler must not change at all.
+    CHECK(translate(aligned, scale4, true, true) == translate(aligned, scale4, false, true));
+    // Offsets from the pixel's own position, and half-pixel offsets in host pixels.
+    CHECK(translate(aligned, scale4, true, false, true) ==
+          translate(aligned, scale4, false, false, true));
+    CHECK(translate(aligned, scale4, true, false, false, true) == off);
+  }
+  // Nothing to do without scaling.
+  CHECK(translate(aligned, 4, true) == translate(aligned, 4, false));
+}
+
+// edge 297b4e531: a fetch with point filters of its own rounds a scaled integer
+// too, if the filters it leaves to the fetch constant don't blend.
+TEST_CASE("Point filters of a fetch instruction round scaled integers",
+          "[graphics][shader][spirv]") {
+  constexpr uint32_t kOpConstant = 43;
+  constexpr uint32_t kOpLogicalOr = 166;
+  constexpr uint32_t kPoint = uint32_t(xenos::TextureFilter::kPoint);
+  constexpr uint32_t kFetchConst = uint32_t(xenos::TextureFilter::kUseFetchConst);
+  constexpr uint32_t kFilters = 0x1FF << 12;
+  const auto set_filters = [&](std::vector<uint32_t> program, uint32_t mag_min, uint32_t mip,
+                               uint32_t aniso) {
+    uint32_t& word = program[program.size() - 2];
+    word = (word & ~kFilters) | (mag_min << 12) | (mag_min << 14) | (mip << 16) | (aniso << 18);
+    return program;
+  };
+  // Whether the module has the 32-bit constant.
+  const auto has_constant = [&](const std::vector<uint8_t>& binary, uint32_t value) {
+    std::vector<uint32_t> words(binary.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), binary.data(), binary.size());
+    for (size_t i = 5; i < words.size() && (words[i] >> 16); i += words[i] >> 16) {
+      if (words[i] == ((4u << 16) | kOpConstant) && words[i + 3] == value) {
+        return true;
+      }
+    }
+    return false;
+  };
+  constexpr uint32_t kNoAniso = texture_util::kScaleBitsNoAnisotropy;
+  constexpr uint32_t kNoMipBlend = texture_util::kScaleBitsNoMipBlend;
+  constexpr uint32_t kAnisoConst = uint32_t(xenos::AnisoFilter::kUseFetchConst);
+  const auto plain =
+      StackedFetchProgram(xenos::TextureFilter::kPoint, 0, xenos::FetchOpDimension::k2D);
+  for (uint32_t scale4 : {4u, 6u, 8u}) {
+    for (bool native : {false, true}) {
+      CAPTURE(scale4, native);
+      const auto translate = [&](const std::vector<uint32_t>& program,
+                                 SpirvShader::TextureFormatSpecialization formats = {}) {
+        return TranslatePixelShader(
+            program, true, formats, nullptr, nullptr, scale4,
+            SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers, true, native);
+      };
+      const auto from_constant =
+          translate(set_filters(plain, kFetchConst, kFetchConst, kAnisoConst));
+      const auto from_instruction = translate(set_filters(plain, kPoint, kFetchConst, kAnisoConst));
+      REQUIRE_FALSE(from_constant.empty());
+      REQUIRE_FALSE(from_instruction.empty());
+      CHECK_FALSE(has_constant(from_constant, kNoAniso | kNoMipBlend));
+      CHECK(has_constant(from_instruction, kNoAniso | kNoMipBlend));
+      CHECK(CountSpirvOps(from_instruction, kOpLogicalOr) ==
+            CountSpirvOps(from_constant, kOpLogicalOr) + 1);
+
+      const auto own_mip = translate(set_filters(plain, kPoint, kPoint, kAnisoConst));
+      CHECK(has_constant(own_mip, kNoAniso));
+      CHECK_FALSE(has_constant(own_mip, kNoAniso | kNoMipBlend));
+
+      // The bits come with the scale bits, so known fetch parameters, which have
+      // no filters, keep the check.
+      xenos::xe_gpu_texture_fetch_t fetch = {};
+      SpirvShader::TextureFormatSpecialization formats;
+      formats.AddFetchParameters(0, fetch);
+      const auto known = translate(set_filters(plain, kPoint, kFetchConst, kAnisoConst), formats);
+      REQUIRE_FALSE(known.empty());
+      CHECK(has_constant(known, kNoAniso | kNoMipBlend));
+    }
+  }
+  // Layers have filters of their own.
+  const auto stacked = TranslatePixelShader(set_filters(
+      StackedFetchProgram(xenos::TextureFilter::kPoint), kPoint, kFetchConst, kAnisoConst));
+  REQUIRE_FALSE(stacked.empty());
+  CHECK_FALSE(has_constant(stacked, kNoAniso | kNoMipBlend));
 }

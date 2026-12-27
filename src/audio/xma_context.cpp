@@ -607,6 +607,13 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
     }
   }
 
+  // The walk above ended here, past at least one frame, and no frame follows.
+  packet_info.ends_at_offset_ = frame_offset > first_frame_offset &&
+                                stream.offset_bits() == frame_offset &&
+                                stream.BitsRemaining() >= kBitsPerFrameHeader &&
+                                (stream.Peek(kBitsPerFrameHeader) == 0 ||
+                                 stream.Peek(kBitsPerFrameHeader) == xma::kMaxFrameLength);
+
   if (xma::IsPacketXma2Type(packet)) {
     const uint8_t xma2_frame_count = xma::GetPacketFrameCount(packet);
     if (xma2_frame_count > packet_info.frame_count_) {
@@ -904,6 +911,15 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   const uint32_t packet_to_skip = skip_count + 1;
   const uint32_t next_packet_index = packet_index + packet_to_skip;
 
+  // The packet's header counts more frames than it holds. Taken for a header
+  // split across packets, the end marker put the context in an error state and
+  // stopped the stream (shiftglue a8c12817). The frames so far adjoin those of
+  // the next packet, so the carry stays valid.
+  if (packet_info.ends_at_offset_) {
+    AdvanceToPacket(data, next_packet_index, current_input_packet_count);
+    return;
+  }
+
   // Frame header split across packet boundary.
   if (packet_info.current_frame_size_ == 0) {
     const uint8_t* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
@@ -1068,6 +1084,11 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     }
   }
 
+  AdvanceToPacket(data, next_packet_index, current_input_packet_count);
+}
+
+void XmaContext::AdvanceToPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet_index,
+                                 uint32_t current_input_packet_count) {
   // The next packet may sit in the next input buffer: continue there at the
   // packet the skip count points to, not at that buffer's first packet.
   uint32_t next_input_offset =

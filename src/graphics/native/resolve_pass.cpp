@@ -408,7 +408,7 @@ VkPipeline ResolvePass::GetPipeline(bool src_depth, bool src_multisampled, VkFor
     pipeline_info.basePipelineIndex = -1;
     const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
     if (vulkan_device->functions().vkCreateGraphicsPipelines(
-            vulkan_device->device(), VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline) !=
+            vulkan_device->device(), pipeline_cache_, 1, &pipeline_info, nullptr, &pipeline) !=
         VK_SUCCESS) {
       pipeline = VK_NULL_HANDLE;
     }
@@ -418,6 +418,22 @@ VkPipeline ResolvePass::GetPipeline(bool src_depth, bool src_multisampled, VkFor
   }
   pipelines_.emplace(key, pipeline);
   return pipeline;
+}
+
+void ResolvePass::AppendPipelineKeys(std::vector<PassPipelineKey>& keys_out) const {
+  for (const auto& [key, pipeline] : pipelines_) {
+    if (pipeline != VK_NULL_HANDLE) {
+      keys_out.push_back({PassPipelineKind::kResolve, key});
+    }
+  }
+}
+
+bool ResolvePass::MakePipeline(uint64_t key) {
+  const auto format = VkFormat(uint32_t(key));
+  if ((key >> 34) || pipelines_.contains(key) || !CanDrawInto(format)) {
+    return false;
+  }
+  return GetPipeline((key >> 32) & 1, (key >> 33) & 1, format) != VK_NULL_HANDLE;
 }
 
 VkFramebuffer ResolvePass::GetFramebuffer(const Target& dest, VkRenderPass render_pass) {

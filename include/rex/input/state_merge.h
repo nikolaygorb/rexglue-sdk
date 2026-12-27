@@ -24,6 +24,8 @@ constexpr uint8_t kTriggerThreshold = X_INPUT_GAMEPAD_TRIGGER_THRESHOLD;
 /// packet number newest.
 void MergeInto(X_INPUT_STATE& dst, const X_INPUT_STATE& src);
 
+uint16_t CancelOppositeDpadDirections(uint16_t buttons);
+
 bool IsNeutral(const X_INPUT_GAMEPAD& gamepad);
 
 /// Tracks which device most recently produced real input, per guest user, so

@@ -32,12 +32,6 @@
 
 REXCVAR_DEFINE_BOOL(half_pixel_offset, true, "GPU", "Enable half pixel offset");
 
-REXCVAR_DEFINE_BOOL(draw_resolution_scaled_half_pixel_offset, false, "GPU",
-                    "With resolution scaling, apply the Direct3D 9 half-pixel offset as half a "
-                    "host pixel instead of half a guest pixel. Every host pixel of a render "
-                    "target stays covered, so scaled resolves need no edge fill and resolve "
-                    "boundaries inside the frame (predicated tiling) show no seam.");
-
 REXCVAR_DEFINE_BOOL(resolve_resolution_scale_fill_half_pixel_offset, true, "GPU",
                     "Fill half pixel offset during resolution scale resolve");
 

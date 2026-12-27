@@ -147,3 +147,54 @@ TEST_CASE("An output buffer of no blocks is not decoded into", "[audio][xma]") {
 
   CHECK(stream.Kick());
 }
+
+// shiftglue a8c12817: the marker was read as a frame header split across
+// packets, which put the context in an error state with its input unread.
+TEST_CASE("A packet that ends before its counted frames doesn't stop the stream", "[audio][xma]") {
+  constexpr uint32_t kFrameSize = 800;
+  constexpr uint32_t kPackets = 3;
+  const uint32_t first = XmaContext::kBitsPerPacketHeader;
+  for (uint32_t marker : {0x7FFFu, 0u}) {
+    CAPTURE(marker);
+    Stream stream;
+    std::mt19937 rng(0x584D41);
+    uint8_t* packet = stream.packet();
+    std::memset(packet, 0, 0x4000);
+    stream.data.input_buffer_0_packet_count = kPackets;
+    stream.data.output_buffer_ptr = stream.buffers_physical + 0x2000;
+    stream.data.output_buffer_block_count = 31;
+
+    // Counts 3 frames, holds 2. Its next packet is the one after the next.
+    SetPacketHeader(packet, 3, first);
+    packet[3] = 1;
+    WriteFrame(packet, rng, first, kFrameSize, true);
+    WriteFrame(packet, rng, first + kFrameSize, kFrameSize, true);
+    WriteBits(packet, first + 2 * kFrameSize, XmaContext::kBitsPerFrameHeader, marker);
+    // Another stream's packet: reading it is an error.
+    uint8_t* other = packet + XmaContext::kBytesPerPacket;
+    SetPacketHeader(other, 1, first);
+    WriteBits(other, first, XmaContext::kBitsPerFrameHeader, 0x7FFF);
+    uint8_t* last = packet + 2 * XmaContext::kBytesPerPacket;
+    SetPacketHeader(last, 1, first);
+    WriteFrame(last, rng, first, kFrameSize, false);
+
+    CHECK(stream.Kick());
+    const XMA_CONTEXT_DATA result(stream.memory.TranslateVirtual(stream.context_address));
+    CHECK(result.error_status == 0);
+    CHECK(result.input_buffer_0_valid == 0);
+  }
+}
+
+TEST_CASE("A packet that starts with the end marker is still an error", "[audio][xma]") {
+  Stream stream;
+  const uint32_t first = XmaContext::kBitsPerPacketHeader;
+  stream.data.input_buffer_0_packet_count = 2;
+  stream.data.output_buffer_ptr = stream.buffers_physical + 0x2000;
+  std::memset(stream.packet(), 0, 0x4000);
+  SetPacketHeader(stream.packet(), 1, first);
+  WriteBits(stream.packet(), first, XmaContext::kBitsPerFrameHeader, 0x7FFF);
+
+  CHECK(stream.Kick());
+  const XMA_CONTEXT_DATA result(stream.memory.TranslateVirtual(stream.context_address));
+  CHECK(result.error_status == 4);
+}

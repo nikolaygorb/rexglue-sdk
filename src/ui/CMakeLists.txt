@@ -34,6 +34,7 @@ set(REXUI_OVERLAY_SOURCES
     overlay/console_commands.cpp
     overlay/settings_overlay.cpp
     overlay/shader_compile_indicator.cpp
+    overlay/shader_compile_screen.cpp
 )
 
 # Vulkan UI backend

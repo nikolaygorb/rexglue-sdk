@@ -43,6 +43,8 @@ namespace {
 // keeps its own layout: only the value reported to the title changes.
 std::atomic<uint32_t> g_speaker_config{0};
 std::atomic<bool> g_speaker_config_set{false};
+
+DuckerSettings g_ducker;
 }  // namespace
 
 u32 XAudioGetSpeakerConfig_entry(mapped_u32 config_ptr) {
@@ -82,7 +84,59 @@ u32 XAudioGetVoiceCategoryVolume_entry(u32 unk, mapped_f32 out_ptr) {
   return X_ERROR_SUCCESS;
 }
 
-u32 XAudioEnableDucker_entry(u32 unk) {
+u32 XAudioEnableDucker_entry(u32 enable) {
+  g_ducker.enabled.store(enable != 0, std::memory_order_relaxed);
+  return X_ERROR_SUCCESS;
+}
+
+u32 XAudioIsDuckerEnabled_entry() {
+  return g_ducker.enabled.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+// The values are singles in f1. As stubs the getters left there whatever the
+// title had computed last, and it ducked its sound by that.
+f32 XAudioGetDuckerLevel_entry() {
+  return g_ducker.level.load(std::memory_order_relaxed);
+}
+
+u32 XAudioSetDuckerLevel_entry(f32 value) {
+  g_ducker.level.store(value, std::memory_order_relaxed);
+  return X_ERROR_SUCCESS;
+}
+
+f32 XAudioGetDuckerThreshold_entry() {
+  return g_ducker.threshold.load(std::memory_order_relaxed);
+}
+
+u32 XAudioSetDuckerThreshold_entry(f32 value) {
+  g_ducker.threshold.store(value, std::memory_order_relaxed);
+  return X_ERROR_SUCCESS;
+}
+
+f32 XAudioGetDuckerAttackTime_entry() {
+  return g_ducker.attack_time.load(std::memory_order_relaxed);
+}
+
+u32 XAudioSetDuckerAttackTime_entry(f32 value) {
+  g_ducker.attack_time.store(value, std::memory_order_relaxed);
+  return X_ERROR_SUCCESS;
+}
+
+f32 XAudioGetDuckerReleaseTime_entry() {
+  return g_ducker.release_time.load(std::memory_order_relaxed);
+}
+
+u32 XAudioSetDuckerReleaseTime_entry(f32 value) {
+  g_ducker.release_time.store(value, std::memory_order_relaxed);
+  return X_ERROR_SUCCESS;
+}
+
+f32 XAudioGetDuckerHoldTime_entry() {
+  return g_ducker.hold_time.load(std::memory_order_relaxed);
+}
+
+u32 XAudioSetDuckerHoldTime_entry(f32 value) {
+  g_ducker.hold_time.store(value, std::memory_order_relaxed);
   return X_ERROR_SUCCESS;
 }
 
@@ -149,6 +203,19 @@ REX_EXPORT(__imp__XAudioGetVoiceCategoryVolumeChangeMask,
 REX_EXPORT(__imp__XAudioGetVoiceCategoryVolume,
            rex::kernel::xboxkrnl::XAudioGetVoiceCategoryVolume_entry)
 REX_EXPORT(__imp__XAudioEnableDucker, rex::kernel::xboxkrnl::XAudioEnableDucker_entry)
+REX_EXPORT(__imp__XAudioIsDuckerEnabled, rex::kernel::xboxkrnl::XAudioIsDuckerEnabled_entry)
+REX_EXPORT(__imp__XAudioGetDuckerLevel, rex::kernel::xboxkrnl::XAudioGetDuckerLevel_entry)
+REX_EXPORT(__imp__XAudioSetDuckerLevel, rex::kernel::xboxkrnl::XAudioSetDuckerLevel_entry)
+REX_EXPORT(__imp__XAudioGetDuckerThreshold, rex::kernel::xboxkrnl::XAudioGetDuckerThreshold_entry)
+REX_EXPORT(__imp__XAudioSetDuckerThreshold, rex::kernel::xboxkrnl::XAudioSetDuckerThreshold_entry)
+REX_EXPORT(__imp__XAudioGetDuckerAttackTime, rex::kernel::xboxkrnl::XAudioGetDuckerAttackTime_entry)
+REX_EXPORT(__imp__XAudioSetDuckerAttackTime, rex::kernel::xboxkrnl::XAudioSetDuckerAttackTime_entry)
+REX_EXPORT(__imp__XAudioGetDuckerReleaseTime,
+           rex::kernel::xboxkrnl::XAudioGetDuckerReleaseTime_entry)
+REX_EXPORT(__imp__XAudioSetDuckerReleaseTime,
+           rex::kernel::xboxkrnl::XAudioSetDuckerReleaseTime_entry)
+REX_EXPORT(__imp__XAudioGetDuckerHoldTime, rex::kernel::xboxkrnl::XAudioGetDuckerHoldTime_entry)
+REX_EXPORT(__imp__XAudioSetDuckerHoldTime, rex::kernel::xboxkrnl::XAudioSetDuckerHoldTime_entry)
 REX_EXPORT(__imp__XAudioRegisterRenderDriverClient,
            rex::kernel::xboxkrnl::XAudioRegisterRenderDriverClient_entry)
 REX_EXPORT(__imp__XAudioUnregisterRenderDriverClient,
@@ -170,16 +237,5 @@ REX_EXPORT_STUB(__imp__XAudioRegisterRenderDriverMECClient);
 REX_EXPORT_STUB(__imp__XAudioUnregisterRenderDriverMECClient);
 REX_EXPORT_STUB(__imp__XAudioCaptureRenderDriverFrame);
 REX_EXPORT_STUB(__imp__XAudioGetRenderDriverTic);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerLevel);
-REX_EXPORT_STUB(__imp__XAudioIsDuckerEnabled);
-REX_EXPORT_STUB(__imp__XAudioGetDuckerLevel);
-REX_EXPORT_STUB(__imp__XAudioGetDuckerThreshold);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerThreshold);
-REX_EXPORT_STUB(__imp__XAudioGetDuckerAttackTime);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerAttackTime);
-REX_EXPORT_STUB(__imp__XAudioGetDuckerReleaseTime);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerReleaseTime);
-REX_EXPORT_STUB(__imp__XAudioGetDuckerHoldTime);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerHoldTime);
 REX_EXPORT_STUB(__imp__XAudioGetUnderrunCount);
 REX_EXPORT_STUB(__imp__XAudioSetProcessFrameCallback);

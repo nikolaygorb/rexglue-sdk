@@ -204,6 +204,18 @@ class CommandProcessor {
   virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                        bool blocking,
                                        std::function<void()> completion_callback = nullptr);
+  // IGraphicsSystem::GetShaderStorageProgress. Any thread.
+  virtual bool GetShaderStorageProgress(uint32_t& done, uint32_t& total) const {
+    (void)done;
+    (void)total;
+    return false;
+  }
+  // IGraphicsSystem::PrepareShader. Any thread.
+  virtual void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) {
+    (void)pixel;
+    (void)ucode;
+    (void)dword_count;
+  }
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);

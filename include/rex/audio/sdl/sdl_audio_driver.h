@@ -17,6 +17,7 @@
 #include <stack>
 
 #include <rex/audio/audio_driver.h>
+#include <rex/audio/gap_ramp.h>
 #include <rex/audio/channel_meter.h>
 #include <rex/thread.h>
 
@@ -68,6 +69,7 @@ class SDLAudioDriver : public AudioDriver {
   // first frame has played; the frames of silence spliced in back to back.
   bool health_played_ = false;
   uint32_t health_silent_run_ = 0;
+  GapRamp gap_ramp_;
 };
 
 }  // namespace rex::audio::sdl

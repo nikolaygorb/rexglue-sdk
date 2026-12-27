@@ -61,6 +61,10 @@ REXCVAR_DEFINE_BOOL(audio_pace_callbacks, !REX_PLATFORM_WIN32, "Audio",
                     "Linux and macOS")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(audio_adaptive_pacing, false, "Audio",
+                    "Use device-queue feedback to pace guest audio callbacks near the console frame interval")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
 // decoders. Later games use XAudio*() and direct memory writes to the XMA
@@ -157,8 +161,9 @@ void AudioSystem::WorkerThreadMain() {
 
   // Read once, at the worker's start (audio_pace_callbacks). Off: a semaphore count runs the
   // callback at once, as before.
-  const bool paced = REXCVAR_GET(audio_pace_callbacks);
-  AudioCallbackPacer<kMaximumClientCount> pacer;
+  const bool adaptive = REXCVAR_GET(audio_adaptive_pacing);
+  const bool paced = REXCVAR_GET(audio_pace_callbacks) || adaptive;
+  AudioCallbackPacer<kMaximumClientCount> pacer(adaptive);
   constexpr std::chrono::milliseconds kIdleTimeout(500);
 
   while (worker_running_) {
@@ -180,9 +185,11 @@ void AudioSystem::WorkerThreadMain() {
           continue;
         }
         bool due = false;
+        uint32_t generation = 0;
         {
           std::lock_guard<std::mutex> clients_lock(clients_mutex_);
           const ClientSlot& client = clients_[i];
+          generation = client.generation;
           // The driver is destroyed only after its slot is reset under this mutex.
           AudioDriver* driver = client.in_use ? client.driver : nullptr;
           const int32_t depth = driver ? driver->queued_frame_count() : -1;
@@ -190,13 +197,13 @@ void AudioSystem::WorkerThreadMain() {
           due = pacer.Due(i, client.generation, depth,
                           AudioCallbackPacer<kMaximumClientCount>::LowWater(queued_frames_,
                                                                             device_frames),
-                          HealthClock::now());
+                          HealthClock::now(), std::max(2u, queued_frames_ - std::min(device_frames, queued_frames_)));
         }
         if (!due) {
           continue;
         }
         const HealthClock::time_point dispatch_time = HealthClock::now();
-        if (RunClientCallback(i, diag_pump_count)) {
+        if (RunClientCallback(i, generation, diag_pump_count)) {
           pacer.Dispatched(i, dispatch_time);
         } else {
           pacer.Drop(i);
@@ -212,10 +219,19 @@ void AudioSystem::WorkerThreadMain() {
     // (signaling a sample has finished playing)
     const std::chrono::milliseconds timeout =
         paced ? pacer.Timeout(HealthClock::now(), kIdleTimeout) : kIdleTimeout;
+    std::array<uint32_t, kMaximumClientCount> wait_generations;
+    {
+      std::lock_guard lock(clients_mutex_);
+      for (size_t i = 0; i < kMaximumClientCount; ++i) {
+        wait_generations[i] = clients_[i].generation;
+      }
+    }
     auto result =
         rex::thread::WaitAny(wait_handles_, rex::countof(wait_handles_), true, timeout);
     if (result.first == rex::thread::WaitResult::kFailed) {
       REXAPU_WARN("AudioWorker: WaitAny failed");
+      // A wait that keeps failing returns at once.
+      rex::thread::Sleep(std::chrono::milliseconds(1));
       continue;
     }
 
@@ -241,15 +257,25 @@ void AudioSystem::WorkerThreadMain() {
 
     if (result.first == rex::thread::WaitResult::kSuccess) {
       auto index = result.second;
-      if (paced) {
-        uint32_t generation;
-        {
-          std::lock_guard<std::mutex> clients_lock(clients_mutex_);
-          generation = clients_[index].generation;
+      uint32_t generation;
+      {
+        std::lock_guard<std::mutex> clients_lock(clients_mutex_);
+        const auto& client = clients_[index];
+        if (!client.in_use || client.retiring) {
+          continue;
         }
+        generation = client.generation;
+        if (generation != wait_generations[index]) {
+          // A slot was registered during the wait. Return a consumed credit
+          // if there is room; a full semaphore means it came from the old slot.
+          client_semaphores_[index]->Release(1, nullptr);
+          continue;
+        }
+      }
+      if (paced) {
         pacer.Owe(index, generation, HealthClock::now());
       } else {
-        RunClientCallback(index, diag_pump_count);
+        RunClientCallback(index, generation, diag_pump_count);
       }
     }
 
@@ -262,7 +288,7 @@ void AudioSystem::WorkerThreadMain() {
   // TODO(benvanik): call module API to kill?
 }
 
-bool AudioSystem::RunClientCallback(size_t index, uint32_t& diag_pump_count) {
+bool AudioSystem::RunClientCallback(size_t index, uint32_t generation, uint32_t& diag_pump_count) {
   using HealthClock = std::chrono::steady_clock;
 
   // UnregisterClient waits on this after clearing in_use, so the client
@@ -273,7 +299,7 @@ bool AudioSystem::RunClientCallback(size_t index, uint32_t& diag_pump_count) {
   uint32_t client_callback_arg = 0;
   {
     std::lock_guard<std::mutex> clients_lock(clients_mutex_);
-    if (clients_[index].in_use) {
+    if (clients_[index].in_use && clients_[index].generation == generation) {
       client_callback = clients_[index].callback;
       client_callback_arg = clients_[index].wrapped_callback_arg;
     }
@@ -307,7 +333,7 @@ bool AudioSystem::RunClientCallback(size_t index, uint32_t& diag_pump_count) {
 int AudioSystem::FindFreeClient() {
   for (size_t i = 0; i < kMaximumClientCount; i++) {
     auto& client = clients_[i];
-    if (!client.in_use) {
+    if (!client.in_use && !client.retiring) {
       return i;
     }
   }
@@ -396,8 +422,6 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
                queued_frames_);
 
   auto client_semaphore = client_semaphores_[index].get();
-  auto ret = client_semaphore->Release(queued_frames_, nullptr);
-  assert_true(ret);
 
   AudioDriver* driver;
   auto result = CreateDriver(index, client_semaphore, &driver);
@@ -415,6 +439,8 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
   client.wrapped_callback_arg = ptr;
   client.in_use = true;
   ++client.generation;
+  auto ret = client_semaphore->Release(queued_frames_, nullptr);
+  assert_true(ret);
 
   if (out_index) {
     *out_index = index;
@@ -449,7 +475,12 @@ void AudioSystem::UnregisterClient(size_t index) {
   AudioDriver* driver;
   {
     std::lock_guard<std::mutex> clients_lock(clients_mutex_);
+    if (!clients_[index].in_use) {
+      return;
+    }
     driver = clients_[index].driver;
+    clients_[index].retiring = true;
+    ++clients_[index].generation;
     // wrapped_callback_arg is leaked: a callback in flight may hold it.
     ResetClient(clients_[index]);
   }
@@ -470,6 +501,10 @@ void AudioSystem::UnregisterClient(size_t index) {
     wait_result = rex::thread::Wait(client_semaphore, false, std::chrono::milliseconds(0));
   } while (wait_result == rex::thread::WaitResult::kSuccess);
   assert_true(wait_result == rex::thread::WaitResult::kTimeout);
+  {
+    std::lock_guard lock(clients_mutex_);
+    clients_[index].retiring = false;
+  }
 }
 
 bool AudioSystem::Save(stream::ByteStream* stream) {
@@ -518,16 +553,12 @@ bool AudioSystem::Restore(stream::ByteStream* stream) {
       UnregisterClient(id);
     }
 
+    std::lock_guard clients_lock(clients_mutex_);
     client.callback = stream->Read<uint32_t>();
     client.callback_arg = stream->Read<uint32_t>();
     client.wrapped_callback_arg = stream->Read<uint32_t>();
 
-    client.in_use = true;
-    ++client.generation;
-
     auto client_semaphore = client_semaphores_[id].get();
-    auto ret = client_semaphore->Release(queued_frames_, nullptr);
-    assert_true(ret);
 
     AudioDriver* driver = nullptr;
     auto status = CreateDriver(id, client_semaphore, &driver);
@@ -536,11 +567,16 @@ bool AudioSystem::Restore(stream::ByteStream* stream) {
           "AudioSystem::Restore - Call to CreateDriver failed with status "
           "{:08X}",
           status);
+      ResetClient(client);
       return false;
     }
 
     assert_not_null(driver);
     client.driver = driver;
+    client.in_use = true;
+    ++client.generation;
+    auto ret = client_semaphore->Release(queued_frames_, nullptr);
+    assert_true(ret);
   }
 
   return true;

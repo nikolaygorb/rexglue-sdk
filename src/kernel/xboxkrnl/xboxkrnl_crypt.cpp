@@ -15,15 +15,15 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#include <limits>
 #include <memory>
-#include <random>
 #include <span>
 #include <utility>
 
+#include <rex/kernel/random_bytes.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/kernel/xboxkrnl/xecrypt_md5.h>
 #include <rex/kernel/xboxkrnl/xecrypt_rsa.h>
+#include <rex/kernel/xboxkrnl/xecrypt_signature.h>
 #include <rex/kernel/xboxkrnl/xecrypt_sha2.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
@@ -288,12 +288,9 @@ u32 XeCryptBnDwLePkcs1Verify_entry(mapped_void hash, mapped_void sig, u32 size) 
 }
 
 void XeCryptRandom_entry(mapped_void buf, u32 buf_size) {
-  uint8_t* buf_data = buf.as<uint8_t*>();
-
-  thread_local std::mt19937_64 gen(std::random_device{}());
-  std::uniform_int_distribution<uint16_t> dist(0, std::numeric_limits<uint8_t>::max());
-
-  std::generate(buf_data, buf_data + buf_size, [&]() { return static_cast<uint8_t>(dist(gen)); });
+  if (buf) {
+    FillRandomBytes({buf.as<uint8_t*>(), buf_size});
+  }
 }
 
 struct XECRYPT_DES_STATE {
@@ -796,15 +793,185 @@ void XeCryptDesCbc_entry(ppc_ptr_t<XECRYPT_DES_STATE> state_ptr, mapped_u64 inp,
   *feed = last_block;
 }
 
-u32 XeCryptBnQwBeSigVerify_entry(mapped_void sig, mapped_void hash, mapped_string salt,
-                                 mapped_void rsa) {
-  // Signatures are not checked.
-  return 1;
+// Based on Xenia Canary's XeCryptBnQwBeSigFormat (ExCrypt wire format).
+SignatureBlock FormatSignature(const SignatureHash& hash, const SignatureSalt& salt) {
+  SignatureBlock block{};
+  block[0xE0] = 1;
+  std::copy(salt.begin(), salt.end(), block.begin() + 0xE1);
+  block[0xFF] = 0xBC;
+  sha1::SHA1 sha;
+  sha.processBytes(block.data(), 8);
+  sha.processBytes(hash.data(), hash.size());
+  sha.processBytes(salt.data(), salt.size());
+  sha.finalize(block.data() + 0xEB);
+  XeCryptRc4_entry(mapped_void::from_host(block.data() + 0xEB), 20,
+                   mapped_void::from_host(block.data()), 0xEB);
+  block[0] &= 0x7F;
+  SignatureBlock result;
+  for (size_t i = 0; i < result.size(); i += 8) {
+    std::memcpy(result.data() + i, block.data() + block.size() - i - 8, 8);
+  }
+  return result;
+}
+
+namespace {
+
+using xecrypt::bignum::BigNum;
+
+BigNum LoadSignatureNumber(const SignatureBlock& bytes) {
+  BigNum number;
+  number.limbs.resize(32);
+  for (size_t i = 0; i < number.limbs.size(); ++i) {
+    number.limbs[i] = rex::memory::load_and_swap<uint64_t>(bytes.data() + i * 8);
+  }
+  return number;
+}
+
+SignatureBlock StoreSignatureNumber(const BigNum& number) {
+  SignatureBlock result{};
+  for (size_t i = 0; i < std::min(number.limbs.size(), result.size() / 8); ++i) {
+    rex::memory::store_and_swap<uint64_t>(result.data() + i * 8, number.limbs[i]);
+  }
+  return result;
+}
+
+// Bitwise reduction as in ReXGlue cbc026ba. Fixed-width subtraction also
+// handles a carry out of the highest limb (a modulus close to 2^2048).
+BigNum ReduceSignatureNumber(const BigNum& value, const BigNum& modulus) {
+  BigNum remainder;
+  remainder.limbs.resize(modulus.limbs.size(), 0);
+  for (size_t bit = value.limbs.size() * 64; bit-- > 0;) {
+    uint64_t carry = (value.limbs[bit / 64] >> (bit % 64)) & 1;
+    for (auto& word : remainder.limbs) {
+      const uint64_t next = word >> 63;
+      word = (word << 1) | carry;
+      carry = next;
+    }
+    if (carry || BigNum::compare(remainder, modulus) >= 0) {
+      uint64_t borrow = 0;
+      for (size_t i = 0; i < remainder.limbs.size(); ++i) {
+        const uint64_t before = remainder.limbs[i];
+        const uint64_t difference = before - modulus.limbs[i];
+        remainder.limbs[i] = difference - borrow;
+        borrow = (before < modulus.limbs[i]) || (difference < borrow);
+      }
+    }
+  }
+  return remainder;
+}
+
+BigNum MultiplySignatureModulo(const BigNum& first, const BigNum& second, const BigNum& modulus) {
+  return ReduceSignatureNumber(BigNum::mul(first, second), modulus);
+}
+
+bool ValidSignatureKey(const BigNum& modulus, uint32_t exponent) {
+  return (exponent == 3 || exponent == 65537) &&
+         std::any_of(modulus.limbs.begin(), modulus.limbs.end(), [](uint64_t word) { return word != 0; });
+}
+
+// XeCrypt's create operation produces block * R^(e-1) mod n, R = 2^2048.
+// A caller can then apply the private RSA operation to this number.
+BigNum FactoredSignatureBlock(const SignatureHash& hash, const SignatureSalt& salt,
+                              const BigNum& modulus, uint32_t exponent) {
+  BigNum radix;
+  radix.limbs.resize(33, 0);
+  radix.limbs.back() = 1;
+  BigNum factor = ReduceSignatureNumber(radix, modulus);
+  for (int i = std::countr_zero(exponent - 1); i > 0; --i) {
+    factor = MultiplySignatureModulo(factor, factor, modulus);
+  }
+  return MultiplySignatureModulo(LoadSignatureNumber(FormatSignature(hash, salt)), factor, modulus);
+}
+
+}  // namespace
+
+bool CreateSignatureBlock(const SignatureHash& hash, const SignatureSalt& salt,
+                          const SignatureBlock& modulus_bytes, uint32_t exponent,
+                          SignatureBlock& result) {
+  const BigNum modulus = LoadSignatureNumber(modulus_bytes);
+  if (!ValidSignatureKey(modulus, exponent)) {
+    return false;
+  }
+  result = StoreSignatureNumber(FactoredSignatureBlock(hash, salt, modulus, exponent));
+  return true;
+}
+
+bool VerifySignatureBlock(const SignatureBlock& signature, const SignatureHash& hash,
+                          const SignatureSalt& salt, const SignatureBlock& modulus_bytes,
+                          uint32_t exponent) {
+  const BigNum modulus = LoadSignatureNumber(modulus_bytes);
+  if (!ValidSignatureKey(modulus, exponent) || !(modulus.limbs.front() & 1) ||
+      (modulus.limbs.front() == 1 &&
+       std::all_of(modulus.limbs.begin() + 1, modulus.limbs.end(), [](uint64_t word) { return !word; }))) {
+    return false;
+  }
+  // Both supported exponents are 2^k + 1.
+  const BigNum original = ReduceSignatureNumber(LoadSignatureNumber(signature), modulus);
+  BigNum recovered = original;
+  for (int i = std::countr_zero(exponent - 1); i > 0; --i) {
+    recovered = MultiplySignatureModulo(recovered, recovered, modulus);
+  }
+  recovered = MultiplySignatureModulo(recovered, original, modulus);
+  return BigNum::compare(recovered, FactoredSignatureBlock(hash, salt, modulus, exponent)) == 0;
+}
+
+SignatureHash RotSumSha(std::span<const uint8_t> first, std::span<const uint8_t> second) {
+  std::array<uint64_t, 4> sum{};
+  for (auto input : {first, second}) {
+    for (size_t i = 0; i + 8 <= input.size(); i += 8) {
+      const uint64_t value = rex::memory::load_and_swap<uint64_t>(input.data() + i);
+      sum[1] += value;
+      sum[3] -= value;
+      sum[0] += sum[1] < value;
+      // The console compares the post-subtraction word with the input word.
+      sum[2] -= sum[3] > value;
+      sum[1] = std::rotl(sum[1], 29);
+      sum[3] = std::rotl(sum[3], 31);
+    }
+  }
+  std::array<rex::be<uint64_t>, 4> guest_sum;
+  for (size_t i = 0; i < sum.size(); ++i) guest_sum[i] = sum[i];
+  sha1::SHA1 sha;
+  sha.processBytes(guest_sum.data(), sizeof(guest_sum));
+  sha.processBytes(guest_sum.data(), sizeof(guest_sum));
+  if (!first.empty()) sha.processBytes(first.data(), first.size());
+  if (!second.empty()) sha.processBytes(second.data(), second.size());
+  for (size_t i = 0; i < sum.size(); ++i) guest_sum[i] = ~sum[i];
+  sha.processBytes(guest_sum.data(), sizeof(guest_sum));
+  sha.processBytes(guest_sum.data(), sizeof(guest_sum));
+  SignatureHash hash;
+  sha.finalize(hash.data());
+  return hash;
+}
+
+void XeCryptBnQwBeSigFormat_entry(mapped_void sig, mapped_void hash, mapped_void salt) {
+  if (sig && hash && salt) {
+    *sig.as<SignatureBlock*>() = FormatSignature(*hash.as<SignatureHash*>(), *salt.as<SignatureSalt*>());
+  }
+}
+
+u32 XeCryptBnQwBeSigCreate_entry(mapped_void sig, mapped_void hash, mapped_void salt,
+                                 ppc_ptr_t<XECRYPT_RSA> rsa) {
+  if (!sig || !hash || !salt || !rsa || rsa->size != 32) return 0;
+  const auto* modulus = reinterpret_cast<const SignatureBlock*>(&rsa[1]);
+  return CreateSignatureBlock(*hash.as<SignatureHash*>(), *salt.as<SignatureSalt*>(), *modulus,
+                              rsa->public_exponent, *sig.as<SignatureBlock*>());
+}
+
+u32 XeCryptBnQwBeSigVerify_entry(mapped_void sig, mapped_void hash, mapped_void salt,
+                                 ppc_ptr_t<XECRYPT_RSA> rsa) {
+  if (!sig || !hash || !salt || !rsa || rsa->size != 32) return 0;
+  const auto* modulus = reinterpret_cast<const SignatureBlock*>(&rsa[1]);
+  return VerifySignatureBlock(*sig.as<SignatureBlock*>(), *hash.as<SignatureHash*>(),
+                              *salt.as<SignatureSalt*>(), *modulus, rsa->public_exponent);
 }
 
 void XeCryptRotSumSha_entry(mapped_void inp_1, u32 inp_1_size, mapped_void inp_2, u32 inp_2_size,
                             mapped_void out, u32 out_size) {
-  // Only feeds XeCryptBnQwBeSigVerify, which accepts everything.
+  if (!out || (!inp_1 && inp_1_size) || (!inp_2 && inp_2_size)) return;
+  const auto hash = RotSumSha({inp_1.as<const uint8_t*>(), inp_1_size},
+                              {inp_2.as<const uint8_t*>(), inp_2_size});
+  std::memcpy(out.host_address(), hash.data(), std::min<size_t>(hash.size(), out_size));
 }
 
 //=============================================================================
@@ -1006,8 +1173,8 @@ REX_EXPORT_STUB(__imp__XeCryptBnDw_Copy);
 REX_EXPORT_STUB(__imp__XeCryptBnDw_SwapLeBe);
 REX_EXPORT_STUB(__imp__XeCryptBnDw_Zero);
 REX_EXPORT_STUB(__imp__XeCryptBnDwLePkcs1Format);
-REX_EXPORT_STUB(__imp__XeCryptBnQwBeSigCreate);
-REX_EXPORT_STUB(__imp__XeCryptBnQwBeSigFormat);
+REX_EXPORT(__imp__XeCryptBnQwBeSigCreate, rex::kernel::xboxkrnl::XeCryptBnQwBeSigCreate_entry)
+REX_EXPORT(__imp__XeCryptBnQwBeSigFormat, rex::kernel::xboxkrnl::XeCryptBnQwBeSigFormat_entry)
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeModExp);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeModExpRoot);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeModInv);

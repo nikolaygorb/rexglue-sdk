@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <rex/graphics/native/command_recorder.h>
+#include <rex/graphics/native/pass_pipelines.h>
 #include <rex/graphics/native/scale.h>
 #include <rex/ui/vulkan/api.h>
 
@@ -57,6 +58,14 @@ class EdramTransfers {
   void Transfer(RenderTarget& dst, RenderTarget& src, uint32_t parts,
                 const std::vector<Rect>& rects);
 
+  // Pipelines made ahead (PipelineStorage): the driver's cache they are made
+  // with, the keys of the ones made so far, and one from its key (false if it
+  // is there already or not for this device and scale).
+  void SetPipelineCache(VkPipelineCache pipeline_cache) { pipeline_cache_ = pipeline_cache; }
+  size_t pipeline_count() const { return pipelines_.size(); }
+  void AppendPipelineKeys(std::vector<PassPipelineKey>& keys_out) const;
+  bool MakePipeline(uint64_t key, uint32_t scale4);
+
  private:
   struct Source {
     // Depth sources: one view per aspect; colour ones use the target's view.
@@ -73,7 +82,8 @@ class EdramTransfers {
   // (VK_NULL_HANDLE if it fails).
   VkShaderModule GetPixelShader(uint32_t variant);
   enum class PassKind : uint32_t {
-    // Colour, or depth only.
+    // Colour, or depth only. The values are kept on disk
+    // (EdramTransferPipelineKey).
     kMain,
     // One stencil bit (dynamic write mask).
     kStencilBit,
@@ -87,6 +97,7 @@ class EdramTransfers {
   VkPipeline GetPipeline(const RenderTarget& src, const RenderTarget& dst, PassKind kind,
                          bool sample_shading, bool stencil_sample_mask = false,
                          bool same_layout = false, bool specialize = true);
+  VkPipeline CreatePipeline(const EdramTransferPipelineKey& key);
   void LogOnce(uint32_t reason_bit, const char* message);
 
   // Stencil bit masks: 8 words a slot (one a bit, nonzero where the bit is set
@@ -116,9 +127,9 @@ class EdramTransfers {
   std::vector<VkDescriptorPool> pools_;
   uint32_t pool_sets_left_ = 0;
   std::unordered_map<const RenderTarget*, Source> sources_;
-  // By the destination VkFormat | pixel shader variant << 32 | PassKind << 40
-  // | destination samples << 42; VK_NULL_HANDLE for a failed one.
+  // By EdramTransferPipelineKey; VK_NULL_HANDLE for a failed one.
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   uint32_t logged_ = 0;
 
   VkBuffer mask_buffer_ = VK_NULL_HANDLE;

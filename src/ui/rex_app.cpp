@@ -34,6 +34,7 @@
 #include <rex/ui/overlay/settings_overlay.h>
 #include <rex/ui/overlay/shader_compile_indicator.h>
 #include <rex/audio/audio_system.h>
+#include <rex/audio/downmix.h>
 #include <rex/audio/sdl/sdl_audio_system.h>
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
@@ -51,13 +52,17 @@
 #include <rex/ui/gpu_trace_replay.h>
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/keybinds.h>
+#include <rex/ui/overlay/shader_compile_screen.h>
+#include <rex/ui/shader_compile_gate.h>
 #include <rex/version.h>
 
 #include <fmt/format.h>
 #include <imgui.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
+#include <span>
 #include <string_view>
 
 REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
@@ -95,8 +100,8 @@ namespace {
 // Recompiled code and title patches assume the exact XEX codegen saw. A
 // different build loads fine and then crashes or misbehaves much later, so
 // say so up front. Never blocks the launch.
-void CheckXexImage(const rex::PPCImageInfo& ppc_info, rex::system::KernelState* kernel_state,
-                   std::string_view app_name) {
+void CheckXexImage(const rex::PPCImageInfo& ppc_info, std::span<const uint64_t> compatible,
+                   rex::system::KernelState* kernel_state, std::string_view app_name) {
   rex::system::object_ref<rex::system::UserModule> module;
   if (kernel_state) {
     module = kernel_state->GetExecutableModule();
@@ -110,8 +115,11 @@ void CheckXexImage(const rex::PPCImageInfo& ppc_info, rex::system::KernelState* 
   const auto loaded = rex::runtime::ReadXexImageIdentity(*xex);
   REXLOG_INFO("XEX image: {}", rex::runtime::FormatXexImageIdentity(loaded));
 
-  switch (rex::runtime::CompareXexImageIdentity(expected, loaded)) {
+  switch (rex::runtime::CompareXexImageIdentity(expected, loaded, compatible)) {
     case rex::runtime::XexImageMatch::kMatch:
+      return;
+    case rex::runtime::XexImageMatch::kCompatible:
+      REXLOG_INFO("XEX image: a build the title lists as compatible");
       return;
     case rex::runtime::XexImageMatch::kNotRecorded:
       REXLOG_INFO("XEX image check skipped: the generated code does not record its XEX "
@@ -429,7 +437,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     return false;
   }
 
-  CheckXexImage(ppc_info_, runtime_->kernel_state(), GetName());
+  CheckXexImage(ppc_info_, CompatibleXexFingerprints(), runtime_->kernel_state(), GetName());
   OnPostLoadXexImage();
 
   if (ppc_info_.rexcrt_heap) {
@@ -542,6 +550,8 @@ bool ReXApp::SetupPresentation() {
   });
 
   window_->Open();
+  // It can open without the focus and stay so; the events only tell changes.
+  rex::audio::SetOutputWindowFocused(window_->HasFocus());
 
   auto* graphics_system = config_.graphics.get();
   if (graphics_system && graphics_system->presenter()) {
@@ -572,7 +582,12 @@ bool ReXApp::SetupPresentation() {
 
 void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDrawer* drawer) {
   imgui_drawer_ = std::make_unique<rex::ui::ImGuiDrawer>(
-      window_.get(), 64, [this](ImFontAtlas* atlas) { OnConfigureFonts(atlas); },
+      window_.get(), 64, [this](ImFontAtlas* atlas) {
+        OnConfigureFonts(atlas);
+        if (ui::IsShaderCompileScreenEnabled() && !ui::IsGpuTraceReplay()) {
+          shader_compile_font_ = ui::AddShaderCompileScreenFont(atlas);
+        }
+      },
       [this](ImGuiStyle& imgui_style, rex::ui::Style& ui_style) {
         OnConfigureStyle(imgui_style, ui_style);
       });
@@ -663,6 +678,7 @@ void ReXApp::LaunchModule() {
       return;
     }
 
+    std::shared_ptr<ui::ShaderCompileScreenState> compile_state;
     auto* graphics_system = runtime_->graphics_system();
     if (graphics_system && !runtime_->cache_root().empty()) {
       uint32_t title_id = runtime_->kernel_state()->title_id();
@@ -670,16 +686,37 @@ void ReXApp::LaunchModule() {
         // Initialize shader storage asynchronously - pipeline compilation happens
         // in background while the game goes through its normal startup (loading
         // screens, intro videos, etc.). With async_shader_compilation enabled,
-        // draws are skipped until pipelines are ready, so this is safe.
+        // draws are skipped until pipelines are ready, so this is safe. Where
+        // the renderer tells how far it is, the title starts after it.
         REXLOG_INFO("Initializing shader storage for title {:08X}...", title_id);
-        graphics_system->InitializeShaderStorage(runtime_->cache_root(), title_id, false);
+        uint32_t done = 0, total = 0;
+        std::function<void()> on_loaded;
+        if (ui::IsShaderCompileScreenEnabled() &&
+            graphics_system->GetShaderStorageProgress(done, total)) {
+          compile_state = std::make_shared<ui::ShaderCompileScreenState>();
+          shader_compile_state_ = compile_state;
+          on_loaded = [compile_state] {
+            compile_state->loaded.store(true, std::memory_order_release);
+          };
+        }
+        graphics_system->InitializeShaderStorage(runtime_->cache_root(), title_id, false,
+                                                 std::move(on_loaded));
       }
     }
 
     OnPostLaunchModule(main_thread.get());
-    main_thread->Resume();
+    if (!compile_state) {
+      main_thread->Resume();
+    }
 
-    module_thread_ = std::thread([this, main_thread = std::move(main_thread)]() mutable {
+    module_thread_ = std::thread([this, compile_state,
+                                  main_thread = std::move(main_thread)]() mutable {
+      if (compile_state) {
+        if (!WaitForStoredShaders(compile_state)) {
+          return;
+        }
+        main_thread->Resume();
+      }
       main_thread->Wait(0, 0, 0, nullptr);
       OnGuestThreadExit(main_thread.get());
       REXLOG_INFO("Execution complete");
@@ -688,6 +725,57 @@ void ReXApp::LaunchModule() {
       }
     });
   });
+}
+
+bool ReXApp::WaitForStoredShaders(const std::shared_ptr<ui::ShaderCompileScreenState>& state) {
+  using Gate = ui::ShaderCompileGate;
+  const auto* graphics_system = runtime_->graphics_system();
+  const Gate::Clock::time_point start = Gate::Clock::now();
+  Gate gate(start, ui::GetShaderCompileScreenDelay());
+  bool shown = false;
+  while (true) {
+    if (shutting_down_.load(std::memory_order_acquire) ||
+        state->closed.load(std::memory_order_acquire)) {
+      return false;
+    }
+    // Before the progress, which is of all the pipelines once loaded.
+    const bool loaded = state->loaded.load(std::memory_order_acquire);
+    uint32_t done = 0, total = 0;
+    graphics_system->GetShaderStorageProgress(done, total);
+    state->done.store(done, std::memory_order_relaxed);
+    state->total.store(total, std::memory_order_relaxed);
+    const Gate::State gate_state = gate.Update(Gate::Clock::now(), loaded, done, total,
+                                               state->skip.load(std::memory_order_relaxed));
+    if (gate_state == Gate::State::kShown && !shown) {
+      shown = true;
+      app_context().CallInUIThreadDeferred([this, state] {
+        // Closed also once the app is being destroyed.
+        if (!state->closed.load(std::memory_order_acquire) && imgui_drawer_) {
+          shader_compile_screen_ = std::make_unique<ui::ShaderCompileScreenDialog>(
+              imgui_drawer_.get(), state, shader_compile_font_);
+        }
+      });
+    } else if (gate_state != Gate::State::kWaiting && gate_state != Gate::State::kShown) {
+      const double seconds = std::chrono::duration<double>(Gate::Clock::now() - start).count();
+      if (gate_state == Gate::State::kDone) {
+        REXLOG_INFO("Stored shaders ready in {:.1f} s ({}), starting the title", seconds, total);
+      } else {
+        REXLOG_INFO("{} after {:.1f} s with {} of {} stored shaders ready, starting the title",
+                    gate_state == Gate::State::kSkipped ? "Skipped" : "No progress", seconds, done,
+                    total);
+      }
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (shown) {
+    app_context().CallInUIThreadDeferred([this, state] {
+      if (!state->closed.exchange(true, std::memory_order_acq_rel)) {
+        shader_compile_screen_.reset();
+      }
+    });
+  }
+  return true;
 }
 
 std::function<void(PathConfig)> ReXApp::MakeResumeCallback() {
@@ -752,11 +840,13 @@ void ReXApp::OnDpiChanged(ui::UISetupEvent& e) {
 
 void ReXApp::OnGotFocus(ui::UISetupEvent& e) {
   (void)e;
+  rex::audio::SetOutputWindowFocused(true);
   OnWindowFocusChanged(true);
 }
 
 void ReXApp::OnLostFocus(ui::UISetupEvent& e) {
   (void)e;
+  rex::audio::SetOutputWindowFocused(false);
   OnWindowFocusChanged(false);
 }
 
@@ -771,6 +861,11 @@ void ReXApp::OnRestored(ui::UIEvent& e) {
 }
 
 void ReXApp::OnDestroy() {
+  // The title isn't started from now on, if it is still waiting for shaders.
+  if (shader_compile_state_) {
+    shader_compile_state_->closed.store(true, std::memory_order_release);
+  }
+
   // Notify subclass before cleanup
   OnShutdown();
 
@@ -789,6 +884,7 @@ void ReXApp::OnDestroy() {
     achievement_notification_listener_ = 0;
   }
   achievement_notification_.reset();
+  shader_compile_screen_.reset();
   shader_compile_indicator_.reset();
   achievements_overlay_.reset();
   settings_overlay_.reset();

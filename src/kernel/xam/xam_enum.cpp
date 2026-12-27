@@ -96,21 +96,30 @@ u32 XamCreateEnumeratorHandle_entry(u32 unk1, u32 unk2, u32 unk3, u32 unk4, u32 
   return X_ERROR_INVALID_PARAMETER;
 }
 
-u32 XamGetPrivateEnumStructureFromHandle_entry(u32 handle, mapped_u32 out_object_ptr) {
-  auto e = REX_KERNEL_OBJECTS()->LookupObject<XEnumerator>(handle);
+X_RESULT GetPrivateEnumStructureFromHandle(util::ObjectTable& objects, uint32_t handle,
+                                           rex::be<uint32_t>* out_object_ptr) {
+  auto lock = rex::thread::global_critical_region::AcquireDirect();
+  auto e = objects.LookupObject<XEnumerator>(handle);
   if (!e) {
-    return X_STATUS_INVALID_HANDLE;
+    return X_ERROR_INVALID_HANDLE;
   }
 
   // Caller takes the reference.
   // It's released in ObDereferenceObject.
-  e->RetainHandle();
+  if (XFAILED(objects.RetainHandle(e->handle()))) {
+    return X_ERROR_INVALID_HANDLE;
+  }
 
-  if (out_object_ptr.guest_address()) {
+  if (out_object_ptr) {
     *out_object_ptr = e->guest_object();
   }
 
-  return X_STATUS_SUCCESS;
+  return X_ERROR_SUCCESS;
+}
+
+u32 XamGetPrivateEnumStructureFromHandle_entry(u32 handle, mapped_u32 out_object_ptr) {
+  return GetPrivateEnumStructureFromHandle(*REX_KERNEL_OBJECTS(), handle,
+                                           out_object_ptr.guest_address() ? out_object_ptr.host_address() : nullptr);
 }
 
 }  // namespace xam

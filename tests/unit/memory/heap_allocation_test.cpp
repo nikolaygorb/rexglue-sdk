@@ -10,6 +10,7 @@
  */
 
 #include <cstring>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -719,6 +720,44 @@ TEST_CASE("Physical heap vE0000000 (4KB pages, write-combine)", "[memory][physic
   CHECK((addr % 4096) == 0);
 
   heap->Release(addr, nullptr);
+}
+
+// xenia-canary 743ad36f0: the size was rounded up to the alignment in the physical
+// heap, over the pages of the allocation above.
+TEST_CASE("Aligned physical allocations keep the one above intact", "[memory][physical]") {
+  auto& memory = GetTestMemory();
+  auto* heap = MutableHeap(memory.LookupHeap(0xE0000000));
+  REQUIRE(heap != nullptr);
+  constexpr uint32_t kReserve = rex::memory::kMemoryAllocationReserve;
+  constexpr uint32_t kRead = rex::memory::kMemoryProtectRead;
+  constexpr uint32_t kAlignment = 0x20000;
+
+  for (bool use_range : {false, true}) {
+    CAPTURE(use_range);
+    // Allocated top down, so an aligned one after a neighbor lies below it.
+    std::vector<uint32_t> neighbors;
+    for (uint32_t i = 0; i < 8; ++i) {
+      uint32_t neighbor = 0;
+      REQUIRE(heap->Alloc(0x1000, 0x1000, kReserve, kRead, true, &neighbor));
+      neighbors.push_back(neighbor);
+      uint32_t aligned = 0;
+      if (use_range) {
+        REQUIRE(heap->AllocRange(0xE0000000, 0xFFCFFFFF, 0x1000, kAlignment, kReserve, kRead, true,
+                                 &aligned));
+      } else {
+        REQUIRE(heap->Alloc(0x1000, kAlignment, kReserve, kRead, true, &aligned));
+      }
+      uint32_t size = 0;
+      REQUIRE(heap->QuerySize(aligned, &size));
+      CHECK(size == 0x1000);
+      REQUIRE(heap->Release(aligned));
+      REQUIRE(heap->QuerySize(neighbor, &size));
+      CHECK(size == 0x1000);
+    }
+    for (uint32_t neighbor : neighbors) {
+      CHECK(heap->Release(neighbor));
+    }
+  }
 }
 
 TEST_CASE("The 0xE0000000 view is physical memory 4KB in, as compiled code reaches it",

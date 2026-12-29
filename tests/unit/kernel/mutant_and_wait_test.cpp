@@ -11,22 +11,119 @@
  */
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
+#include <future>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/kernel/xboxkrnl/wait_rules.h>
+#include <rex/kernel/xboxkrnl/host_time_zone.h>
 #include <rex/system/mutant_ownership.h>
+#include <rex/system/overlapped_requests.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xtypes.h>
+#include <rex/ui/exit_watch.h>
 
 using rex::X_STATUS;  // The X_STATUS_ macros name it unqualified.
 using rex::kernel::xboxkrnl::kMaximumWaitObjects;
 using rex::kernel::xboxkrnl::WaitAllNamesAnObjectTwice;
 using rex::system::MutantOwnership;
+
+TEST_CASE("Guest XConfig time zone derives fixed and recurring DST offsets", "[kernel]") {
+  using namespace std::chrono;
+  using namespace rex::kernel::xboxkrnl;
+  const sys_seconds now = sys_days{2026y / June / 1};
+  auto fixed = GuestTimeZoneFromLookup([](sys_seconds) { return LocalTimeInfo{minutes(330), "IST"}; }, now);
+  CHECK(fixed.bias == -330);
+  CHECK(fixed.daylight_bias == 0);
+  CHECK(fixed.standard_name == std::array<uint8_t, 4>{'I','S','T',0});
+  const sys_seconds start = sys_days{2026y / March / 29} + hours(1);
+  const sys_seconds end = sys_days{2026y / October / 25} + hours(1);
+  auto utc = [&](sys_seconds t) {
+    return t >= start && t < end ? LocalTimeInfo{minutes(60), "DST"} : LocalTimeInfo{minutes(0), "STD"};
+  };
+  auto zone = GuestTimeZoneFromLookup(utc, now);
+  CHECK(zone.bias == 0);
+  CHECK(zone.daylight_bias == -60);
+  CHECK(zone.daylight_date == std::array<uint8_t,4>{3,5,0,1});
+  CHECK(zone.standard_date == std::array<uint8_t,4>{10,5,0,2});
+  const sys_seconds southern_end = sys_days{2026y / April / 4} + hours(16);
+  const sys_seconds southern_start = sys_days{2026y / October / 3} + hours(16);
+  auto southern = [&](sys_seconds t) {
+    return t < southern_end || t >= southern_start ? LocalTimeInfo{minutes(660), "AED"}
+                                                  : LocalTimeInfo{minutes(600), "AES"};
+  };
+  const auto southern_zone = GuestTimeZoneFromLookup(southern, now);
+  CHECK(southern_zone.bias == -600);
+  CHECK(southern_zone.daylight_bias == -60);
+  CHECK(southern_zone.standard_date == std::array<uint8_t,4>{4,1,0,3});
+  CHECK(southern_zone.daylight_date == std::array<uint8_t,4>{10,1,0,2});
+}
+
+TEST_CASE("Final exit watchdog expires or is cancelled by normal completion", "[kernel]") {
+  using namespace std::chrono_literals;
+  std::promise<void> fired;
+  auto done = fired.get_future();
+  {
+    rex::ui::ExitWatch watch(10ms, [&] { fired.set_value(); });
+    CHECK(done.wait_for(2s) == std::future_status::ready);
+  }
+  bool unexpected = false;
+  {
+    rex::ui::ExitWatch watch(5s, [&] { unexpected = true; });
+  }
+  CHECK_FALSE(unexpected);
+}
+
+TEST_CASE("Only the current deferred overlapped request may publish a result", "[kernel]") {
+  rex::system::OverlappedRequests requests;
+  constexpr uint32_t address = 0x10000;
+  auto first = requests.Add(address, 1);
+  REQUIRE(first);
+  CHECK(requests.Cancel(address) == 1);
+  CHECK_FALSE(requests.Claim(address, *first));
+  auto second = requests.Add(address, 2);
+  auto third = requests.Add(address, 3);
+  REQUIRE(second);
+  REQUIRE(third);
+  CHECK_FALSE(requests.Claim(address, *second));
+  REQUIRE(requests.Claim(address, *third));
+  CHECK(requests.RunningId(address) == third);
+  CHECK_FALSE(requests.Cancel(address));
+  CHECK_FALSE(requests.Add(address, 4));
+  CHECK_FALSE(requests.Finish(address, *second));
+  CHECK(requests.Finish(address, *third));
+  CHECK_FALSE(requests.RunningId(address));
+  CHECK_FALSE(requests.Finish(address, *third));
+  auto queued = requests.Add(address, 5);
+  auto running = requests.Add(address + 32, 6);
+  REQUIRE(queued);
+  REQUIRE(running);
+  REQUIRE(requests.Claim(address + 32, *running));
+  requests.DiscardQueued();
+  CHECK_FALSE(requests.Claim(address, *queued));
+  CHECK(requests.Finish(address + 32, *running));
+}
+
+TEST_CASE("Guest waits convert absolute deadlines and saturate finite timeouts", "[kernel][wait]") {
+  using namespace rex::kernel::xboxkrnl;
+  constexpr uint64_t now = 134000000000000000ULL;
+  CHECK(WaitTimeoutTicksToMillis(int64_t(now + 250000), now) == 25);
+  CHECK(WaitTimeoutTicksToMillis(int64_t(now), now) == 0);
+  CHECK(WaitTimeoutTicksToMillis(int64_t(now - 10000), now) == 0);
+  CHECK(WaitTimeoutTicksToMillis(-19999, now) == 1);
+  CHECK(WaitTimeoutTicksToMillis(std::numeric_limits<int64_t>::min(), now) == kMaximumFiniteWaitMillis);
+  CHECK(FiniteWaitMillis(UINT32_MAX) == kMaximumFiniteWaitMillis);
+  CHECK(ValidWaitArguments(1, 0));
+  CHECK(ValidWaitArguments(64, 1));
+  CHECK_FALSE(ValidWaitArguments(0, 0));
+  CHECK_FALSE(ValidWaitArguments(65, 1));
+  CHECK_FALSE(ValidWaitArguments(1, 2));
+}
 
 namespace rex::system {
 struct XEventTestAccess {

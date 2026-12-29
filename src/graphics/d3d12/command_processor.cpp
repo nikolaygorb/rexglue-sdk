@@ -2753,7 +2753,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
           return pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) != nullptr ||
                  !pipeline_cache_->IsD3D12PipelineCreationPendingByHandle(pipeline_handle);
         },
-        PipelineWaitBudgetMs(memexport_used || draw_util::IsAsyncPipelineWaitNeededForDraw(regs),
+        PipelineWaitBudgetMs(!REXCVAR_GET(async_shader_compilation) || memexport_used || draw_util::IsAsyncPipelineWaitNeededForDraw(regs),
                              REXCVAR_GET(async_pipeline_wait_ms)));
     if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
       // Pipeline not ready (still being created asynchronously) - skip the

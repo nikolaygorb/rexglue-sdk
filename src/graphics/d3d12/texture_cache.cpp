@@ -1589,9 +1589,17 @@ bool D3D12TextureCache::CanCreateReplacementTexture(TextureKey key) const {
   return !key.signed_separate && GetDXGIResourceFormat(key) == native_format;
 }
 
+bool D3D12TextureCache::IsReplacementDecompressed(TextureKey key) const {
+  return !key.signed_separate &&
+         (key.format == xenos::TextureFormat::k_DXT1 ||
+          key.format == xenos::TextureFormat::k_DXT2_3 ||
+          key.format == xenos::TextureFormat::k_DXT4_5) &&
+         GetDXGIResourceFormat(key) == DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
 std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateReplacementTexture(
     TextureKey key, const texture_replacement::Image& image) {
-  if (image.levels.empty() || IsDecompressionNeeded(key.format, image.width, image.height)) {
+  if (image.levels.empty() || IsDecompressionNeeded(image.format, image.width, image.height)) {
     return nullptr;
   }
   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();

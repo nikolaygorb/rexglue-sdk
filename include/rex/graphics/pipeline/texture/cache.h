@@ -32,6 +32,11 @@
 
 namespace rex::graphics {
 
+namespace button_icons {
+struct Sheet;
+struct Source;
+}  // namespace button_icons
+
 // Manages host copies of guest textures, performing untiling, format and endian
 // conversion of textures stored in the shared memory, and also handling
 // invalidation.
@@ -357,6 +362,13 @@ class TextureCache {
     }
     // The policy generation the decision to replace (or not) was made under.
     uint32_t replacement_policy_generation() const { return replacement_policy_generation_; }
+    // A replacement made with button icons (button_icons.h) instead of from a
+    // pack, and the generation of the icons this texture was last checked
+    // against (0: never, it isn't in the table or was made before them).
+    bool has_button_icons() const { return has_button_icons_; }
+    void SetHasButtonIcons() { has_button_icons_ = true; }
+    uint32_t button_icon_generation() const { return button_icon_generation_; }
+    void set_button_icon_generation(uint32_t generation) { button_icon_generation_ = generation; }
     void set_replacement_policy_generation(uint32_t generation) {
       replacement_policy_generation_ = generation;
     }
@@ -402,6 +414,8 @@ class TextureCache {
     uint32_t replacement_level_count_ = 0;
     bool replacement_denied_ = false;
     uint32_t replacement_policy_generation_ = 0;
+    bool has_button_icons_ = false;
+    uint32_t button_icon_generation_ = 0;
 
     // These are to be accessed within the global critical region to synchronize
     // with shared memory.
@@ -656,6 +670,11 @@ class TextureCache {
   // for k_DXT1, k_DXT2_3, k_DXT4_5 and k_DXN, R8G8B8A8 texels for k_8_8_8_8),
   // which is uploaded as it is, not converted.
   virtual bool CanCreateReplacementTexture(TextureKey /*key*/) const { return false; }
+  // Whether the host format for the key is R8G8B8A8 because the implementation
+  // decompresses this k_DXT1, k_DXT2_3 or k_DXT4_5 texture (a size not in whole
+  // blocks, or no such host format): the image must then be R, G, B, A texels
+  // (an Image with the k_8_8_8_8 format).
+  virtual bool IsReplacementDecompressed(TextureKey /*key*/) const { return false; }
   // Creates a host texture for the key with the image's size and levels
   // instead of the key's, but otherwise like CreateTexture (the same format
   // choice for unsigned and signed views), and uploads the image's levels to
@@ -821,7 +840,7 @@ class TextureCache {
   bool IsReplacementUpToDate(Texture& texture);
   // Whether a normal texture's guest data, after the game has rewritten it
   // (streamed another texture into the same memory), is now in the pack and
-  // may be replaced (ReXGlue fork).
+  // may be replaced, or in the button icon table (ReXGlue fork).
   bool IsNewGuestDataInPack(Texture& texture);
   // Creates the replacement texture for the key if the pack has its guest
   // data and the policy allows it, logging the outcome with
@@ -836,6 +855,20 @@ class TextureCache {
   // the policy refused that it now allows. Brings the texture's generation up
   // to date when the decision holds.
   bool ReplacementDecisionChanged(Texture& texture);
+
+  // Button icons (rex/graphics/pipeline/texture/button_icons.h): images made
+  // at run time for the textures of the title's table. They go through the
+  // same replacement textures as the packs, and come before them.
+  // Whether the texture could be in the table, from its size and format alone,
+  // and other icons than the game's are to be shown.
+  bool MayHaveButtonIcons(const TextureKey& key) const;
+  // The table's entry for the key's guest data, which stays in
+  // replacement_key_scratch_; nullptr if there is none.
+  const button_icons::Sheet* FindButtonIconSheet(const TextureKey& key);
+  std::unique_ptr<Texture> TryCreateButtonIcons(const TextureKey& key);
+  // Whether a texture has to be made again after the icons have changed.
+  // Brings its generation up to date.
+  bool ButtonIconsChanged(Texture& texture);
   // A replacement texture whose guest data has changed, or any texture whose
   // replacement decision no longer holds: removes it from the map (so the next
   // lookup creates a new texture for its key) and keeps it until the GPU is
@@ -921,6 +954,10 @@ class TextureCache {
   size_t replacement_over_limit_count_ = 0;
   // The policy generation RequestTextures last saw.
   uint32_t replacement_policy_generation_seen_ = 0;
+  // The title's button icon table (nullptr if it has none) and the generation
+  // of the icons RequestTextures last saw.
+  const button_icons::Source* button_icons_ = nullptr;
+  uint32_t button_icon_generation_seen_ = 0;
   struct RetiredTexture {
     std::unique_ptr<Texture> texture;
     uint64_t last_usage_submission_index;

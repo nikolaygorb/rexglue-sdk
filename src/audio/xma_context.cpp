@@ -628,29 +628,7 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
 
 void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
                                     const XMA_CONTEXT_DATA& initial_data, uint8_t* context_ptr) {
-  XMA_CONTEXT_DATA fresh(context_ptr);
-
-  fresh.loop_count = data.loop_count;
-  fresh.output_buffer_write_offset = data.output_buffer_write_offset;
-  if (initial_data.input_buffer_0_valid && !data.input_buffer_0_valid) {
-    fresh.input_buffer_0_valid = 0;
-  }
-  if (initial_data.input_buffer_1_valid && !data.input_buffer_1_valid) {
-    fresh.input_buffer_1_valid = 0;
-  }
-
-  if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
-    fresh.output_buffer_valid = 0;
-  }
-
-  fresh.input_buffer_read_offset = data.input_buffer_read_offset;
-  fresh.error_status = data.error_status;
-  fresh.current_buffer = data.current_buffer;
-  // The output read offset is the title's: the decoder only reads it, so the
-  // value from before this pass would undo an advance the title made meanwhile
-  // (upstream rexglue 7e3ecfa5). Clear() resets it with a plain Store.
-
-  fresh.Store(context_ptr);
+  data.StoreDecoderFields(context_ptr, initial_data);
 }
 
 void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
@@ -734,14 +712,11 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
   return 0;
 }
 
-void XmaContext::PreparePacket(uint32_t frame_size, uint32_t frame_padding) {
+bool XmaContext::PreparePacket(uint32_t frame_size, uint32_t frame_padding) {
+  static_assert(kXmaPacketPadding >= AV_INPUT_BUFFER_PADDING_SIZE);
   av_packet_->data = xma_frame_.data();
-  av_packet_->size = static_cast<int>(1 + ((frame_padding + frame_size) / 8) +
-                                      (((frame_padding + frame_size) % 8) ? 1 : 0));
-
-  auto padding_end = av_packet_->size * 8 - (8 + frame_padding + frame_size);
-  assert_true(padding_end < 8);
-  xma_frame_[0] = ((frame_padding & 7) << 5) | ((padding_end & 7) << 2);
+  av_packet_->size = int(FinishXmaPacket(xma_frame_, frame_size, frame_padding));
+  return av_packet_->size != 0;
 }
 
 bool XmaContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet,
@@ -1016,7 +991,10 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     // old stream.
     carry_valid_ = false;
   }
-  PreparePacket(packet_info.current_frame_size_, padding_start);
+  if (!PreparePacket(packet_info.current_frame_size_, padding_start)) {
+    data->error_status = 4;
+    return;
+  }
   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
   if (decoded) {
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),

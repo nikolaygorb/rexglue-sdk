@@ -39,6 +39,7 @@ class InputSystem : public system::IInputSystem {
 
   X_STATUS Setup() override;
   void Shutdown() override;
+  void StopVibrationForExit();
 
   void AddDriver(std::unique_ptr<InputDriver> driver);
   void AttachWindow(rex::ui::Window* window);
@@ -99,9 +100,12 @@ class InputSystem : public system::IInputSystem {
   // Held by every public entry point, since guest threads poll concurrently.
   // Recursive because entry points call each other.
   mutable std::recursive_mutex devices_mutex_;
+  std::atomic<bool> exiting_{false};
 
   std::unique_ptr<DeviceAssignment> assignment_;
   ActiveDeviceTracker active_devices_;
+  // The first player's device that NoteButtonIconDevice was last called for.
+  DeviceId icon_device_ = DeviceId::kInvalid;
 
   // Ordered by ordinal. Ordinals are never recycled, so unplugging pad one
   // does not renumber pad two.

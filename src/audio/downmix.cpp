@@ -33,6 +33,22 @@ std::atomic<bool> g_window_focused{true};
 
 }  // namespace
 
+void SetOutputMix(const OutputMix& mix) {
+  std::lock_guard lock(g_mutex);
+  g_fold = mix.stereo;
+  g_mix = mix.surround;
+  g_gain = mix.gain;
+}
+
+bool TryGetOutputMix(OutputMix& snapshot) {
+  std::unique_lock lock(g_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  snapshot = {g_fold, g_mix, g_gain};
+  return true;
+}
+
 void SetStereoFold(const StereoFold& fold) {
   std::lock_guard<std::mutex> lock(g_mutex);
   g_fold = fold;

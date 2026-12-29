@@ -208,6 +208,8 @@ class Pipelines {
     bool warmup = false;
   };
   void WorkerMain();
+  void RunJob(const Job& job);
+  bool ClaimQueuedJob(Entry* entry);
   void StopWorkers();
   // A draw needs a pipeline still waiting in the warm-up queue: ahead of the
   // others needed now, or of the variants for a variant.

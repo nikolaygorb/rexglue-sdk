@@ -336,6 +336,73 @@ TEST_CASE("Stacked texture fetches with layer filtering translate", "[graphics][
   }
 }
 
+namespace {
+// Every incoming OpPhi label must actually branch to the block containing it.
+bool StackedPhiPredecessorsAreValid(const std::vector<uint8_t>& binary) {
+  const size_t count = binary.size() / sizeof(uint32_t);
+  auto word = [&](size_t i) {
+    uint32_t value;
+    std::memcpy(&value, binary.data() + i * sizeof(uint32_t), sizeof(value));
+    return value;
+  };
+  std::set<std::pair<uint32_t, uint32_t>> edges;
+  std::vector<std::pair<uint32_t, uint32_t>> parents;
+  uint32_t label = 0;
+  for (size_t i = 5; i < count;) {
+    const uint32_t size = word(i) >> 16;
+    if (!size || i + size > count) return false;
+    switch (word(i) & 0xFFFF) {
+      case spv::OpLabel:
+        label = word(i + 1);
+        break;
+      case spv::OpBranch:
+        edges.emplace(label, word(i + 1));
+        break;
+      case spv::OpBranchConditional:
+        edges.emplace(label, word(i + 2));
+        edges.emplace(label, word(i + 3));
+        break;
+      case spv::OpSwitch:
+        edges.emplace(label, word(i + 2));
+        for (size_t j = i + 4; j < i + size; j += 2) edges.emplace(label, word(j));
+        break;
+      case spv::OpPhi:
+        for (size_t j = i + 4; j < i + size; j += 2) parents.emplace_back(word(j), label);
+        break;
+    }
+    i += size;
+  }
+  return std::all_of(parents.begin(), parents.end(), [&](const auto& parent) {
+    return edges.contains(parent);
+  });
+}
+}  // namespace
+
+TEST_CASE("Console stacked clamp translates in native specialized and scaled draws", "[graphics][shader][spirv]") {
+  const auto program = StackedFetchProgram(xenos::TextureFilter::kLinear, 0);
+  xenos::xe_gpu_texture_fetch_t fetch{};
+  fetch.dimension = xenos::DataDimension::k2DOrStacked;
+  fetch.stacked = 1;
+  fetch.size_2d.stack_depth = 3;
+  for (uint32_t scale4 : {4u, 5u, 8u}) {
+    for (bool native : {false, true}) {
+      for (uint32_t mode : {0u, 1u, 3u, 7u}) {
+        CAPTURE(scale4, native, mode);
+        fetch.clamp_z = xenos::ClampMode(mode);
+        SpirvShader::TextureFormatSpecialization formats;
+        formats.AddFetchParameters(0, fetch);
+        CHECK((formats.GetFetchParameters(1).clamp >> 16) == mode);
+        formats.draw_state_known = true;
+        formats.draw_stacked_layer_wrap = 1;
+        auto binary = TranslatePixelShader(program, true, formats, nullptr, nullptr, scale4,
+            SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers, true, native);
+        REQUIRE_FALSE(binary.empty());
+        CHECK(StackedPhiPredecessorsAreValid(binary));
+      }
+    }
+  }
+}
+
 TEST_CASE("Cube fetch offset Z is ignored at scene and output scales", "[graphics][shader][spirv]") {
   const auto plain = StackedFetchProgram(xenos::TextureFilter::kPoint, 0,
                                         xenos::FetchOpDimension::kCube);

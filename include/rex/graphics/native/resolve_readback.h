@@ -137,7 +137,8 @@ class ResolveReadback {
 
   Submitter* submitter_ = nullptr;
   NativeSharedMemory* shared_memory_ = nullptr;
-  // Every ReadNow waits for its copies: no GPU work uses it between calls.
+  // The synchronous buffer may still be busy if submitting or awaiting failed.
+  uint64_t buffer_written_submission_ = 0;
   VkBuffer buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
   VkDeviceSize size_ = 0;

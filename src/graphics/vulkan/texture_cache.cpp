@@ -1414,6 +1414,14 @@ bool VulkanTextureCache::CanCreateReplacementTexture(TextureKey key) const {
   return !key.signed_separate && GetHostFormatPair(key).format_unsigned.format == native_format;
 }
 
+bool VulkanTextureCache::IsReplacementDecompressed(TextureKey key) const {
+  return !key.signed_separate &&
+         (key.format == xenos::TextureFormat::k_DXT1 ||
+          key.format == xenos::TextureFormat::k_DXT2_3 ||
+          key.format == xenos::TextureFormat::k_DXT4_5) &&
+         GetHostFormatPair(key).format_unsigned.format == VK_FORMAT_R8G8B8A8_UNORM;
+}
+
 std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateReplacementTexture(
     TextureKey key, const texture_replacement::Image& image) {
   if (image.levels.empty() || image.data.empty()) {

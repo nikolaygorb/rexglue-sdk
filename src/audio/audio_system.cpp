@@ -83,7 +83,6 @@ namespace {
 constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
 
 // A guest frame: 256 samples at 48 kHz.
-constexpr double kFrameMs = 256.0 * 1000.0 / 48000.0;
 constexpr uint64_t kSlowCallbackUs = 2 * 256 * 1000000 / 48000;
 
 void LogHealthWindow(const AudioHealth::Window& window, int64_t seconds, uint32_t queued_frames) {
@@ -93,7 +92,7 @@ void LogHealthWindow(const AudioHealth::Window& window, int64_t seconds, uint32_
   REXAPU_INFO(
       "audio health, last {} s: {} gaps in the output ({} frames of silence, longest {:.1f} ms), "
       "fewest queued {}/{}; {} guest callbacks, slowest {:.1f} ms; {} XMA decoders opened",
-      seconds, window.gaps, window.silent_frames, window.longest_gap_frames * kFrameMs,
+      seconds, window.gaps, window.silent_frames, window.longest_gap_samples / 48.0,
       window.min_queue == AudioHealth::kNoQueueSample ? std::string("-")
                                                       : std::to_string(window.min_queue),
       queued_frames, window.callbacks, window.slowest_callback_us / 1000.0, window.xma_opens);

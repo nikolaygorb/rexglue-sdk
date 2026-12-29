@@ -14,10 +14,12 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #include <rex/audio/conversion.h>
 #include <rex/audio/gap_ramp.h>
+#include <rex/audio/downmix.h>
 
 namespace {
 
@@ -77,6 +79,51 @@ TEST_CASE("SDL audio frequency follows a valid guest time scalar", "[audio]") {
   CHECK(AudioFrequencyRatio(0.0) == 1.0f);
   CHECK(AudioFrequencyRatio(std::numeric_limits<double>::quiet_NaN()) == 1.0f);
   CHECK(AudioFrequencyRatio(200) == 100.0f);
+}
+
+TEST_CASE("Audio short underruns retain their ramp across callback chunks", "[audio]") {
+  rex::audio::GapRamp ramp;
+  std::vector<float> audio(96, 1.0f);
+  ramp.Audio(audio, 2);
+  std::array<float, 2> one{};
+  ramp.Silence(one, 2);
+  CHECK(one[0] == 47.0f / 48.0f);
+  std::vector<float> rest(17 * 2);
+  ramp.Silence(rest, 2);
+  CHECK(rest.back() == 30.0f / 48.0f);
+  std::array<float, 2> resumed{0.25f, 0.25f};
+  ramp.Audio(resumed, 2);
+  CHECK(resumed[0] > 0.25f);
+  CHECK(resumed[0] < rest.back());
+  std::vector<float> fade(47 * 2, 0.25f);
+  ramp.Audio(fade, 2);
+  CHECK(fade.back() == 0.25f);
+  CHECK(rex::audio::SilenceSampleFrames(1, 2, 256) == 1);
+  CHECK(rex::audio::SilenceSampleFrames(32, 2, 256) == 4);
+  CHECK(rex::audio::SilenceSampleFrames(5000, 6, 32) == 32);
+}
+
+TEST_CASE("SDL audio callback snapshots complete mix updates", "[audio]") {
+  using namespace rex::audio;
+  OutputMix saved;
+  REQUIRE(TryGetOutputMix(saved));
+  struct RestoreMix { OutputMix saved; ~RestoreMix() { SetOutputMix(saved); } } restore{saved};
+  OutputMix first, second;
+  first.stereo.center = first.surround.center = first.gain = 1.0f;
+  second.stereo.center = second.surround.center = second.gain = 2.0f;
+  SetOutputMix(first);
+  std::jthread writer([&](std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      SetOutputMix(first);
+      SetOutputMix(second);
+    }
+  });
+  OutputMix snapshot = first;
+  for (size_t i = 0; i < 2048; ++i) {
+    TryGetOutputMix(snapshot);
+    CHECK(snapshot.stereo.center == snapshot.gain);
+    CHECK(snapshot.surround.center == snapshot.gain);
+  }
 }
 
 TEST_CASE("The stereo fold plays a non-finite mix as silence", "[audio]") {

@@ -41,7 +41,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // then drops only the driver's cache: the descriptions are still right,
     // and are translated and compiled again from the guest shaders. The
     // classic Vulkan renderer drops both.
-    static constexpr uint32_t kCodeVersion = 0x20261229;
+    static constexpr uint32_t kCodeVersion = 0x20261230;
     static_assert(kCodeVersion >= kVersion);
     // Versions before the two were told apart, all of kVersion's layout.
     static constexpr uint32_t kSameLayoutVersions[] = {0x20261226, 0x20261227, 0x20261228};

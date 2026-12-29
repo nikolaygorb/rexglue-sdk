@@ -7,6 +7,8 @@
 #include <thread>
 #include <vector>
 
+#include <rex/cvar.h>
+#include <rex/input/button_icons.h>
 #include <rex/input/device_assignment.h>
 #include <rex/input/input_system.h>
 #include <rex/input/button_tap_latch.h>
@@ -52,10 +54,11 @@ class FakeDriver final : public InputDriver {
 
   X_STATUS Setup() override { return X_STATUS_SUCCESS; }
 
-  void Add(uint64_t id, bool synthetic = false) {
+  void Add(uint64_t id, bool synthetic = false, bool playstation = false) {
     DeviceInfo info;
     info.id = static_cast<DeviceId>(id);
     info.synthetic = synthetic;
+    info.playstation = playstation;
     // Past the small-string buffer, so rebuilding the device list touches the heap.
     info.name = "Fake controller #" + std::to_string(id);
     devices_.push_back(info);
@@ -124,8 +127,13 @@ class FakeDriver final : public InputDriver {
   }
 
   X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION*) override {
+    ++vibration_calls;
     return states_.count(id) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
   }
+
+  void StopVibrationForExit() override { ++stop_calls; }
+  unsigned vibration_calls = 0;
+  unsigned stop_calls = 0;
 
   X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t, X_INPUT_KEYSTROKE* out) override {
     if (states_.find(id) == states_.end()) {
@@ -158,6 +166,20 @@ std::unique_ptr<InputSystem> SharedSystem(FakeDriver** out_driver) {
 
 }  // namespace
 
+TEST_CASE("Final input exit stops the drivers and rejects later vibration requests", "[input]") {
+  FakeDriver* driver = nullptr;
+  auto system = SharedSystem(&driver);
+  driver->Add(1);
+  X_INPUT_VIBRATION vibration{};
+  vibration.left_motor_speed = 100;
+  REQUIRE(system->SetState(0, &vibration) == X_ERROR_SUCCESS);
+  REQUIRE(driver->vibration_calls == 1);
+  system->StopVibrationForExit();
+  CHECK(driver->stop_calls == 1);
+  CHECK(system->SetState(0, &vibration) == X_ERROR_SUCCESS);
+  CHECK(driver->vibration_calls == 1);
+}
+
 TEST_CASE("SharedAssignment puts every device on user 0", "[input]") {
   SharedAssignment shared;
   shared.OnDevicesChanged({Pad(10, 0), Pad(11, 1)});
@@ -187,6 +209,40 @@ TEST_CASE("Both controllers reach one guest user", "[input]") {
   X_INPUT_STATE state = {};
   REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
   REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == (X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_B));
+}
+
+TEST_CASE("Automatic button icons follow the device in hand", "[input][button_icons]") {
+  using rex::input::ButtonIconSet;
+  using rex::input::GetButtonIconSet;
+  FakeDriver* fake = nullptr;
+  auto system = SharedSystem(&fake);
+  fake->Add(1);
+  fake->Add(2, false, true);
+  fake->Add(3, true);
+  rex::input::StartButtonIcons();
+  REQUIRE(rex::cvar::SetFlagByName("button_icons", "auto"));
+
+  X_INPUT_STATE state = {};
+  auto press = [&](uint16_t xbox, uint16_t playstation, uint16_t keyboard) {
+    fake->SetButtons(1, xbox);
+    fake->SetButtons(2, playstation);
+    fake->SetButtons(3, keyboard);
+    system->GetState(0, &state);
+    return GetButtonIconSet();
+  };
+  CHECK(press(0, X_INPUT_GAMEPAD_A, 0) == ButtonIconSet::kPlayStation);
+  // Nothing pressed: whoever was last.
+  CHECK(press(0, 0, 0) == ButtonIconSet::kPlayStation);
+  CHECK(press(0, 0, X_INPUT_GAMEPAD_A) == ButtonIconSet::kKeyboard);
+
+  // Two devices at once: no change, or the icons would be made on every poll.
+  const uint32_t generation = rex::input::GetButtonIconGeneration();
+  CHECK(press(X_INPUT_GAMEPAD_A, 0, X_INPUT_GAMEPAD_A) == ButtonIconSet::kKeyboard);
+  CHECK(press(X_INPUT_GAMEPAD_A, X_INPUT_GAMEPAD_A, X_INPUT_GAMEPAD_A) == ButtonIconSet::kKeyboard);
+  CHECK(rex::input::GetButtonIconGeneration() == generation);
+  CHECK(press(X_INPUT_GAMEPAD_A, 0, 0) == ButtonIconSet::kOriginal);
+
+  rex::cvar::SetFlagByName("button_icons", "auto");
 }
 
 TEST_CASE("Unplugging one controller leaves the other working", "[input]") {

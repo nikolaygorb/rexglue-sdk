@@ -25,6 +25,8 @@ class AudioHealth {
     uint32_t gaps = 0;
     uint32_t silent_frames = 0;
     uint32_t longest_gap_frames = 0;
+    uint32_t silent_samples = 0;
+    uint32_t longest_gap_samples = 0;
     // Fewest frames left in the queue after the output took one.
     uint32_t min_queue = kNoQueueSample;
     // Guest callbacks the worker ran and the slowest of them.
@@ -43,11 +45,15 @@ class AudioHealth {
   // The output spliced in a frame of silence; run is how many it has spliced
   // back to back, this one included.
   void AddSilentFrame(uint32_t run) {
-    if (run == 1) {
+    AddSilentSamples(256, run * 256);
+  }
+
+  void AddSilentSamples(uint32_t samples, uint32_t run_samples) {
+    if (samples == run_samples) {
       gaps_.fetch_add(1, std::memory_order_relaxed);
     }
-    silent_frames_.fetch_add(1, std::memory_order_relaxed);
-    StoreMax(longest_gap_frames_, run);
+    silent_samples_.fetch_add(samples, std::memory_order_relaxed);
+    StoreMax(longest_gap_samples_, run_samples);
   }
 
   // The output took a queued frame and left frames_left behind it.
@@ -64,8 +70,10 @@ class AudioHealth {
   Window Take() {
     Window window;
     window.gaps = gaps_.exchange(0, std::memory_order_relaxed);
-    window.silent_frames = silent_frames_.exchange(0, std::memory_order_relaxed);
-    window.longest_gap_frames = longest_gap_frames_.exchange(0, std::memory_order_relaxed);
+    window.silent_samples = silent_samples_.exchange(0, std::memory_order_relaxed);
+    window.longest_gap_samples = longest_gap_samples_.exchange(0, std::memory_order_relaxed);
+    window.silent_frames = window.silent_samples / 256 + (window.silent_samples % 256 != 0);
+    window.longest_gap_frames = window.longest_gap_samples / 256 + (window.longest_gap_samples % 256 != 0);
     window.min_queue = min_queue_.exchange(kNoQueueSample, std::memory_order_relaxed);
     window.callbacks = callbacks_.exchange(0, std::memory_order_relaxed);
     window.slowest_callback_us = slowest_callback_us_.exchange(0, std::memory_order_relaxed);
@@ -96,8 +104,8 @@ class AudioHealth {
   }
 
   std::atomic<uint32_t> gaps_{0};
-  std::atomic<uint32_t> silent_frames_{0};
-  std::atomic<uint32_t> longest_gap_frames_{0};
+  std::atomic<uint32_t> silent_samples_{0};
+  std::atomic<uint32_t> longest_gap_samples_{0};
   std::atomic<uint32_t> min_queue_{kNoQueueSample};
   std::atomic<uint32_t> callbacks_{0};
   std::atomic<uint64_t> slowest_callback_us_{0};

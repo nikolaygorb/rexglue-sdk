@@ -12,9 +12,53 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <array>
 #include <vector>
 
 #include <rex/audio/xma/context.h>
+
+TEST_CASE("XMA split packet size and FFmpeg padding stay in bounds", "[audio][xma]") {
+  using namespace rex::audio;
+  std::array<uint8_t, 4097 + kXmaPacketPadding> packet;
+  packet.fill(0xCD);
+  CHECK(FinishXmaPacket(packet, 32766, 7) == 0);
+  CHECK(FinishXmaPacket(packet, 32, 8) == 0);
+  auto size = FinishXmaPacket(packet, 32760, 7);
+  REQUIRE(size == 4097);
+  CHECK(packet[0] == uint8_t((7u << 5) | (1u << 2)));
+  CHECK(packet[size - 1] == 0xCD);
+  CHECK(std::all_of(packet.begin() + size, packet.end(), [](uint8_t v) { return !v; }));
+}
+
+TEST_CASE("XMA decoder writes preserve subsequent guest cursor and buffer updates", "[audio][xma]") {
+  using rex::audio::XMA_CONTEXT_DATA;
+  std::array<uint32_t, 16> words{};
+  XMA_CONTEXT_DATA initial(words.data());
+  initial.input_buffer_0_valid = 1;
+  initial.output_buffer_valid = 1;
+  initial.Store(words.data());
+  auto decoded = initial;
+  decoded.input_buffer_0_valid = 0;
+  decoded.output_buffer_write_offset = 7;
+  decoded.input_buffer_read_offset = 123;
+  decoded.loop_count = 2;
+  auto guest = initial;
+  guest.output_buffer_read_offset = 11;
+  guest.StoreMaskedWord(words.data(), 9, 0x1F);
+  guest.input_buffer_1_packet_count = 8;
+  guest.StoreMaskedWord(words.data(), 1, 0xFFF);
+  guest.input_buffer_1_valid = 1;
+  guest.StoreMaskedWord(words.data(), 0, 1u << 21);
+  decoded.StoreDecoderFields(words.data(), initial);
+  XMA_CONTEXT_DATA result(words.data());
+  CHECK(result.input_buffer_0_valid == 0);
+  CHECK(result.input_buffer_1_valid == 1);
+  CHECK(result.input_buffer_1_packet_count == 8);
+  CHECK(result.output_buffer_read_offset == 11);
+  CHECK(result.output_buffer_write_offset == 7);
+  CHECK(result.input_buffer_read_offset == 123);
+  CHECK(result.loop_count == 2);
+}
 
 namespace {
 

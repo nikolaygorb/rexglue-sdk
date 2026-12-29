@@ -15,8 +15,10 @@
  */
 
 #include <chrono>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <thread>
 
 namespace rex::graphics {
@@ -30,6 +32,18 @@ inline constexpr int32_t kPipelineWaitUntilCreated = std::numeric_limits<int32_t
 // async_pipeline_wait_ms.
 inline int32_t PipelineWaitBudgetMs(bool must_not_skip, int32_t async_pipeline_wait_ms) {
   return must_not_skip ? kPipelineWaitUntilCreated : async_pipeline_wait_ms;
+}
+
+// The caller holds the queue lock. Removing the exact request gives ownership
+// to the waiting draw, without also compiling unrelated queued pipelines.
+template <typename Queue, typename Entry>
+std::optional<typename Queue::value_type> TakeQueuedPipelineJob(Queue& queue, Entry* entry) {
+  auto it = std::find_if(queue.begin(), queue.end(),
+                        [entry](const auto& job) { return job.entry == entry; });
+  if (it == queue.end()) return std::nullopt;
+  auto job = std::move(*it);
+  queue.erase(it);
+  return job;
 }
 
 // Polls is_ready (a pipeline appeared, or its creation ended) every 100

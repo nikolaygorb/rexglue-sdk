@@ -49,6 +49,16 @@ struct SurroundMix {
   float lfe = 1.0f;
 };
 
+struct OutputMix {
+  StereoFold stereo;
+  SurroundMix surround;
+  float gain = 1.0f;
+};
+
+void SetOutputMix(const OutputMix& mix);
+// Retain the previous snapshot when the control thread is publishing values.
+bool TryGetOutputMix(OutputMix& snapshot);
+
 /// Safe to call from any thread. The output stage picks the new values up on
 /// its next device callback.
 void SetStereoFold(const StereoFold& fold);

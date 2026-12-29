@@ -19,6 +19,7 @@
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/gap_ramp.h>
 #include <rex/audio/channel_meter.h>
+#include <rex/audio/downmix.h>
 #include <rex/thread.h>
 
 #include <SDL3/SDL.h>
@@ -68,7 +69,8 @@ class SDLAudioDriver : public AudioDriver {
   // For AudioHealth, touched by the callback only: silence is a gap once the
   // first frame has played; the frames of silence spliced in back to back.
   bool health_played_ = false;
-  uint32_t health_silent_run_ = 0;
+  uint32_t health_silent_run_samples_ = 0;
+  OutputMix output_mix_;
   GapRamp gap_ramp_;
 };
 

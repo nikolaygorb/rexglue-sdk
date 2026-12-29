@@ -12,6 +12,24 @@
 
 #include <rex/graphics/native/readback_completion.h>
 
+TEST_CASE("Readback reuse requires the exact recorded submission to finish", "[graphics][readback]") {
+  using rex::graphics::native::AwaitReadbackWrite;
+  uint64_t completed = 4;
+  auto get = [&] { return completed; };
+  CHECK(AwaitReadbackWrite(4, get, [](uint64_t) { return false; }));
+  CHECK_FALSE(AwaitReadbackWrite(5, get, [](uint64_t) { return false; }));
+  CHECK_FALSE(AwaitReadbackWrite(6, get, [&](uint64_t) { completed = 5; return true; }));
+  CHECK(AwaitReadbackWrite(6, get, [&](uint64_t id) { completed = id; return true; }));
+}
+
+TEST_CASE("An empty retirement fence cannot publish readback data", "[graphics][readback]") {
+  using rex::graphics::native::RecordedReadbackSucceeded;
+  CHECK_FALSE(RecordedReadbackSucceeded(0, 0, false));
+  CHECK_FALSE(RecordedReadbackSucceeded(7, 6, false));
+  CHECK_FALSE(RecordedReadbackSucceeded(7, 7, true));
+  CHECK(RecordedReadbackSucceeded(7, 7, false));
+}
+
 TEST_CASE("Deferred readback protects only overlapping destination versions",
           "[graphics][native][readback]") {
   using rex::graphics::native::ReadbackRangesOverlap;

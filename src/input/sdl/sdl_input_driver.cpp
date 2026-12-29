@@ -21,6 +21,7 @@
 #include <rex/filesystem.h>
 #include <rex/input/flags.h>
 #include <rex/input/sdl/sdl_input_driver.h>
+#include <unordered_set>
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
 
@@ -315,6 +316,9 @@ void SDLInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
     info.guid = guid_text;
     info.subtype = GamepadSubType(controller.sdl);
     info.synthetic = false;
+    const SDL_GamepadType type = SDL_GetGamepadType(controller.sdl);
+    info.playstation = type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 ||
+                       type == SDL_GAMEPAD_TYPE_PS5;
     out.push_back(info);
   }
 }
@@ -416,10 +420,23 @@ X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibr
 
   {
     std::lock_guard<std::mutex> lock(hid_mutex_);
+    if (hid_exit_requested_) {
+      return X_ERROR_SUCCESS;
+    }
     hid_rumble_[instance_id] = {vibration->left_motor_speed, vibration->right_motor_speed};
   }
   hid_cv_.notify_one();
   return X_ERROR_SUCCESS;
+}
+
+void SDLInputDriver::StopVibrationForExit() {
+  if (!hid_worker_.joinable()) return;
+  std::unique_lock lock(hid_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+  hid_exit_requested_ = true;
+  hid_rumble_.clear();
+  hid_cv_.notify_one();
+  hid_cv_.wait_for(lock, std::chrono::milliseconds(500), [this] { return hid_exit_done_; });
 }
 
 X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
@@ -753,13 +770,15 @@ void SDLInputDriver::StopHidWorker() {
 }
 
 void SDLInputDriver::HidWorkerMain() {
+  std::unordered_set<SDL_JoystickID> rumbling;
   std::unique_lock<std::mutex> lock(hid_mutex_);
   for (;;) {
     hid_cv_.wait(lock, [this]() {
-      return hid_worker_stop_ || !hid_open_queue_.empty() || !hid_rumble_.empty() ||
+      return hid_worker_stop_ || (hid_exit_requested_ && !hid_exit_done_) || !hid_open_queue_.empty() || !hid_rumble_.empty() ||
              !hid_close_queue_.empty();
     });
     const bool stop = hid_worker_stop_;
+    const bool exiting = hid_exit_requested_;
     std::vector<SDL_JoystickID> opens;
     opens.swap(hid_open_queue_);
     std::unordered_map<SDL_JoystickID, RumbleRequest> rumbles;
@@ -769,7 +788,7 @@ void SDLInputDriver::HidWorkerMain() {
     lock.unlock();
 
     for (SDL_JoystickID instance_id : opens) {
-      if (stop) {
+      if (stop || exiting) {
         break;
       }
       SDL_Gamepad* controller = SDL_OpenGamepad(instance_id);
@@ -780,19 +799,39 @@ void SDLInputDriver::HidWorkerMain() {
       std::lock_guard<std::mutex> events_lock(event_queue_mutex_);
       opened_gamepads_.push_back(controller);
     }
+    if (exiting || stop) {
+      for (SDL_JoystickID id : rumbling) {
+        if (auto* controller = SDL_GetGamepadFromID(id)) {
+          SDL_RumbleGamepad(controller, 0, 0, 0);
+        }
+      }
+      rumbling.clear();
+      rumbles.clear();
+    }
     for (const auto& [instance_id, rumble] : rumbles) {
       // XInput vibration holds until the guest changes it, but SDL rumble
       // expires, and a zero duration expires on the next SDL_UpdateJoysticks.
       // Arm it for SDL's maximum instead; each call cancels the previous effect.
       if (SDL_Gamepad* controller = SDL_GetGamepadFromID(instance_id)) {
-        SDL_RumbleGamepad(controller, rumble.left, rumble.right, kRumbleDurationMs);
+        if (SDL_RumbleGamepad(controller, rumble.left, rumble.right, kRumbleDurationMs)) {
+          if (rumble.left || rumble.right) {
+            rumbling.insert(instance_id);
+          } else {
+            rumbling.erase(instance_id);
+          }
+        }
       }
     }
     for (SDL_Gamepad* controller : closes) {
+      rumbling.erase(SDL_GetGamepadID(controller));
       SDL_CloseGamepad(controller);
     }
 
     lock.lock();
+    if (exiting) {
+      hid_exit_done_ = true;
+      hid_cv_.notify_all();
+    }
     if (stop) {
       return;
     }

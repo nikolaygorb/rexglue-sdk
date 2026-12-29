@@ -14,10 +14,12 @@
 
 #include <array>
 #include <cstring>
+#include <ctime>
 #include <random>
 
 #include <rex/cvar.h>
 #include <rex/kernel/xboxkrnl/private.h>
+#include <rex/kernel/xboxkrnl/host_time_zone.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -29,6 +31,37 @@
 namespace rex::kernel::xboxkrnl {
 
 namespace {
+
+const GuestTimeZone& HostTimeZone() {
+  static const auto zone = GuestTimeZoneFromLookup([](std::chrono::sys_seconds now) {
+    const auto time = std::chrono::system_clock::to_time_t(now);
+    std::tm local{};
+    char name[32]{};
+#if REX_PLATFORM_WIN32
+    if (localtime_s(&local, &time)) return LocalTimeInfo{};
+    auto calendar = local;
+    const auto interpreted = _mkgmtime64(&calendar);
+    const auto offset = std::chrono::seconds(interpreted - time);
+#else
+    if (!localtime_r(&time, &local)) return LocalTimeInfo{};
+    const auto offset = std::chrono::seconds(local.tm_gmtoff);
+#endif
+    std::strftime(name, sizeof(name), "%Z", &local);
+    std::string abbreviation = name;
+#if REX_PLATFORM_WIN32
+    if (abbreviation.find(' ') != std::string::npos) {
+      abbreviation.clear();
+      bool first = true;
+      for (const char c : std::string_view(name)) {
+        if (first && c != ' ') abbreviation.push_back(c);
+        first = c == ' ';
+      }
+    }
+#endif
+    return LocalTimeInfo{std::chrono::duration_cast<std::chrono::minutes>(offset), std::move(abbreviation)};
+  }, std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
+  return zone;
+}
 
 // The console's network adapter. A Microsoft block from while the 360 was
 // made, as XLink Kai only forwards frames from console vendors; the rest is
@@ -76,15 +109,32 @@ X_STATUS xeExGetXConfigSetting(uint16_t category, uint16_t setting, void* buffer
       // XCONFIG_USER_CATEGORY
       switch (setting) {
         case 0x0001:  // XCONFIG_USER_TIME_ZONE_BIAS
+          setting_size = 4;
+          memory::store_and_swap<uint32_t>(value, uint32_t(HostTimeZone().bias));
+          break;
         case 0x0002:  // XCONFIG_USER_TIME_ZONE_STD_NAME
+          setting_size = 4;
+          std::memcpy(value, HostTimeZone().standard_name.data(), 4);
+          break;
         case 0x0003:  // XCONFIG_USER_TIME_ZONE_DLT_NAME
+          setting_size = 4;
+          std::memcpy(value, HostTimeZone().daylight_name.data(), 4);
+          break;
         case 0x0004:  // XCONFIG_USER_TIME_ZONE_STD_DATE
+          setting_size = 4;
+          std::memcpy(value, HostTimeZone().standard_date.data(), 4);
+          break;
         case 0x0005:  // XCONFIG_USER_TIME_ZONE_DLT_DATE
+          setting_size = 4;
+          std::memcpy(value, HostTimeZone().daylight_date.data(), 4);
+          break;
         case 0x0006:  // XCONFIG_USER_TIME_ZONE_STD_BIAS
+          setting_size = 4;
+          memory::store_and_swap<uint32_t>(value, 0);
+          break;
         case 0x0007:  // XCONFIG_USER_TIME_ZONE_DLT_BIAS
           setting_size = 4;
-          // TODO(benvanik): get this value.
-          memory::store_and_swap<uint32_t>(value, 0);
+          memory::store_and_swap<uint32_t>(value, uint32_t(HostTimeZone().daylight_bias));
           break;
         case 0x0009:  // XCONFIG_USER_LANGUAGE
           setting_size = 4;

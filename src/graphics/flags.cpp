@@ -140,8 +140,8 @@ REXCVAR_DEFINE_INT32(stacked_texture_layer_wrap, 0, "GPU",
                      "Stacked textures (2D arrays) of at least this many layers whose fetch "
                      "constant repeats on the layer axis wrap their layer coordinate (looping "
                      "animations stored as layers) instead of clamping it to the first and last "
-                     "layer; 0: never (the SDK's clamp). Vulkan only")
-    .range(0, 64)
+                     "layer; 0: legacy clamp; -1: console normalized repeat and mirror modes. Vulkan only")
+    .range(-1, 64)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(clamp_relative_float_constants, true, "GPU",

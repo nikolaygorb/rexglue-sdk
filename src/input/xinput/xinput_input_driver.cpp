@@ -242,10 +242,29 @@ X_RESULT XinputInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* v
   native_vibration.wRightMotorSpeed = vibration->right_motor_speed;
   auto xiss = (decltype(&XInputSetState))XInputSetState_;
   DWORD result = xiss(user_index, &native_vibration);
-  if (result == ERROR_DEVICE_NOT_CONNECTED) {
+  const uint32_t slot = uint32_t(1) << user_index;
+  if (result == ERROR_SUCCESS) {
+    if (native_vibration.wLeftMotorSpeed || native_vibration.wRightMotorSpeed) {
+      active_vibration_slots_ |= slot;
+    } else {
+      active_vibration_slots_ &= ~slot;
+    }
+  } else if (result == ERROR_DEVICE_NOT_CONNECTED) {
+    active_vibration_slots_ &= ~slot;
     set_skip(user_index);
   }
   return result;
+}
+
+void XinputInputDriver::StopVibrationForExit() {
+  auto xiss = (decltype(&XInputSetState))XInputSetState_;
+  XINPUT_VIBRATION stop{};
+  for (uint32_t slot = 0; xiss && slot < kXinputSlotCount; ++slot) {
+    if (active_vibration_slots_ & (uint32_t(1) << slot)) {
+      xiss(slot, &stop);
+    }
+  }
+  active_vibration_slots_ = 0;
 }
 
 X_RESULT XinputInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,

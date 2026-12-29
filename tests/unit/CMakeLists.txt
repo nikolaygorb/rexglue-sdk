@@ -128,6 +128,7 @@ add_executable(unit_tests
     input/mnk_focus_recovery_test.cpp
     input/split_screen_test.cpp
     input/deadzone_test.cpp
+    input/button_icons_test.cpp
     codegen/analysis_test.cpp
     codegen/millicode_copies_test.cpp
     codegen/fp_options_test.cpp
@@ -171,6 +172,7 @@ add_executable(unit_tests
     graphics/register_groups_test.cpp
     graphics/memexport_write_back_test.cpp
     graphics/texture_replacement_test.cpp
+    graphics/button_icons_test.cpp
     graphics/scaled_resolve_coverage_test.cpp
     graphics/half_pixel_offset_test.cpp
     graphics/fixed16_remap_test.cpp
@@ -229,6 +231,8 @@ target_sources(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/packet_disassembler.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/block_codec.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/button_icons.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/replacement.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/primitive_processor.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp

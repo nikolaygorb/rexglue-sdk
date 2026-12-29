@@ -1399,8 +1399,118 @@ std::unique_ptr<TextureCache::Texture> NativeTextureCache::CreateTexture(Texture
   return CreateNativeTexture(key, false, true);
 }
 
+bool NativeTextureCache::CanCreateReplacementTexture(TextureKey key) const {
+  // As VulkanTextureCache: the image's data goes in as it is, so the host
+  // format must be the one that data is in, not one the guest's is converted
+  // to (no such format on the device, or a size not in whole blocks).
+  VkFormat image_format;
+  switch (key.format) {
+    case xenos::TextureFormat::k_DXT1:
+      image_format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+      break;
+    case xenos::TextureFormat::k_DXT2_3:
+      image_format = VK_FORMAT_BC2_UNORM_BLOCK;
+      break;
+    case xenos::TextureFormat::k_DXT4_5:
+      image_format = VK_FORMAT_BC3_UNORM_BLOCK;
+      break;
+    case xenos::TextureFormat::k_DXN:
+      image_format = VK_FORMAT_BC5_UNORM_BLOCK;
+      break;
+    case xenos::TextureFormat::k_8_8_8_8:
+      image_format = VK_FORMAT_R8G8B8A8_UNORM;
+      break;
+    default:
+      return false;
+  }
+  return !key.signed_separate && GetHostFormatPair(key).format_unsigned.format == image_format;
+}
+
+bool NativeTextureCache::IsReplacementDecompressed(TextureKey key) const {
+  return !key.signed_separate &&
+         (key.format == xenos::TextureFormat::k_DXT1 ||
+          key.format == xenos::TextureFormat::k_DXT2_3 ||
+          key.format == xenos::TextureFormat::k_DXT4_5) &&
+         GetHostFormatPair(key).format_unsigned.format == VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+std::unique_ptr<TextureCache::Texture> NativeTextureCache::CreateReplacementTexture(
+    TextureKey key, const texture_replacement::Image& image) {
+  if (image.levels.empty() || image.data.empty() ||
+      image.levels.size() > texture_replacement::kMaxImageLevels) {
+    return nullptr;
+  }
+  // A staging buffer for this texture alone, gone with the submission: the
+  // levels one after another, each a whole number of blocks.
+  VkBufferCreateInfo buffer_info = {};
+  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  buffer_info.size = VkDeviceSize(image.data.size());
+  buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VmaAllocationCreateInfo allocation_info = {};
+  allocation_info.flags =
+      VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+  allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+  VmaAllocator allocator = vma_allocator_;
+  VkBuffer buffer;
+  VmaAllocation allocation;
+  VmaAllocationInfo allocated;
+  if (vmaCreateBuffer(allocator, &buffer_info, &allocation_info, &buffer, &allocation,
+                      &allocated) != VK_SUCCESS) {
+    REXGPU_ERROR("Native renderer: failed to create a {} KB buffer for a replacement texture",
+                 image.data.size() >> 10);
+    return nullptr;
+  }
+  std::unique_ptr<NativeTexture> texture;
+  if (allocated.pMappedData) {
+    std::memcpy(allocated.pMappedData, image.data.data(), image.data.size());
+    vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+    texture = CreateNativeTexture(key, false, true, &image);
+  }
+  if (!texture) {
+    vmaDestroyBuffer(allocator, buffer, allocation);
+    return nullptr;
+  }
+  // Where a load of the texture would be recorded, but the guest's memory
+  // isn't read.
+  const bool before_draws = CanLoadBeforeDraws(*texture);
+  CommandRecorder* command_buffer =
+      before_draws ? submitter_.BeginBeforeRenderPass(GpuKind::kTextureLoads)
+                   : submitter_.OpenOutsideRenderPass(RenderPassEnd::kTextureLoad);
+  if (!command_buffer) {
+    vmaDestroyBuffer(allocator, buffer, allocation);
+    return nullptr;
+  }
+  std::array<VkBufferImageCopy, texture_replacement::kMaxImageLevels> regions = {};
+  for (uint32_t i = 0; i < uint32_t(image.levels.size()); ++i) {
+    const texture_replacement::Image::Level& level = image.levels[i];
+    VkBufferImageCopy& region = regions[i];
+    region.bufferOffset = VkDeviceSize(level.offset);
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel = i;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = level.width;
+    region.imageExtent.height = level.height;
+    region.imageExtent.depth = 1;
+  }
+  // Every level is written, so InitializeTexture has nothing to do. The
+  // request moves it to the sampled layout, as after a load.
+  TransitionTexture(command_buffer, *texture, NativeTexture::Usage::kTransferDestination);
+  command_buffer->CmdVkCopyBufferToImage(buffer, texture->image(),
+                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         uint32_t(image.levels.size()), regions.data());
+  if (before_draws) {
+    submitter_.EndBeforeRenderPass();
+    submitter_.CountTextureLoadBeforeRenderPass();
+  }
+  submitter_.DestroyAfter(
+      [allocator, buffer, allocation]() { vmaDestroyBuffer(allocator, buffer, allocation); });
+  return texture;
+}
+
 std::unique_ptr<NativeTextureCache::NativeTexture> NativeTextureCache::CreateNativeTexture(
-    TextureKey key, bool image_2d, bool track_usage) {
+    TextureKey key, bool image_2d, bool track_usage,
+    const texture_replacement::Image* replacement) {
   VkFormat formats[2];
   GetTextureImageFormats(key, formats);
   if (formats[0] == VK_FORMAT_UNDEFINED) {
@@ -1419,10 +1529,10 @@ std::unique_ptr<NativeTextureCache::NativeTexture> NativeTextureCache::CreateNat
   }
   image_info.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
   image_info.format = formats[0];
-  image_info.extent.width = key.GetWidth();
-  image_info.extent.height = key.GetHeight();
+  image_info.extent.width = replacement ? replacement->width : key.GetWidth();
+  image_info.extent.height = replacement ? replacement->height : key.GetHeight();
   image_info.extent.depth = is_3d ? depth_or_array_size : 1;
-  image_info.mipLevels = key.mip_max_level + 1;
+  image_info.mipLevels = replacement ? uint32_t(replacement->levels.size()) : key.mip_max_level + 1;
   image_info.arrayLayers = is_3d ? 1 : depth_or_array_size;
   image_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -2635,9 +2745,10 @@ bool NativeTextureCache::GetActiveBoundTexture2D(uint32_t fetch_constant_index,
   }
   auto* texture = static_cast<NativeTexture*>(binding->texture);
   // The identity view is in the guest's red / blue order only when the image
-  // is (resolves are copied in swapped at 1x only, where this isn't used).
+  // is (resolves are copied in swapped at 1x only, where this isn't used). A
+  // replacement holds nothing the game rendered, and isn't of the key's size.
   if ((!metadata_only && texture->usage() != NativeTexture::Usage::kSampled) ||
-      (metadata_only && texture->is_replacement()) || texture->red_blue_swapped()) {
+      texture->is_replacement() || texture->red_blue_swapped()) {
     return false;
   }
   const HostFormatPair& host_format_pair = GetHostFormatPair(key);

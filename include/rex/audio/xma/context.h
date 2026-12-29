@@ -12,8 +12,11 @@
 #pragma once
 
 #include <array>
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <mutex>
+#include <span>
 
 #include <rex/kernel.h>
 #include <rex/memory.h>
@@ -37,6 +40,21 @@ struct AVFrame;
 struct AVPacket;
 
 namespace rex::audio {
+
+inline constexpr size_t kXmaPacketPadding = 64;
+
+// Bytes have already been copied from the bitstream at offset one. Encode the
+// header and clear the bytes the FFmpeg reader may touch past the packet.
+inline uint32_t FinishXmaPacket(std::span<uint8_t> storage, uint32_t frame_bits, uint32_t leading) {
+  if (!frame_bits || leading >= 8) return 0;
+  const uint64_t bits = uint64_t(frame_bits) + leading;
+  const uint64_t bytes = 1 + (bits + 7) / 8;
+  if (bytes + kXmaPacketPadding > storage.size()) return 0;
+  const uint32_t trailing = uint32_t((bytes - 1) * 8 - bits);
+  storage[0] = uint8_t((leading << 5) | (trailing << 2));
+  std::fill_n(storage.data() + bytes, kXmaPacketPadding, uint8_t(0));
+  return uint32_t(bytes);
+}
 
 // This is stored in guest space in big-endian order.
 // We load and swap the whole thing to splat here so that we can
@@ -122,6 +140,40 @@ struct XMA_CONTEXT_DATA {
   void Store(void* ptr) {
     memory::copy_and_swap(reinterpret_cast<uint32_t*>(ptr), reinterpret_cast<const uint32_t*>(this),
                           sizeof(XMA_CONTEXT_DATA) / 4);
+  }
+
+  // Update only the selected bits: the title and decoder may change different
+  // fields of the same aligned guest DWORD concurrently.
+  void StoreMaskedWord(void* ptr, size_t index, uint32_t mask) const {
+    uint32_t value;
+    std::memcpy(&value, reinterpret_cast<const uint8_t*>(this) + index * 4, sizeof(value));
+    auto* word = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ptr) + index * 4);
+    const uint32_t guest_mask = rex::byte_swap(mask);
+    const uint32_t guest_value = rex::byte_swap(value & mask);
+    if (reinterpret_cast<uintptr_t>(word) % std::atomic_ref<uint32_t>::required_alignment != 0) {
+      uint32_t old;
+      std::memcpy(&old, word, sizeof(old));
+      old = (old & ~guest_mask) | guest_value;
+      std::memcpy(word, &old, sizeof(old));
+      return;
+    }
+    std::atomic_ref<uint32_t> target(*word);
+    uint32_t old = target.load(std::memory_order_relaxed);
+    while (!target.compare_exchange_weak(old, (old & ~guest_mask) | guest_value,
+                                         std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+  }
+
+  void StoreDecoderFields(void* ptr, const XMA_CONTEXT_DATA& initial) const {
+    uint32_t mask0 = 0x000FF000u | 0xF8000000u;
+    if (initial.input_buffer_0_valid && !input_buffer_0_valid) mask0 |= 1u << 20;
+    if (initial.input_buffer_1_valid && !input_buffer_1_valid) mask0 |= 1u << 21;
+    StoreMaskedWord(ptr, 0, mask0);
+    if (initial.output_buffer_valid && !output_buffer_valid) {
+      StoreMaskedWord(ptr, 1, 1u << 31);
+    }
+    StoreMaskedWord(ptr, 2, 0x7FFFFFFFu);
+    StoreMaskedWord(ptr, 4, 1u << 31);
   }
 
   bool IsInputBufferValid(uint8_t buffer_index) const {
@@ -287,7 +339,7 @@ class XmaContext {
 
   memory::RingBuffer PrepareOutputRingBuffer(XMA_CONTEXT_DATA* data);
   int PrepareDecoder(int sample_rate, bool is_two_channel);
-  void PreparePacket(uint32_t frame_size, uint32_t frame_padding);
+  bool PreparePacket(uint32_t frame_size, uint32_t frame_padding);
   bool DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet, AVFrame* av_frame);
 
   void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
@@ -313,7 +365,8 @@ class XmaContext {
   // Packet data buffer (two packets worth for split frame handling)
   std::array<uint8_t, kBytesPerPacketData * 2> input_buffer_;
   // First byte contains bit offset information
-  std::array<uint8_t, 1 + 4096> xma_frame_;
+  // Keep the 64 bytes FFmpeg may read past the logical packet zeroed.
+  std::array<uint8_t, 1 + 4096 + kXmaPacketPadding> xma_frame_;
   // Conversion buffer for up to 2-channel frame
   std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
   // Freshly decoded block, before start-padding realignment

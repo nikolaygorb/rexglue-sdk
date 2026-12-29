@@ -121,6 +121,11 @@ void FallbackAudioDriver::Start() {
   };
   const auto wait = [](std::chrono::milliseconds delay) { std::this_thread::sleep_for(delay); };
   if (OpenOutputInOrder(make_order, try_open, wait)) {
+    try {
+      silent_thread_ = std::thread(&FallbackAudioDriver::WatchActiveOutput, this);
+    } catch (const std::system_error&) {
+      REXAPU_WARN("Audio device change monitoring could not start");
+    }
     return;
   }
   StartSilentOutput(first_error, true);
@@ -279,9 +284,58 @@ void FallbackAudioDriver::SilentOutputMain(bool reopen) {
         // The device's callback takes the queued frames from here on.
         REXAPU_WARN("audio output opened after {} s without sound",
                     std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count());
+        WatchActiveOutput();
         return;
       }
       next_reopen = Clock::now() + kOutputReopenInterval;
+    }
+    lock.lock();
+  }
+}
+
+void FallbackAudioDriver::WatchActiveOutput() {
+  rex::thread::set_current_thread_name("Audio Device Watch");
+  SDL_AudioDeviceID last_device = 0;
+  int last_device_channels = 0;
+  int last_device_frequency = 0;
+  uint8_t last_failed_width = 0;
+  std::unique_lock lock(silent_mutex_);
+  while (!silent_wake_.wait_for(lock, std::chrono::milliseconds(250), [this] { return silent_stop_; })) {
+    lock.unlock();
+    auto* stream = sdl_stream_;
+    const SDL_AudioDeviceID device = SDL_GetAudioStreamDevice(stream);
+    SDL_AudioSpec device_spec{};
+    if (device && SDL_GetAudioDeviceFormat(device, &device_spec, nullptr)) {
+      const auto physical = DefaultDeviceFormat();
+      const int output_channels = physical ? physical->channels : device_spec.channels;
+      const uint8_t channels = SubmittedChannels(REXCVAR_GET(audio_output_channels), output_channels);
+      const bool changed = device != last_device || output_channels != last_device_channels ||
+                           device_spec.freq != last_device_frequency;
+      if (changed) last_failed_width = 0;
+      if (channels != sdl_device_channels_ && channels != last_failed_width && SDL_LockAudioStream(stream)) {
+        SDL_AudioSpec source{};
+        source.freq = int(frame_frequency_);
+        source.format = SDL_AUDIO_F32LE;
+        source.channels = channels;
+        // SDL stores the input format with queued samples. Changing the source
+        // width while its callback is locked retains the queued old audio and
+        // lets the new mix take over without reopening the guest's driver.
+        if (ChangeSubmittedChannels(channels, sdl_device_channels_, [&](uint8_t) {
+              return SDL_SetAudioStreamFormat(stream, &source, nullptr);
+            })) {
+          gap_ramp_.Reset();
+          channel_meter_.Reset();
+          REXAPU_INFO("Audio endpoint changed: submitting {} channels", channels);
+        } else {
+          last_failed_width = channels;
+          REXAPU_WARN("Audio endpoint format change failed: {}", SDL_GetError());
+        }
+        SDL_UnlockAudioStream(stream);
+      }
+      if (changed) UpdateDeviceBufferFrames(device);
+      last_device = device;
+      last_device_channels = output_channels;
+      last_device_frequency = device_spec.freq;
     }
     lock.lock();
   }

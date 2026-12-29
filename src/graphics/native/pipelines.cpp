@@ -24,6 +24,7 @@
 
 #include <rex/cvar.h>
 #include <rex/graphics/native/submission.h>
+#include <rex/graphics/util/pipeline_wait.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/vulkan/glsl_compile.h>
 #include <rex/graphics/vulkan/pipeline_cache_file.h>
@@ -200,23 +201,42 @@ void Pipelines::WorkerMain() {
       job.entry->warmup_queued = false;
       ++jobs_running_;
     }
-    VkPipeline pipeline = CreatePipeline(job.key, job.render_pass_key);
-    job.entry->pipeline.store(pipeline, std::memory_order_relaxed);
-    {
-      std::lock_guard<std::mutex> lock(done_mutex_);
-      job.entry->done.store(true, std::memory_order_release);
-    }
-    done_cv_.notify_all();
-    if (job.warmup) {
-      warmup_end_.store(std::chrono::steady_clock::now(), std::memory_order_relaxed);
-      warmup_left_.fetch_sub(1, std::memory_order_release);
-    }
-    {
-      std::lock_guard<std::mutex> lock(jobs_mutex_);
-      --jobs_running_;
-    }
-    idle_cv_.notify_all();
+    RunJob(job);
   }
+}
+
+void Pipelines::RunJob(const Job& job) {
+  VkPipeline pipeline = CreatePipeline(job.key, job.render_pass_key);
+  job.entry->pipeline.store(pipeline, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(done_mutex_);
+    job.entry->done.store(true, std::memory_order_release);
+  }
+  done_cv_.notify_all();
+  if (job.warmup) {
+    warmup_end_.store(std::chrono::steady_clock::now(), std::memory_order_relaxed);
+    warmup_left_.fetch_sub(1, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    --jobs_running_;
+  }
+  idle_cv_.notify_all();
+}
+
+bool Pipelines::ClaimQueuedJob(Entry* entry) {
+  std::optional<Job> job;
+  {
+    std::lock_guard lock(jobs_mutex_);
+    job = TakeQueuedPipelineJob(jobs_, entry);
+    if (!job) job = TakeQueuedPipelineJob(warmup_jobs_, entry);
+    if (!job) job = TakeQueuedPipelineJob(variant_jobs_, entry);
+    if (!job) return false;  // Already being compiled, or finished.
+    entry->warmup_queued = false;
+    ++jobs_running_;
+  }
+  RunJob(*job);
+  return true;
 }
 
 void Pipelines::AwaitIdle() {
@@ -654,6 +674,10 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
     }
   }
   if (!entry->done.load(std::memory_order_acquire)) {
+    if (!variant_budget && (!allow_async || wait_ms == uint32_t(kPipelineWaitUntilCreated)) &&
+        ClaimQueuedJob(entry)) {
+      return entry->pipeline.load(std::memory_order_relaxed);
+    }
     if (!warmup) {
       PromoteWarmup(entry, variant_budget != nullptr);
     }

@@ -203,13 +203,6 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 
   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
 
-  static uint32_t sdl_submit_count = 0;
-  if (sdl_submit_count < 10) {
-    REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
-                 frames_queued_.size() + 1);
-    sdl_submit_count++;
-  }
-
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
     frames_queued_.push(output_frame);
@@ -260,9 +253,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     return;
   }
   // Snapshot once. A change mid-callback would split the frame across two mixes.
-  const StereoFold fold = GetStereoFold();
-  const SurroundMix mix = GetSurroundMix();
-  const float gain = GetOutputGain();
+  TryGetOutputMix(driver->output_mix_);
+  const auto [fold, mix, gain] = driver->output_mix_;
   const double fold_gain_db = std::clamp(REXCVAR_GET(audio_stereo_fold_gain_db), -12.0, 12.0);
   const float fold_gain = static_cast<float>(std::pow(10.0, fold_gain_db / 20.0));
   const bool meter_enabled = REXCVAR_GET(audio_channel_meter_log);
@@ -272,29 +264,41 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   }
   while (additional_amount > 0) {
     static uint32_t sdl_callback_count = 0;
-    std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-    if (driver->frames_queued_.empty()) {
+    float* buffer = nullptr;
+    uint32_t queued = 0;
+    {
+      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+      if (!driver->frames_queued_.empty()) {
+        buffer = driver->frames_queued_.front();
+        driver->frames_queued_.pop();
+        queued = static_cast<uint32_t>(driver->frames_queued_.size());
+      }
+    }
+    if (!buffer) {
       if (sdl_callback_count < 10) {
         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
         sdl_callback_count++;
       }
-      // Before the first frame the guest hasn't started; that is no gap.
-      if (driver->health_played_) {
-        AudioHealth::Get().AddSilentFrame(++driver->health_silent_run_);
-      }
-      driver->gap_ramp_.Silence(std::span(data, sample_count), driver->sdl_device_channels_,
+      const uint32_t frames = static_cast<uint32_t>(SilenceSampleFrames(
+          additional_amount, driver->sdl_device_channels_, channel_samples_));
+      const int silence_samples = int(frames * driver->sdl_device_channels_);
+      const int silence_bytes = silence_samples * int(sizeof(float));
+      if (!silence_bytes) break;
+      driver->gap_ramp_.Silence(std::span(data, silence_samples), driver->sdl_device_channels_,
                                 IsOutputMuted());
-      if (!SDL_PutAudioStreamData(stream, data, len)) {
+      if (!SDL_PutAudioStreamData(stream, data, silence_bytes)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
         break;
       }
-      additional_amount -= len;
+      if (driver->health_played_) {
+        driver->health_silent_run_samples_ += frames;
+        AudioHealth::Get().AddSilentSamples(frames, driver->health_silent_run_samples_);
+      }
+      additional_amount -= silence_bytes;
     } else {
-      auto buffer = driver->frames_queued_.front();
-      driver->frames_queued_.pop();
       driver->health_played_ = true;
-      driver->health_silent_run_ = 0;
-      AudioHealth::Get().AddQueuedFrame(static_cast<uint32_t>(driver->frames_queued_.size()));
+      driver->health_silent_run_samples_ = 0;
+      AudioHealth::Get().AddQueuedFrame(queued);
       const bool muted = IsOutputMuted();
       if (!muted || meter_enabled) {
         switch (driver->sdl_device_channels_) {
@@ -327,18 +331,18 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       if (muted)
         std::memset(data, 0, len);
       driver->gap_ramp_.Audio(std::span(data, sample_count), driver->sdl_device_channels_, muted);
-      if (!SDL_PutAudioStreamData(stream, data, len)) {
-        REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+      {
+        std::lock_guard guard(driver->frames_mutex_);
         driver->frames_unused_.push(buffer);
-        // The frame was discarded, so its queue slot is free even when SDL
-        // refused it. Losing this credit can eventually stall the mixer.
-        driver->semaphore_->Release(1, nullptr);
-        break;
       }
-      driver->frames_unused_.push(buffer);
-
+      // Conversion is done and the slot is free. Give the mixer its credit
+      // even if the device rejects this frame.
       auto ret = driver->semaphore_->Release(1, nullptr);
       assert_true(ret);
+      if (!SDL_PutAudioStreamData(stream, data, len)) {
+        REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+        break;
+      }
       additional_amount -= len;
     }
   }

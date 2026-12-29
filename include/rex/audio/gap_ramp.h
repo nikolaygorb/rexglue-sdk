@@ -21,19 +21,24 @@ class GapRamp {
     if (!Valid(samples, channels)) return;
     SetChannels(channels);
     if (muted) {
-      last_.fill(0.0f);
-      in_gap_ = false;
-      played_ = false;
+      Reset();
       return;
     }
     if (in_gap_ && played_) {
-      const size_t count = std::min(kRampSamples, samples.size() / channels);
+      origin_ = last_;
+      progress_ = 0;
+      fading_in_ = true;
+    }
+    if (fading_in_) {
+      const size_t count = std::min(kRampSamples - progress_, samples.size() / channels);
       for (size_t i = 0; i < count; ++i) {
-        const float gain = float(i + 1) / float(count);
+        const float gain = float(++progress_) / float(kRampSamples);
         for (size_t channel = 0; channel < channels; ++channel) {
-          samples[i * channels + channel] *= gain;
+          auto& sample = samples[i * channels + channel];
+          sample = gain * sample + (1.0f - gain) * origin_[channel];
         }
       }
+      fading_in_ = progress_ < kRampSamples;
     }
     for (size_t channel = 0; channel < channels; ++channel) {
       last_[channel] = samples[samples.size() - channels + channel];
@@ -46,18 +51,35 @@ class GapRamp {
     std::fill(samples.begin(), samples.end(), 0.0f);
     if (!Valid(samples, channels)) return;
     SetChannels(channels);
-    if (played_ && !in_gap_ && !muted) {
-      const size_t count = std::min(kRampSamples, samples.size() / channels);
+    if (muted) {
+      Reset();
+      return;
+    }
+    if (!in_gap_) {
+      origin_ = last_;
+      progress_ = 0;
+      fading_in_ = false;
+    }
+    if (played_) {
+      const size_t count = std::min(kRampSamples - progress_, samples.size() / channels);
       for (size_t i = 0; i < count; ++i) {
-        const float gain = 1.0f - float(i + 1) / float(count);
+        const float gain = 1.0f - float(++progress_) / float(kRampSamples);
         for (size_t channel = 0; channel < channels; ++channel) {
-          samples[i * channels + channel] = last_[channel] * gain;
+          samples[i * channels + channel] = origin_[channel] * gain;
         }
       }
     }
-    last_.fill(0.0f);
+    for (size_t channel = 0; channel < channels; ++channel) {
+      last_[channel] = samples[samples.size() - channels + channel];
+    }
     in_gap_ = true;
-    if (muted) played_ = false;
+  }
+
+  void Reset() {
+    last_.fill(0.0f);
+    origin_.fill(0.0f);
+    progress_ = 0;
+    played_ = in_gap_ = fading_in_ = false;
   }
 
  private:
@@ -67,15 +89,23 @@ class GapRamp {
   void SetChannels(size_t channels) {
     if (channels != channels_) {
       channels_ = channels;
-      played_ = in_gap_ = false;
-      last_.fill(0.0f);
+      Reset();
     }
   }
   std::array<float, 6> last_{};
+  std::array<float, 6> origin_{};
+  size_t progress_ = 0;
   size_t channels_ = 0;
   bool played_ = false;
   bool in_gap_ = false;
+  bool fading_in_ = false;
 };
+
+// SDL requests bytes, but silence must consist of whole interleaved samples.
+constexpr size_t SilenceSampleFrames(size_t bytes, size_t channels, size_t max_frames) {
+  const size_t stride = sizeof(float) * channels;
+  return stride ? std::min(max_frames, bytes / stride + (bytes % stride != 0)) : 0;
+}
 
 inline float AudioFrequencyRatio(double guest_scalar) {
   return std::isfinite(guest_scalar) && guest_scalar > 0.0

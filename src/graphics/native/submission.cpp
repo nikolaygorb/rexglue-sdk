@@ -19,6 +19,7 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/native/readback_completion.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
 #include <rex/ui/vulkan/instance.h>
@@ -1056,6 +1057,19 @@ bool Submitter::Await(uint64_t submission) {
 
 bool Submitter::AwaitAll() {
   return Await(current());
+}
+
+bool Submitter::AwaitRecorded(uint64_t submission) {
+  if (submission == current() && (!is_open() || !Submit())) {
+    return false;
+  }
+  // Await() may deliberately fall back to an older submission. A caller
+  // reading newly recorded copy data cannot use that fallback.
+  // The submission worker may signal an empty fence after a failed submit.
+  // That retires storage but does not make the requested copy data valid.
+  return submission < current() && Await(submission) &&
+         RecordedReadbackSucceeded(submission, completed(),
+                                   submission_failed_.load(std::memory_order_acquire));
 }
 
 bool Submitter::PrepareAsyncWait(uint64_t submission) {

@@ -10,11 +10,14 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #include <rex/dbg.h>
+#include <rex/input/button_icons.h>
 #include <rex/input/deadzone.h>
 #include <rex/input/device_assignment.h>
 #include <rex/input/flags.h>
@@ -69,6 +72,20 @@ void InputSystem::Shutdown() {
   devices_.clear();
   device_owners_.clear();
   drivers_.clear();
+}
+
+void InputSystem::StopVibrationForExit() {
+  exiting_.store(true, std::memory_order_release);
+  // A straggling guest can hold the input lock indefinitely during shutdown.
+  std::unique_lock lock(devices_mutex_, std::defer_lock);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+  while (!lock.try_lock()) {
+    if (std::chrono::steady_clock::now() >= deadline) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  for (auto& driver : drivers_) {
+    driver->StopVibrationForExit();
+  }
 }
 
 void InputSystem::AddDriver(std::unique_ptr<InputDriver> driver) {
@@ -373,6 +390,8 @@ X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_sta
 
   X_INPUT_STATE merged = {};
   bool any = false;
+  DeviceId icon_device_in_use = DeviceId::kInvalid;
+  DeviceId other_in_use = DeviceId::kInvalid;
   for (DeviceId id : ids) {
     auto* driver = DriverForDevice(id);
     if (!driver) {
@@ -385,6 +404,9 @@ X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_sta
       continue;
     }
     active_devices_.Observe(user_index, id, state.gamepad);
+    if (!IsNeutral(state.gamepad)) {
+      (id == icon_device_ ? icon_device_in_use : other_in_use) = id;
+    }
     if (!any) {
       merged = state;
       any = true;
@@ -398,6 +420,18 @@ X_RESULT InputSystem::GetStateLocked(uint32_t user_index, X_INPUT_STATE* out_sta
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
   UpdateConnectedUser(user_index, true);
+  // The button icons follow the first player's hands (one set for the screen),
+  // and stay with a device while it's in use: a held stick and a moving mouse
+  // would otherwise have the icons made again on every poll.
+  if (user_index == 0 && icon_device_in_use == DeviceId::kInvalid &&
+      other_in_use != DeviceId::kInvalid) {
+    icon_device_ = other_in_use;
+    if (const DeviceInfo* device = DeviceInfoFor(icon_device_)) {
+      NoteButtonIconDevice(device->synthetic     ? ButtonIconSet::kKeyboard
+                           : device->playstation ? ButtonIconSet::kPlayStation
+                                                 : ButtonIconSet::kOriginal);
+    }
+  }
   merged.gamepad.buttons = CancelOppositeDpadDirections(merged.gamepad.buttons);
   AdjustDeadzoneLevels(user_index, &merged.gamepad);
   if (static_cast<uint16_t>(merged.gamepad.buttons) != 0 && user_index < kMaxGuestUsers) {
@@ -483,8 +517,14 @@ X_INPUT_VIBRATION InputSystem::ModifyVibrationLevel(const X_INPUT_VIBRATION* vib
 }
 
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
+  if (exiting_.load(std::memory_order_acquire)) {
+    return X_ERROR_SUCCESS;
+  }
   SCOPE_profile_cpu_f("hid");
   std::lock_guard lock(devices_mutex_);
+  if (exiting_.load(std::memory_order_acquire)) {
+    return X_ERROR_SUCCESS;
+  }
   if (!assignment_ || !vibration) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }

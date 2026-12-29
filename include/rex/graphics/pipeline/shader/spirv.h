@@ -85,7 +85,9 @@ class SpirvShader : public Shader {
     // Populate in ascending fetch index order, as with size_words.
     void AddFetchParameters(uint32_t slot, const xenos::xe_gpu_texture_fetch_t& fetch) {
       fetch_parameters[std::popcount(fetch_parameter_slots)] = {
-          fetch.dword_0 & UINT32_C(0x00060000), fetch.dword_3 & UINT32_C(0x0007E000),
+          fetch.dword_0 & (fetch.stacked && fetch.dimension == xenos::DataDimension::k2DOrStacked
+                              ? UINT32_C(0x00070000) : UINT32_C(0x00060000)),
+          fetch.dword_3 & UINT32_C(0x0007E000),
           fetch.dword_4 & UINT32_C(0x003FF3FF), fetch.dword_5 & UINT32_C(0x00000603)};
       fetch_parameter_slots |= UINT32_C(1) << slot;
     }

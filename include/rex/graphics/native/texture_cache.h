@@ -5,8 +5,8 @@
  * @copyright   Copyright (c) 2026 ReXGlue fork contributors
  *              Ported from the SDK's VulkanTextureCache (Xenia, Copyright 2022 Ben Vanik, BSD
  *              license): its host format table, image creation, views, loading through the
- *              SDK's texture load shaders, bindings and samplers, without its resolution
- *              scaling, direct loads, replacement textures and resolve copies.
+ *              SDK's texture load shaders, bindings, samplers and replacement textures,
+ *              without its resolution scaling, direct loads and resolve copies.
  *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
@@ -256,6 +256,13 @@ class NativeTextureCache final : public TextureCache {
   uint32_t GetMaxHostTextureWidthHeight(xenos::DataDimension dimension) const override;
   uint32_t GetMaxHostTextureDepthOrArraySize(xenos::DataDimension dimension) const override;
   std::unique_ptr<Texture> CreateTexture(TextureKey key) override;
+  bool CanCreateReplacementTexture(TextureKey key) const override;
+  bool IsReplacementDecompressed(TextureKey key) const override;
+  // The image is uploaded like a texture load: before the open render pass
+  // where that's possible, so replacing a texture ends no pass that loading it
+  // wouldn't.
+  std::unique_ptr<Texture> CreateReplacementTexture(
+      TextureKey key, const texture_replacement::Image& image) override;
   bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                              bool load_mips) override;
   void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) override;
@@ -393,9 +400,10 @@ class NativeTextureCache final : public TextureCache {
   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
   void GetTextureImageFormats(TextureKey key, VkFormat (&formats)[2]) const;
   // The image of the key (a 2D one for a 3D key with image_2d: the 3D-as-2D
-  // copy).
-  std::unique_ptr<NativeTexture> CreateNativeTexture(TextureKey key, bool image_2d,
-                                                     bool track_usage);
+  // copy), of the size and with the levels of `replacement` if there is one.
+  std::unique_ptr<NativeTexture> CreateNativeTexture(
+      TextureKey key, bool image_2d, bool track_usage,
+      const texture_replacement::Image* replacement = nullptr);
   xenos::ClampMode NormalizeClampMode(xenos::ClampMode clamp_mode) const;
   // Barriers from the texture's usage to `usage` (always, two writes in a row
   // are ordered too). A texture sampled before any load wrote it (the load

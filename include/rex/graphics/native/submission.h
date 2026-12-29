@@ -247,6 +247,7 @@ class Submitter {
   // Waits until the submission has completed (submits the open one first if
   // it is that one).
   bool Await(uint64_t submission);
+  bool AwaitRecorded(uint64_t submission);
   bool AwaitAll();
   // Independent host wait for a submitted copy. The regular fence timeline
   // remains command-processor-owned and may recycle its fences concurrently.

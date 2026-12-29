@@ -204,7 +204,10 @@ u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_LOOP_DATA> loop_
   context.loop_subframe_end = loop_data->loop_subframe_end;
   context.loop_subframe_skip = loop_data->loop_subframe_skip;
 
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 0, 0x000FF000u);
+  context.StoreMaskedWord(context_ptr, 1, (3u << 12) | (7u << 17));
+  context.StoreMaskedWord(context_ptr, 3, 0x03FFFFFFu);
+  context.StoreMaskedWord(context_ptr, 4, 0x03FFFFFFu);
 
   return 0;
 }
@@ -217,7 +220,7 @@ u32 XMAGetInputBufferReadOffset_entry(mapped_void context_ptr) {
 u32 XMASetInputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_read_offset = value;
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 2, 0x03FFFFFFu);
 
   return 0;
 }
@@ -238,7 +241,8 @@ u32 XMASetInputBuffer0_entry(mapped_void context_ptr, mapped_void buffer, u32 pa
   context.input_buffer_0_ptr = buffer_physical_address;
   context.input_buffer_0_packet_count = packet_count;
 
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 5, UINT32_MAX);
+  context.StoreMaskedWord(context_ptr, 0, 0xFFFu);
 
   return 0;
 }
@@ -251,7 +255,7 @@ u32 XMAIsInputBuffer0Valid_entry(mapped_void context_ptr) {
 u32 XMASetInputBuffer0Valid_entry(mapped_void context_ptr) {
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_0_valid = 1;
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 0, 1u << 20);
 
   return 0;
 }
@@ -272,7 +276,8 @@ u32 XMASetInputBuffer1_entry(mapped_void context_ptr, mapped_void buffer, u32 pa
   context.input_buffer_1_ptr = buffer_physical_address;
   context.input_buffer_1_packet_count = packet_count;
 
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 6, UINT32_MAX);
+  context.StoreMaskedWord(context_ptr, 1, 0xFFFu);
 
   return 0;
 }
@@ -285,7 +290,7 @@ u32 XMAIsInputBuffer1Valid_entry(mapped_void context_ptr) {
 u32 XMASetInputBuffer1Valid_entry(mapped_void context_ptr) {
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_1_valid = 1;
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 0, 1u << 21);
 
   return 0;
 }
@@ -298,7 +303,7 @@ u32 XMAIsOutputBufferValid_entry(mapped_void context_ptr) {
 u32 XMASetOutputBufferValid_entry(mapped_void context_ptr) {
   XMA_CONTEXT_DATA context(context_ptr);
   context.output_buffer_valid = 1;
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 1, 1u << 31);
 
   return 0;
 }
@@ -311,7 +316,7 @@ u32 XMAGetOutputBufferReadOffset_entry(mapped_void context_ptr) {
 u32 XMASetOutputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
   XMA_CONTEXT_DATA context(context_ptr);
   context.output_buffer_read_offset = value;
-  context.Store(context_ptr);
+  context.StoreMaskedWord(context_ptr, 9, 0x1Fu);
 
   return 0;
 }

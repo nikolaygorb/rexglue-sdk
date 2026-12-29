@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <array>
 #include <span>
 #include <utility>
 #include <vector>
@@ -866,23 +867,34 @@ u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertabl
 u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_type,
                                    u32 wait_reason, u32 processor_mode, u32 alertable,
                                    mapped_u64 timeout_ptr, mapped_void wait_block_array_ptr) {
-  assert_true(wait_type <= 1);
+  if (!ValidWaitArguments(count, wait_type) || !objects_ptr) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
   DeliverKernelApcsAtShim();
 
-  std::vector<object_ref<XObject>> objects;
+  std::array<object_ref<XObject>, kMaximumWaitObjects> retained;
+  std::array<XObject*, kMaximumWaitObjects> objects;
   for (uint32_t n = 0; n < count; n++) {
-    auto object_ptr = REX_KERNEL_MEMORY()->TranslateVirtual(objects_ptr[n]);
+    const uint32_t object_address = objects_ptr[n];
+    if (!object_address) {
+      return X_STATUS_INVALID_PARAMETER;
+    }
+    auto object_ptr = REX_KERNEL_MEMORY()->TranslateVirtual(object_address);
     auto object_ref = XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), object_ptr);
     if (!object_ref) {
       return X_STATUS_INVALID_PARAMETER;
     }
 
-    objects.push_back(std::move(object_ref));
+    objects[n] = object_ref.get();
+    retained[n] = std::move(object_ref);
+  }
+  if (WaitAllNamesAnObjectTwice(wait_type, std::span<const object_ref<XObject>>(retained.data(), count))) {
+    return X_STATUS_INVALID_PARAMETER_MIX;
   }
 
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
   X_STATUS result = XObject::WaitMultiple(
-      uint32_t(objects.size()), reinterpret_cast<XObject**>(objects.data()), wait_type, wait_reason,
+      count, objects.data(), wait_type, wait_reason,
       processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
   if (alertable && result == X_STATUS_USER_APC) {
     XThread::GetCurrentThread()->DeliverAPCs();
@@ -893,28 +905,28 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
 uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, rex::be<uint32_t>* handles,
                                       uint32_t wait_type, uint32_t wait_mode, uint32_t alertable,
                                       uint64_t* timeout_ptr) {
-  assert_true(wait_type <= 1);
-  DeliverKernelApcsAtShim();
-
-  if (count > kMaximumWaitObjects) {
+  if (!ValidWaitArguments(count, wait_type) || !handles) {
     return X_STATUS_INVALID_PARAMETER;
   }
-  std::vector<object_ref<XObject>> objects;
+  DeliverKernelApcsAtShim();
+  std::array<object_ref<XObject>, kMaximumWaitObjects> retained;
+  std::array<XObject*, kMaximumWaitObjects> objects;
   for (uint32_t n = 0; n < count; n++) {
     uint32_t object_handle = handles[n];
     auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(object_handle);
     if (!object) {
       return X_STATUS_INVALID_PARAMETER;
     }
-    objects.push_back(std::move(object));
+    objects[n] = object.get();
+    retained[n] = std::move(object);
   }
   // A wait for all can't name an object twice, by any handle (the host
   // refuses such a wait too, with no status the title expects).
-  if (WaitAllNamesAnObjectTwice(wait_type, std::span<const object_ref<XObject>>(objects))) {
+  if (WaitAllNamesAnObjectTwice(wait_type, std::span<const object_ref<XObject>>(retained.data(), count))) {
     return X_STATUS_INVALID_PARAMETER_MIX;
   }
 
-  auto result = XObject::WaitMultiple(count, reinterpret_cast<XObject**>(objects.data()), wait_type,
+  auto result = XObject::WaitMultiple(count, objects.data(), wait_type,
                                       6, wait_mode, alertable, timeout_ptr);
   if (alertable && result == X_STATUS_USER_APC) {
     XThread::GetCurrentThread()->DeliverAPCs();

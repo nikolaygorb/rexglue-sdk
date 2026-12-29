@@ -2432,6 +2432,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   }
   memexport_full_readback_mapping_ = nullptr;
   memexport_full_readback_size_ = 0;
+  memexport_full_readback_submission_ = 0;
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
                                          memexport_full_readback_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
@@ -4841,7 +4842,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
             pipeline = pipeline_state->pipeline.load(std::memory_order_acquire);
             return pipeline != VK_NULL_HANDLE || !creation_pending;
           },
-          PipelineWaitBudgetMs(memexport_used_vertex || memexport_used_pixel ||
+          PipelineWaitBudgetMs(!REXCVAR_GET(async_shader_compilation) || memexport_used_vertex || memexport_used_pixel ||
                                    draw_util::IsAsyncPipelineWaitNeededForDraw(regs),
                                REXCVAR_GET(async_pipeline_wait_ms)));
     }
@@ -5342,8 +5343,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   return true;
 }
 
-bool VulkanCommandProcessor::RequestMemexportFullReadbackBuffer(uint32_t size) {
+bool VulkanCommandProcessor::RequestMemexportFullReadbackBuffer(uint32_t size, bool preserve_snapshot) {
   size = AlignReadbackBufferSize(size);
+  if (preserve_snapshot) {
+    // The current draw's snapshot occupies the first half of this buffer.
+    return memexport_full_readback_buffer_ != VK_NULL_HANDLE && size <= memexport_full_readback_size_;
+  }
+  if (memexport_full_readback_submission_ > GetCompletedSubmission() &&
+      (!AwaitAllQueueOperationsCompletion() ||
+       memexport_full_readback_submission_ > GetCompletedSubmission())) {
+    return false;
+  }
+  memexport_full_readback_submission_ = 0;
   if (memexport_full_readback_buffer_ != VK_NULL_HANDLE && size <= memexport_full_readback_size_) {
     return true;
   }
@@ -5428,6 +5439,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportSnapshot() {
                                              memexport_full_readback_buffer_, 1, &readback_region);
     readback_offset += memexport_range.size_bytes;
   }
+  memexport_full_readback_submission_ = GetCurrentSubmission();
   return true;
 }
 
@@ -5438,7 +5450,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
   }
 
   const uint32_t result_offset = snapshot_taken ? total_size : 0;
-  if (!RequestMemexportFullReadbackBuffer(result_offset + total_size)) {
+  if (!RequestMemexportFullReadbackBuffer(result_offset + total_size, snapshot_taken)) {
     return true;
   }
   const VkBuffer readback_buffer = memexport_full_readback_buffer_;
@@ -5460,10 +5472,13 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
 
-  if (!AwaitAllQueueOperationsCompletion()) {
+  memexport_full_readback_submission_ = GetCurrentSubmission();
+  if (!AwaitAllQueueOperationsCompletion() ||
+      memexport_full_readback_submission_ > GetCompletedSubmission()) {
     REXGPU_ERROR("Failed to await completion of Vulkan memexport readback");
     return true;
   }
+  memexport_full_readback_submission_ = 0;
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   VkMappedMemoryRange readback_memory_range = {};
@@ -5471,8 +5486,10 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
   readback_memory_range.memory = memexport_full_readback_memory_;
   readback_memory_range.offset = 0;
   readback_memory_range.size = VK_WHOLE_SIZE;
-  vulkan_device->functions().vkInvalidateMappedMemoryRanges(vulkan_device->device(), 1,
-                                                            &readback_memory_range);
+  if (vulkan_device->functions().vkInvalidateMappedMemoryRanges(vulkan_device->device(), 1,
+                                                               &readback_memory_range) != VK_SUCCESS) {
+    return true;
+  }
 
   const uint8_t* mapping = static_cast<const uint8_t*>(memexport_full_readback_mapping_);
   ReadMemexportRanges(mapping + result_offset, snapshot_taken ? mapping : nullptr);
@@ -8360,8 +8377,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   // Texture signedness / gamma, and the stacked ones wrapping their layers.
   uint32_t textures_resolution_scaled = 0;
   uint32_t textures_stacked_layer_wrap = 0;
-  const uint32_t stacked_layer_wrap_min_layers =
-      uint32_t(std::max(REXCVAR_GET(stacked_texture_layer_wrap), int32_t(0)));
+  const int32_t stacked_layer_wrap_min_layers = REXCVAR_GET(stacked_texture_layer_wrap);
   {
     uint32_t textures_remaining = used_texture_mask;
     uint32_t texture_index;
@@ -8383,7 +8399,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
           uint32_t(texture_cache_->IsActiveTextureResolutionScaled(texture_index)) << texture_index;
       if (stacked_layer_wrap_min_layers) {
         textures_stacked_layer_wrap |=
-            uint32_t(texture_util::IsStackedLayerWrapped(regs.GetTextureFetch(texture_index),
+            uint32_t(texture_util::IsStackedLayerClampEnabled(regs.GetTextureFetch(texture_index),
                                                          stacked_layer_wrap_min_layers))
             << texture_index;
       }

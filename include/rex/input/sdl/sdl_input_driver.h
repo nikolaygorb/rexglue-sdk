@@ -45,6 +45,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
                                  X_INPUT_CAPABILITIES* out_caps) override;
   X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override;
+  void StopVibrationForExit() override;
   X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags,
                               X_INPUT_KEYSTROKE* out_keystroke) override;
   void OnWindowAvailable(rex::ui::Window* window) override;
@@ -135,6 +136,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   std::mutex hid_mutex_;
   std::condition_variable hid_cv_;
   bool hid_worker_stop_ = false;
+  bool hid_exit_requested_ = false;
+  bool hid_exit_done_ = false;
   std::vector<SDL_JoystickID> hid_open_queue_;
   std::unordered_map<SDL_JoystickID, RumbleRequest> hid_rumble_;  // Latest of each pad.
   std::vector<SDL_Gamepad*> hid_close_queue_;

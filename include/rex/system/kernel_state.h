@@ -1,4 +1,6 @@
 #pragma once
+
+#include <rex/system/overlapped_requests.h>
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -319,6 +321,8 @@ class KernelState {
   }
 
   void CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result);
+  std::optional<OverlappedRequests::Id> CancelOverlapped(uint32_t overlapped_ptr);
+  bool IsOverlappedRunning(uint32_t overlapped_ptr, OverlappedRequests::Id id);
   uint32_t AllocWorkspace(uint32_t size, bool zero = true);
   // Returns true for any address inside the workspace, including a stale block.
   bool FreeWorkspace(uint32_t address);
@@ -436,6 +440,12 @@ class KernelState {
   // Must be guarded by the global critical region.
   util::NativeList dpc_list_;
   std::mutex dispatch_mutex_;
+  // Called under global_critical_region_. The returned APC enqueue must run
+  // after releasing that region, as it takes the guest thread's APC lock.
+  std::function<void()> PublishOverlapped(uint32_t overlapped_ptr, X_RESULT result,
+                                         uint32_t extended_error, uint32_t length,
+                                         X_HANDLE thread_handle);
+  OverlappedRequests overlapped_requests_;
   std::unique_ptr<xam::WorkspaceHeap> workspace_;
   std::condition_variable dispatch_cond_;
   std::list<std::function<void()>> dispatch_queue_;

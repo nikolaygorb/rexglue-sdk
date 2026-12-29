@@ -14,6 +14,21 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/graphics/util/pipeline_wait.h>
+#include <deque>
+
+TEST_CASE("A mandatory draw claims one queued pipeline without draining unrelated work", "[graphics][pipeline_wait]") {
+  struct Job { const int* entry; bool warmup; };
+  int first = 0, wanted = 0, last = 0;
+  std::deque<Job> queue{{&first, false}, {&wanted, true}, {&last, false}};
+  auto job = rex::graphics::TakeQueuedPipelineJob(queue, &wanted);
+  REQUIRE(job);
+  CHECK(job->entry == &wanted);
+  CHECK(job->warmup);
+  CHECK(queue.size() == 2);
+  CHECK(queue.front().entry == &first);
+  CHECK(queue.back().entry == &last);
+  CHECK_FALSE(rex::graphics::TakeQueuedPipelineJob(queue, &wanted));
+}
 
 using rex::graphics::WaitForPipelineCreation;
 

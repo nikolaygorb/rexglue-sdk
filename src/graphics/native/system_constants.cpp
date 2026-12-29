@@ -177,15 +177,14 @@ void FillSystemConstants(const RegisterFile& regs, const SystemConstantsInput& i
   }
   if (input.texture_cache) {
     // Stacked textures wrapping their layers (stacked_texture_layer_wrap).
-    const uint32_t stacked_layer_wrap_min_layers =
-        uint32_t(std::max(REXCVAR_GET(stacked_texture_layer_wrap), int32_t(0)));
+    const int32_t stacked_layer_wrap_min_layers = REXCVAR_GET(stacked_texture_layer_wrap);
     uint32_t textures_remaining = input.used_texture_mask;
     uint32_t texture_index;
     while (rex::bit_scan_forward(textures_remaining, &texture_index)) {
       textures_remaining &= ~(uint32_t(1) << texture_index);
       if (stacked_layer_wrap_min_layers) {
         out.textures_stacked_layer_wrap |=
-            uint32_t(texture_util::IsStackedLayerWrapped(regs.GetTextureFetch(texture_index),
+            uint32_t(texture_util::IsStackedLayerClampEnabled(regs.GetTextureFetch(texture_index),
                                                          stacked_layer_wrap_min_layers))
             << texture_index;
       }

@@ -2,6 +2,7 @@
 # Input system and drivers for Xbox 360 controller emulation
 
 add_library(rexinput OBJECT
+    button_icons.cpp
     input_system.cpp
     device_assignment.cpp
     state_merge.cpp

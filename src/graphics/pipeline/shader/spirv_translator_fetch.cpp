@@ -738,6 +738,20 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                 builder_->makeUintConstant(17), builder_->makeUintConstant(2)),
           builder_->makeUintConstant(3));
     };
+    auto load_stacked_clamp_mode = [&]() -> spv::Id {
+      return builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, load_fetch_constant_word(0),
+                                  builder_->makeUintConstant(16), builder_->makeUintConstant(3));
+    };
+    auto load_stacked_repeat_enabled = [&]() -> spv::Id {
+      if (fetch_parameters) {
+        return (fetch_parameters->clamp & UINT32_C(0x70000)) == 0
+                   ? LoadStackedLayerWrap(fetch_constant_index)
+                   : builder_->makeBoolConstant(false);
+      }
+      return builder_->createBinOp(
+          spv::OpLogicalAnd, type_bool_, LoadStackedLayerWrap(fetch_constant_index),
+          builder_->createBinOp(spv::OpIEqual, type_bool_, load_stacked_clamp_mode(), const_uint_0_));
+    };
     xenos::FetchOpDimension coordinate_dimension =
         instr.dimension == xenos::FetchOpDimension::k1D && instr.operands[0].component_count > 1
             ? xenos::FetchOpDimension::k2D
@@ -1490,6 +1504,47 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             z_stacked =
                 builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, z_stacked, z_offset);
           }
+          // A known clamped draw or non-mirroring fetch needs no reflection code.
+          const bool mirror_possible =
+              !(is_pixel_shader() && texture_formats.draw_state_known &&
+                !(texture_formats.draw_stacked_layer_wrap & fetch_mask)) &&
+              (!fetch_parameters || (fetch_parameters->clamp & UINT32_C(0x10000)));
+          if (mirror_possible) {
+            const spv::Id clamp_mode = load_stacked_clamp_mode();
+            const spv::Id mirror_enabled = builder_->createBinOp(
+                spv::OpLogicalAnd, type_bool_, LoadStackedLayerWrap(fetch_constant_index),
+                builder_->createBinOp(
+                    spv::OpINotEqual, type_bool_,
+                    builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, clamp_mode,
+                                          builder_->makeUintConstant(1)),
+                    const_uint_0_));
+            // Mirror-repeat has a period of two stack depths. The other mirror
+            // modes reflect once, then use the existing edge or border clamp.
+            SpirvBuilder::IfBuilder mirror(mirror_enabled, spv::SelectionControlDontFlattenMask,
+                                          *builder_);
+            const spv::Id period = builder_->createNoContractionBinOp(
+                spv::OpFAdd, type_float_, z_size, z_size);
+            const spv::Id phase = builder_->createNoContractionBinOp(
+                spv::OpFSub, type_float_, z_stacked,
+                builder_->createNoContractionBinOp(
+                    spv::OpFMul, type_float_, period,
+                    builder_->createUnaryBuiltinCall(
+                        type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
+                        builder_->createNoContractionBinOp(spv::OpFDiv, type_float_, z_stacked,
+                                                           period))));
+            const spv::Id mirrored_repeat = builder_->createBinBuiltinCall(
+                type_float_, ext_inst_glsl_std_450_, GLSLstd450FMin, phase,
+                builder_->createNoContractionBinOp(spv::OpFSub, type_float_, period, phase));
+            const spv::Id mirror_once = builder_->createUnaryBuiltinCall(
+                type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs, z_stacked);
+            const spv::Id reflected = builder_->createTriOp(
+                spv::OpSelect, type_float_,
+                builder_->createBinOp(spv::OpIEqual, type_bool_, clamp_mode,
+                                      builder_->makeUintConstant(1)),
+                mirrored_repeat, mirror_once);
+            mirror.makeEndIf();
+            z_stacked = mirror.createMergePhi(reflected, z_stacked);
+          }
           // Clamp to the centers of the first and the last layer (as in DXBC) so
           // an Inf or NaN coordinate does not select an undefined array layer,
           // and a linear filter, which subtracts 0.5, reads only the last layer
@@ -1523,10 +1578,10 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, z_size,
                                                  const_float_1_));
           z_stacked = builder_->createTriOp(spv::OpSelect, type_float_,
-                                            LoadStackedLayerWrap(fetch_constant_index), z_wrapped,
-                                            z_clamped);
+                                            load_stacked_repeat_enabled(), z_wrapped, z_clamped);
           z_stacked = builder_->createTriOp(spv::OpSelect, type_float_,
                                             load_stacked_layer_uses_border(), z_border, z_stacked);
+          const spv::Id stacked_predecessor = builder_->getBuildPoint()->getId();
           builder_->createBranch(&block_dimension_merge);
           // Select one of the two.
           builder_->setBuildPoint(&block_dimension_merge);
@@ -1537,7 +1592,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             z_phi_op->addIdOperand(
                 (block_dimension_3d ? *block_dimension_3d : block_dimension_head).getId());
             z_phi_op->addIdOperand(z_stacked);
-            z_phi_op->addIdOperand(block_dimension_stacked.getId());
+            z_phi_op->addIdOperand(stacked_predecessor);
             z_coordinate_ref = z_phi_op->getResultId();
             builder_->getBuildPoint()->addInstruction(std::move(z_phi_op));
           }
@@ -2196,7 +2251,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             // the one after the last the first.
             spv::Id layer_wrap = spv::NoResult;
             if (!instr.attributes.unnormalized_coordinates && size[2] != spv::NoResult) {
-              layer_wrap = LoadStackedLayerWrap(fetch_constant_index);
+              layer_wrap = load_stacked_repeat_enabled();
             }
             // Linear filtering may be needed either based on a dynamic
             // condition (the filtering mode is taken from the fetch constant,

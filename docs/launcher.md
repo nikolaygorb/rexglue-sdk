@@ -205,6 +205,8 @@ The Display page's Aspect ratio row (`display_aspect`: Original, Match the scree
 same way: only a title whose camera and HUD follow `rex/ui/display_aspect.h` lists it in `[common] enable`. Match
 the screen draws for the Resolution row's shape (the monitor or window with Default). There is no row for
 `present_letterbox`: the picture keeps its shape, and stretching only distorts it.
+The Controls page's Button icons row (`button_icons`: Xbox, PlayStation, Keyboard, Auto) is disabled too: a title that
+ships a `button_icons.toml` (docs/texture-replacement.md) lists it in `[common] enable`.
 Upscaler is Off / FSR 3 / FSR 4 / XeSS / DLSS, Frame generation Off / FSR 3 / FSR 4 / DLSS (short labels keep
 the rows segmented; the vendors are in the help): FSR 4 is offered where
 the GPU has it, and the game itself falls back to FSR 3 when FSR 4 is unavailable or fails (the status line then says

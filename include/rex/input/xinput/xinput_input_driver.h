@@ -32,6 +32,7 @@ class XinputInputDriver final : public InputDriver {
   X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
                                  X_INPUT_CAPABILITIES* out_caps) override;
   X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override;
+  void StopVibrationForExit() override;
   X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags,
                               X_INPUT_KEYSTROKE* out_keystroke) override;
 
@@ -43,6 +44,7 @@ class XinputInputDriver final : public InputDriver {
   void* XInputGetKeystroke_;
   void* XInputSetState_;
   void* XInputEnable_;
+  uint32_t active_vibration_slots_ = 0;
 };
 
 }  // namespace rex::input::xinput

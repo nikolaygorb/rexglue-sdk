@@ -104,33 +104,39 @@ void ResolveReadback::DestroyBuffer() {
   util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, buffer_);
   util::DestroyAndNullHandle(dfn.vkFreeMemory, device, memory_);
   size_ = 0;
+  buffer_written_submission_ = 0;
 }
 
 bool ResolveReadback::EnsureBuffer(VkDeviceSize size) {
   if (buffer_ != VK_NULL_HANDLE && size_ >= size) {
     return true;
   }
-  // The last ReadNow waited for its copies: nothing in flight uses it.
-  DestroyBuffer();
-  // Grown in steps of 1 MB, not one resolve at a time.
+  // The caller has settled the last copy. Allocate first so a failure leaves
+  // the existing smaller buffer usable.
   VkDeviceSize new_size = rex::align(size, VkDeviceSize(1) << 20);
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  VkBuffer new_buffer = VK_NULL_HANDLE;
+  VkDeviceMemory new_memory = VK_NULL_HANDLE;
+  void* new_mapping = nullptr;
   if (!util::CreateDedicatedAllocationBuffer(vulkan_device, new_size,
                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                             util::MemoryPurpose::kReadback, buffer_, memory_)) {
+                                             util::MemoryPurpose::kReadback, new_buffer, new_memory)) {
     REXGPU_ERROR("Native renderer: failed to create a {} MB resolve readback buffer",
                  new_size >> 20);
-    buffer_ = VK_NULL_HANDLE;
-    memory_ = VK_NULL_HANDLE;
     return false;
   }
-  if (vulkan_device->functions().vkMapMemory(vulkan_device->device(), memory_, 0, VK_WHOLE_SIZE,
-                                             0, &mapping_) != VK_SUCCESS) {
+  const auto& dfn = vulkan_device->functions();
+  const auto device = vulkan_device->device();
+  if (dfn.vkMapMemory(device, new_memory, 0, VK_WHOLE_SIZE, 0, &new_mapping) != VK_SUCCESS) {
     REXGPU_ERROR("Native renderer: failed to map the resolve readback buffer");
-    mapping_ = nullptr;
-    DestroyBuffer();
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    dfn.vkFreeMemory(device, new_memory, nullptr);
     return false;
   }
+  DestroyBuffer();
+  buffer_ = new_buffer;
+  memory_ = new_memory;
+  mapping_ = new_mapping;
   size_ = new_size;
   return true;
 }
@@ -154,7 +160,10 @@ void ResolveReadback::ReadNow(const std::pair<uint32_t, uint32_t>* ranges, size_
     offsets_[i] = total;
     total += rex::align(VkDeviceSize(length), kRangeAlignment);
   }
-  if (!total || !EnsureBuffer(total)) {
+  if (!total || !AwaitReadbackWrite(buffer_written_submission_,
+                                   [this] { return submitter_->completed(); },
+                                   [this](uint64_t id) { return submitter_->AwaitRecorded(id); }) ||
+      !EnsureBuffer(total)) {
     return;
   }
 
@@ -187,15 +196,19 @@ void ResolveReadback::ReadNow(const std::pair<uint32_t, uint32_t>* ranges, size_
   command_buffer->CmdVkPipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                                        0, 1, &barrier, 0, nullptr, 0, nullptr);
   // Submitted and waited for here.
-  if (!submitter_->Await(submitter_->current())) {
+  buffer_written_submission_ = submitter_->current();
+  if (!submitter_->AwaitRecorded(buffer_written_submission_)) {
     return;
   }
+  buffer_written_submission_ = 0;
   VkMappedMemoryRange memory_range = {};
   memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
   memory_range.memory = memory_;
   memory_range.offset = 0;
   memory_range.size = VK_WHOLE_SIZE;
-  dfn.vkInvalidateMappedMemoryRanges(device, 1, &memory_range);
+  if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &memory_range) != VK_SUCCESS) {
+    return;
+  }
   const uint8_t* mapping = static_cast<const uint8_t*>(mapping_);
   for (size_t i = 0; i < count; ++i) {
     if (offsets_[i] != UINT64_MAX) {

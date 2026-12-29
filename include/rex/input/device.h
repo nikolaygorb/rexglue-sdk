@@ -29,6 +29,7 @@ struct DeviceInfo {
   std::string guid;
   uint8_t subtype = 0x01;  // XINPUT_DEVSUBTYPE_*
   bool synthetic = false;  // keyboard/mouse emulation or the NOP stand-in
+  bool playstation = false;  // a pad with PlayStation's buttons (button_icons "auto")
 };
 
 }  // namespace rex::input

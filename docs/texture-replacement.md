@@ -96,6 +96,44 @@ texture_replacement_path = "D:/packs/my_game"
 
 Restart the game: the pack is read once at startup. The log says how many textures the pack has. A broken file is skipped with one log line, and the original texture is used.
 
+## Button icons
+
+A title can show PlayStation symbols or the player's keys instead of Xbox buttons without shipping any picture. It ships a table, `button_icons.toml`, that says which textures hold button icons and where each icon is. The SDK draws the symbols into a copy of the game's own texture, at a higher resolution, and uses it like a pack's image. The rest of the texture stays as it is.
+
+1. Dump the textures (above) while the game shows its prompts and menus, and find the ones with buttons: single icons, or a page of a font with all of them.
+2. Write a `[[sheet]]` for each, with the key, size and format from the dump's `index.tsv` and the rectangle of every icon in the original's pixels:
+
+```toml
+[[sheet]]
+key = "0a3f9c51d2e47b18"
+size = [256, 256]
+format = 20
+cells = [
+  { button = "a", rect = [0, 0, 26, 26] },   # x, y, width, height
+  { button = "left_trigger", rect = [26, 0, 40, 26] },
+]
+```
+
+3. Put the table in the folder of the title's settings file (the `config_path` the title gives in `OnConfigurePaths`, usually `settings/`; beside the executable if it gives none). It is read once at startup.
+4. Start the game with `button_icons = "playstation"` or `"keyboard"`. The log says where the table is and how many textures it has, or what is wrong with it. With `texture_replacement_log = true` it names every texture made.
+5. List `button_icons` in `[common] enable` of the title's `launcher.toml` to show the setting.
+
+| Button names | |
+|---|---|
+| Buttons | `a`, `b`, `x`, `y`, `start`, `back`, `guide`, `left_shoulder`, `right_shoulder`, `left_trigger`, `right_trigger`, `lstick_press`, `rstick_press` |
+| One direction | `dpad_up`, `dpad_down`, `dpad_left`, `dpad_right`, and the same for `lstick_` and `rstick_` |
+| Groups | `dpad`, `lstick`, `rstick` as a whole; `dpad_x`, `lstick_x`, `rstick_x` for left and right; `dpad_y`, `lstick_y`, `rstick_y` for up and down |
+
+| Optional line of a sheet | Default | Use |
+|---|---|---|
+| `scale` | 2 | How much larger the made texture is, 1 to 8. A game that samples it without mip levels shimmers if this is far above the screen's scale. |
+| `ink` | none | One color for outlines without a dark plate: for a font page the game tints, usually `"#FFFFFF"`. |
+| `background` | transparent | What a cell is filled with before the symbol is drawn: `"#RRGGBB"` or `"#RRGGBBAA"`, for icons on a plate of their own. |
+
+DXT1, DXT3, DXT5 and 32-bit textures can be in a table. A picture of the whole pad can be in a table too: a cell for each of its buttons, `ink` in the color of its lines and a higher `scale` for small letters. Give a cell the free space beside its button, so that names like Space fit. Cells are drawn in order. A combination such as Shift+Up shows all its keys; a group whose keys share a modifier shows it once, above them. A button with no key bound keeps the game's icon. A texture that is in a table and in a pack gets the table's icons. Words in the game's text ("press the left bumper") and buttons in movies or 3D models are not textures of icons and stay.
+
+A title that draws prompts itself can ask `rex/input/button_icons.h` for the current set and keys.
+
 ## Settings
 
 | Setting | Default | Use |
@@ -107,6 +145,7 @@ Restart the game: the pack is read once at startup. The log says how many textur
 | `texture_replacement_memory_limit` | 4096 (MB) | Most GPU memory the replaced textures may use at once. A texture over the limit is drawn from the game's data. A 2x pack uses about 4 times the memory of the originals, 4x about 16 times. 0 = no limit. |
 | `texture_replacement_log` | `false` | Logs every texture that could be replaced and what happened to it. For making packs, not for play. |
 | `texture_replacement_dump_path` | empty (off) | Writes textures to this folder as a pack. Read once at startup. |
+| `button_icons` | `auto` | Which button icons a title with a table shows: `original`, `playstation`, `keyboard` or `auto` (the device used last; the game's own icons until one is used). |
 
 ## Pack format
 

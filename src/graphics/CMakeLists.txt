@@ -36,6 +36,8 @@ set(REXGPU_XENOS_SOURCES
     primitive_processor.cpp
     pipeline/render_target/cache.cpp
     shared_memory.cpp
+    pipeline/texture/block_codec.cpp
+    pipeline/texture/button_icons.cpp
     pipeline/texture/cache.cpp
     pipeline/texture/replacement.cpp
     pipeline/shader/interpreter.cpp

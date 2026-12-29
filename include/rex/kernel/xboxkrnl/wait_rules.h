@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <type_traits>
 
@@ -23,6 +24,24 @@ inline constexpr uint32_t kMaximumWaitObjects = 64;
 
 // KWAIT_TYPE.
 inline constexpr uint32_t kWaitAll = 0;
+
+inline constexpr uint32_t kMaximumFiniteWaitMillis = std::numeric_limits<uint32_t>::max() - 1;
+
+constexpr bool ValidWaitArguments(uint32_t count, uint32_t wait_type) {
+  return count != 0 && count <= kMaximumWaitObjects && wait_type <= 1;
+}
+
+constexpr uint32_t FiniteWaitMillis(uint64_t millis) {
+  return millis > kMaximumFiniteWaitMillis ? kMaximumFiniteWaitMillis : uint32_t(millis);
+}
+
+// Positive values are absolute guest FILETIME deadlines. Unsigned subtraction
+// also handles the minimum signed relative timeout without overflowing.
+constexpr uint32_t WaitTimeoutTicksToMillis(int64_t ticks, uint64_t now) {
+  const uint64_t relative = ticks < 0 ? uint64_t(0) - uint64_t(ticks)
+                                    : uint64_t(ticks) > now ? uint64_t(ticks) - now : 0;
+  return FiniteWaitMillis(relative / 10000);
+}
 
 // Whether a wait for all (wait_type 0) names one object twice, by the same
 // handle or by two: the kernel refuses it with STATUS_INVALID_PARAMETER_MIX

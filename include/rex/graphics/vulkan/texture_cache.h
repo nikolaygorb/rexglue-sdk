@@ -248,6 +248,7 @@ class VulkanTextureCache final : public TextureCache {
   std::unique_ptr<Texture> CreateTexture(TextureKey key) override;
 
   bool CanCreateReplacementTexture(TextureKey key) const override;
+  bool IsReplacementDecompressed(TextureKey key) const override;
   std::unique_ptr<Texture> CreateReplacementTexture(
       TextureKey key, const texture_replacement::Image& image) override;
 

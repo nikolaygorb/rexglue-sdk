@@ -25,6 +25,7 @@
 #include <rex/dbg.h>
 #include <rex/filesystem.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/pipeline/texture/button_icons.h>
 #include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/point_fetch.h>
@@ -32,6 +33,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/xenos.h>
+#include <rex/input/button_icons.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 
@@ -221,6 +223,7 @@ TextureCache::TextureCache(const RegisterFile& register_file, SharedMemory& shar
                   replacement_preloaded_.bytes() >> 20);
     }
   }
+  button_icons_ = button_icons::GetSource();
 }
 
 TextureCache::~TextureCache() {
@@ -648,6 +651,14 @@ void TextureCache::RequestTexturesWithDeferredLoads(uint32_t used_texture_mask,
       ResetTextureBindings();
     }
   }
+  if (button_icons_) {
+    // The same for the button icons (another pad picked up, a key rebound).
+    const uint32_t icon_generation = input::GetButtonIconGeneration();
+    if (icon_generation != button_icon_generation_seen_) {
+      button_icon_generation_seen_ = icon_generation;
+      ResetTextureBindings();
+    }
+  }
 
   // Update the texture keys and the textures.
   uint32_t bindings_changed = 0;
@@ -683,7 +694,7 @@ void TextureCache::RequestTexturesWithDeferredLoads(uint32_t used_texture_mask,
   // texture becomes outdated.)
   auto refind_outdated_replacement = [&](Texture*& texture, const TextureKey& key,
                                          uint32_t index_bit) {
-    if (!replacement_index_) {
+    if (!replacement_index_ && !button_icons_) {
       return;
     }
     if (!texture->is_replacement()) {
@@ -1203,6 +1214,8 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
       // off for a multiplayer match, or back on): the key gets a new texture
       // made under the current policy.
       RetireTexture(found_texture_it, "the replacement policy has changed");
+    } else if (button_icons_ && ButtonIconsChanged(*found_texture)) {
+      RetireTexture(found_texture_it, "the button icons have changed");
     } else if (!found_texture->is_replacement() || !found_texture->outdated_mask() ||
                IsReplacementUpToDate(*found_texture)) {
       return found_texture;
@@ -1228,7 +1241,12 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     std::unique_ptr<Texture> new_texture;
     std::optional<uint64_t> denied_key;
     uint32_t policy_generation = 0;
-    if (replacement_index_ && IsReplacementCandidate(key)) {
+    // Before the image is made: a change meanwhile has it made again.
+    const uint32_t icon_generation = button_icons_ ? input::GetButtonIconGeneration() : 0;
+    if (button_icons_) {
+      new_texture = TryCreateButtonIcons(key);
+    }
+    if (!new_texture && replacement_index_ && IsReplacementCandidate(key)) {
       // The policy as of now: the texture remembers the generation, so a
       // later change is noticed (ReplacementDecisionChanged).
       texture_replacement::Policy policy = texture_replacement::GetPolicy();
@@ -1246,6 +1264,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
       return nullptr;
     }
     new_texture->set_replacement_policy_generation(policy_generation);
+    new_texture->set_button_icon_generation(icon_generation);
     assert_true(new_texture->key() == key);
     texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
     ++textures_created_;
@@ -1382,6 +1401,12 @@ bool TextureCache::IsReplacementUpToDate(Texture& texture) {
 bool TextureCache::IsNewGuestDataInPack(Texture& texture) {
   const TextureKey& key = texture.key();
   if (texture.is_replacement() || !IsReplacementCandidate(key)) {
+    return false;
+  }
+  if (button_icons_ && FindButtonIconSheet(key)) {
+    return true;
+  }
+  if (!replacement_index_) {
     return false;
   }
   uint64_t replacement_key;
@@ -1549,6 +1574,11 @@ bool TextureCache::ReplacementDecisionChanged(Texture& texture) {
   if (texture.replacement_policy_generation() == generation) {
     return false;
   }
+  // The policy is about packs; the button icons come from the title and stay.
+  if (texture.has_button_icons()) {
+    texture.set_replacement_policy_generation(generation);
+    return false;
+  }
   // A texture that isn't in the pack is never replaced, whatever the policy:
   // nothing to do but note the generation. Textures made before the index
   // existed (generation 0 and never a candidate) are left alone too.
@@ -1562,6 +1592,58 @@ bool TextureCache::ReplacementDecisionChanged(Texture& texture) {
     return false;
   }
   return true;
+}
+
+bool TextureCache::MayHaveButtonIcons(const TextureKey& key) const {
+  return button_icons_ && input::GetButtonIconSet() != input::ButtonIconSet::kOriginal &&
+         IsReplacementCandidate(key) &&
+         button_icons_->table.MayHave(key.format, key.GetWidth(), key.GetHeight()) &&
+         (CanCreateReplacementTexture(key) || IsReplacementDecompressed(key));
+}
+
+const button_icons::Sheet* TextureCache::FindButtonIconSheet(const TextureKey& key) {
+  uint64_t replacement_key;
+  return MayHaveButtonIcons(key) && ComputeReplacementKey(key, replacement_key)
+             ? button_icons_->table.Find(replacement_key, key.format, key.GetWidth(),
+                                         key.GetHeight())
+             : nullptr;
+}
+
+std::unique_ptr<TextureCache::Texture> TextureCache::TryCreateButtonIcons(const TextureKey& key) {
+  const button_icons::Sheet* sheet = FindButtonIconSheet(key);
+  if (!sheet || std::max(sheet->width, sheet->height) * sheet->scale >
+                    GetMaxHostTextureWidthHeight(key.dimension)) {
+    return nullptr;
+  }
+  texture_replacement::Image image;
+  if (!button_icons::MakeImage(*sheet, replacement_key_scratch_.data(),
+                               replacement_key_scratch_.size(), key.mip_max_level + 1,
+                               input::GetButtonIconSet(), input::GetButtonKey, button_icons_->font,
+                               image, IsReplacementDecompressed(key))) {
+    return nullptr;
+  }
+  std::unique_ptr<Texture> texture = CreateReplacementTexture(key, image);
+  if (!texture) {
+    return nullptr;
+  }
+  texture->SetReplacement(sheet->key, uint32_t(image.levels.size()));
+  texture->SetHasButtonIcons();
+  UpdateReplacementHostMemoryUsage(texture->host_memory_usage(), 0);
+  if (REXCVAR_GET(texture_replacement_log)) {
+    REXGPU_INFO("Button icons: {:016x} {}x{} at 0x{:08X} made ({}x{}, {} levels)", sheet->key,
+                sheet->width, sheet->height, key.base_page << 12, image.width, image.height,
+                image.levels.size());
+  }
+  return texture;
+}
+
+bool TextureCache::ButtonIconsChanged(Texture& texture) {
+  const uint32_t generation = input::GetButtonIconGeneration();
+  if (texture.button_icon_generation() == generation) {
+    return false;
+  }
+  texture.set_button_icon_generation(generation);
+  return texture.has_button_icons() || FindButtonIconSheet(texture.key());
 }
 
 void TextureCache::RetireTexture(

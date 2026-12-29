@@ -12,6 +12,20 @@
 
 namespace rex::graphics::native {
 
+// Reusing staging storage requires completion of the exact last write, even
+// if an await reports success for an older submission.
+template <typename Completed, typename Await>
+bool AwaitReadbackWrite(uint64_t written, Completed completed, Await await) {
+  return written <= completed() || (await(written) && written <= completed());
+}
+
+// An empty retirement fence after a failed submit permits reuse but carries
+// no valid readback data.
+constexpr bool RecordedReadbackSucceeded(uint64_t written, uint64_t completed,
+                                         bool submission_failed) {
+  return written != 0 && written <= completed && !submission_failed;
+}
+
 // Before a later resolve or staging reuse, test the guest byte ranges with
 // widened end addresses. The read watch is page-granular, so callers may
 // require serialization even for disjoint byte ranges on the same host page.

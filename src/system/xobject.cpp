@@ -10,11 +10,13 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <vector>
 
 #include <rex/chrono/clock.h>
+#include <rex/kernel/xboxkrnl/wait_rules.h>
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/util/string_utils.h>  // For TranslateAnsiStringAddress
@@ -122,7 +124,9 @@ bool XObject::SaveObject(stream::ByteStream* stream) {
   stream->Write<uint32_t>(guest_object_ptr_);
 
   stream->Write(uint32_t(handles_.size()));
-  stream->Write(&handles_[0], handles_.size() * sizeof(X_HANDLE));
+  if (!handles_.empty()) {
+    stream->Write(handles_.data(), handles_.size() * sizeof(X_HANDLE));
+  }
 
   return true;
 }
@@ -132,7 +136,9 @@ bool XObject::RestoreObject(stream::ByteStream* stream) {
   guest_object_ptr_ = stream->Read<uint32_t>();
 
   handles_.resize(stream->Read<uint32_t>());
-  stream->Read(&handles_[0], handles_.size() * sizeof(X_HANDLE));
+  if (!handles_.empty()) {
+    stream->Read(handles_.data(), handles_.size() * sizeof(X_HANDLE));
+  }
 
   // Restore our pointer to our handles in the object table.
   for (size_t i = 0; i < handles_.size(); i++) {
@@ -198,17 +204,8 @@ void XObject::SetAttributes(uint32_t obj_attributes_ptr) {
 }
 
 uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
-  if (timeout_ticks > 0) {
-    // Absolute time, based on January 1, 1601.
-    // TODO(benvanik): convert time to relative time.
-    assert_always();
-    return 0;
-  } else if (timeout_ticks < 0) {
-    // Relative time.
-    return (uint32_t)(-timeout_ticks / 10000);  // Ticks -> MS
-  } else {
-    return 0;
-  }
+  return kernel::xboxkrnl::WaitTimeoutTicksToMillis(
+      timeout_ticks, timeout_ticks > 0 ? chrono::Clock::QueryGuestSystemTime() : 0);
 }
 
 namespace {
@@ -256,8 +253,8 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
     return X_STATUS_SUCCESS;
   }
 
-  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
-                                      TimeoutTicksToMs(*opt_timeout)))
+  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(kernel::xboxkrnl::FiniteWaitMillis(
+                                      chrono::Clock::ScaleGuestDurationMillis(TimeoutTicksToMs(*opt_timeout))))
                                 : std::chrono::milliseconds::max();
 
   XThread::CheckTitleTermination();
@@ -279,24 +276,28 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
       return X_STATUS_TIMEOUT;
     default:
     case rex::thread::WaitResult::kAbandoned:
-    case rex::thread::WaitResult::kFailed:
       return X_STATUS_ABANDONED_WAIT_0;
+    case rex::thread::WaitResult::kFailed:
+      return X_STATUS_UNSUCCESSFUL;
   }
 }
 
 X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, uint32_t wait_reason,
                                 uint32_t processor_mode, uint32_t alertable,
                                 uint64_t* opt_timeout) {
-  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
-                                      TimeoutTicksToMs(*opt_timeout)))
+  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(kernel::xboxkrnl::FiniteWaitMillis(
+                                      chrono::Clock::ScaleGuestDurationMillis(TimeoutTicksToMs(*opt_timeout))))
                                 : std::chrono::milliseconds::max();
 
   WaitTimeout timeout(timeout_ms);
   signal_object->SyncFromGuest();
   wait_object->SyncFromGuest();
-  auto result =
-      rex::thread::SignalAndWait(signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
-                                 alertable ? true : false, timeout_ms);
+  auto* signal_handle = signal_object->GetWaitHandle();
+  auto* wait_handle = wait_object->GetWaitHandle();
+  if (!signal_handle || !wait_handle) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  auto result = rex::thread::SignalAndWait(signal_handle, wait_handle, alertable != 0, timeout_ms);
   // Woken for a kernel APC: the signal is done, the wait goes on.
   while (result == rex::thread::WaitResult::kUserCallback && !ApcEndsWait()) {
     result = rex::thread::Wait(wait_object->GetWaitHandle(), true, timeout.Remaining());
@@ -313,8 +314,9 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
       return X_STATUS_TIMEOUT;
     default:
     case rex::thread::WaitResult::kAbandoned:
-    case rex::thread::WaitResult::kFailed:
       return X_STATUS_ABANDONED_WAIT_0;
+    case rex::thread::WaitResult::kFailed:
+      return X_STATUS_UNSUCCESSFUL;
   }
 }
 
@@ -326,15 +328,20 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
   if (alertable && XThread::IsInThread() && XThread::GetCurrentThread()->HasPendingUserApc()) {
     return X_STATUS_USER_APC;
   }
-  std::vector<rex::thread::WaitHandle*> wait_handles(count);
+  if (count > kernel::xboxkrnl::kMaximumWaitObjects || wait_type > 1) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  std::array<rex::thread::WaitHandle*, kernel::xboxkrnl::kMaximumWaitObjects> wait_handles;
   for (size_t i = 0; i < count; ++i) {
     objects[i]->SyncFromGuest();
     wait_handles[i] = objects[i]->GetWaitHandle();
-    assert_not_null(wait_handles[i]);
+    if (!wait_handles[i]) {
+      return X_STATUS_INVALID_PARAMETER;
+    }
   }
 
-  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
-                                      TimeoutTicksToMs(*opt_timeout)))
+  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(kernel::xboxkrnl::FiniteWaitMillis(
+                                      chrono::Clock::ScaleGuestDurationMillis(TimeoutTicksToMs(*opt_timeout))))
                                 : std::chrono::milliseconds::max();
 
   XThread::CheckTitleTermination();
@@ -342,7 +349,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
   if (wait_type) {
     std::pair<rex::thread::WaitResult, size_t> result;
     do {
-      result = rex::thread::WaitAny(wait_handles.data(), wait_handles.size(),
+      result = rex::thread::WaitAny(wait_handles.data(), count,
                                    alertable ? true : false, timeout.Remaining());
       XThread::CheckTitleTermination();
     } while (result.first == rex::thread::WaitResult::kUserCallback && !ApcEndsWait());
@@ -366,7 +373,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
   } else {
     rex::thread::WaitResult result;
     do {
-      result = rex::thread::WaitAll(wait_handles.data(), wait_handles.size(),
+      result = rex::thread::WaitAll(wait_handles.data(), count,
                                    alertable ? true : false, timeout.Remaining());
       XThread::CheckTitleTermination();
     } while (result == rex::thread::WaitResult::kUserCallback && !ApcEndsWait());
@@ -385,8 +392,9 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
         return X_STATUS_TIMEOUT;
       default:
       case rex::thread::WaitResult::kAbandoned:
-      case rex::thread::WaitResult::kFailed:
         return X_STATUS_ABANDONED_WAIT_0;
+      case rex::thread::WaitResult::kFailed:
+        return X_STATUS_UNSUCCESSFUL;
     }
   }
 }

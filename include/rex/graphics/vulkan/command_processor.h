@@ -1200,7 +1200,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkDeviceMemory memexport_full_readback_memory_ = VK_NULL_HANDLE;
   void* memexport_full_readback_mapping_ = nullptr;
   uint32_t memexport_full_readback_size_ = 0;
-  bool RequestMemexportFullReadbackBuffer(uint32_t size);
+  uint64_t memexport_full_readback_submission_ = 0;
+  bool RequestMemexportFullReadbackBuffer(uint32_t size, bool preserve_snapshot = false);
   void ReadMemexportRanges(const void* readback_mapping,
                            const void* snapshot_mapping = nullptr);
 

@@ -66,6 +66,16 @@ inline uint8_t SubmittedChannels(std::string_view mode, int device_channels) {
   return device_channels <= 2 ? 2 : 6;
 }
 
+// Apply a source format change at a synchronized device boundary. Keep the
+// previous width when the device rejects it.
+template <typename ChangeFormat>
+bool ChangeSubmittedChannels(uint8_t wanted, uint8_t& current, ChangeFormat change) {
+  if (wanted == current) return true;
+  if (!change(wanted)) return false;
+  current = wanted;
+  return true;
+}
+
 // How many channels to open the device with for an attempt asking `requested`, on a device that
 // reported `device_channels` before it was opened (0: unknown). CoreAudio, PulseAudio and PipeWire
 // open a stereo device as 5.1 when asked and then report 5.1, so SubmittedChannels would never

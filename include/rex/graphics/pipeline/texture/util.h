@@ -348,6 +348,19 @@ inline bool IsStackedLayerWrapped(const xenos::xe_gpu_texture_fetch_t& fetch,
          uint32_t(fetch.size_2d.stack_depth) + 1 >= std::max(min_layers, uint32_t(2));
 }
 
+// Negative setting opts into the console's normalized layer clamp rules.
+// Positive values retain the title-specific repeat-only threshold.
+inline bool IsStackedLayerClampEnabled(const xenos::xe_gpu_texture_fetch_t& fetch,
+                                       int32_t setting) {
+  if (setting >= 0) {
+    return IsStackedLayerWrapped(fetch, uint32_t(setting));
+  }
+  if (fetch.dimension != xenos::DataDimension::k2DOrStacked || !fetch.stacked) {
+    return false;
+  }
+  return fetch.clamp_z == xenos::ClampMode::kRepeat || (uint32_t(fetch.clamp_z) & 1);
+}
+
 // Returns normalized clamp modes specified in the fetch constant based on the
 // texture data dimension in it.
 void GetClampModesForDimension(const xenos::xe_gpu_texture_fetch_t& fetch,

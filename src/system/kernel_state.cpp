@@ -1059,6 +1059,7 @@ void KernelState::TerminateTitle() {
   std::vector<object_ref<XThread>> target_threads;
   {
     auto global_lock = global_critical_region_.Acquire();
+    overlapped_requests_.DiscardQueued();
     for (auto& [id, thread] : threads_by_id_) {
       if (!XThread::IsInThread(thread) && thread->is_guest_thread() && thread->is_running()) {
         target_threads.push_back(retain_object(thread));
@@ -1215,7 +1216,27 @@ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
 void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
                                        uint32_t extended_error, uint32_t length,
                                        X_HANDLE thread_handle) {
+  std::function<void()> notify;
+  {
+    auto lock = global_critical_region_.Acquire();
+    notify = PublishOverlapped(overlapped_ptr, result, extended_error, length, thread_handle);
+  }
+  if (notify) notify();
+}
+
+std::function<void()> KernelState::PublishOverlapped(uint32_t overlapped_ptr, X_RESULT result,
+                                                    uint32_t extended_error, uint32_t length,
+                                                    X_HANDLE thread_handle) {
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
+  // Capture the completion target before making the block available for reuse.
+  const uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
+  object_ref<XThread> thread;
+  if (routine) {
+    thread = object_table()->LookupObject<XThread>(thread_handle);
+  }
+  const X_HANDLE event_handle = XOverlappedGetEvent(ptr);
+  auto ev = event_handle && !thread ? object_table()->LookupObject<XEvent>(event_handle)
+                                  : object_ref<XEvent>();
   // Result last, so a caller polling it for completion reads a valid length.
   // A completed request leaves no context behind.
   XOverlappedSetExtendedError(ptr, extended_error);
@@ -1224,25 +1245,38 @@ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
   std::atomic_thread_fence(std::memory_order_release);
   XOverlappedSetResult(ptr, result);
   // The thread comes from the caller: InternalContext belongs to the title.
-  const uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
-  object_ref<XThread> thread;
-  if (routine) {
-    thread = object_table()->LookupObject<XThread>(thread_handle);
-  }
   // The event is left unsignaled when the completion routine is queued. A
   // completion with no guest thread to queue it on still signals it.
-  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
-  if (event_handle && !thread) {
-    auto ev = object_table()->LookupObject<XEvent>(event_handle);
-    assert_not_null(ev);
-    if (ev) {
-      ev->Set(0, false);
-    }
+  if (ev) {
+    ev->Set(0, false);
   }
   if (thread) {
     // Queue APC on the thread that requested the overlapped operation.
-    thread->EnqueueApc(routine, result, length, overlapped_ptr);
+    return [thread = std::move(thread), routine, result, length, overlapped_ptr]() {
+      thread->EnqueueApc(routine, result, length, overlapped_ptr);
+    };
   }
+  return {};
+}
+
+std::optional<OverlappedRequests::Id> KernelState::CancelOverlapped(uint32_t overlapped_ptr) {
+  std::function<void()> notify;
+  {
+    auto lock = global_critical_region_.Acquire();
+    if (auto thread = overlapped_requests_.Cancel(overlapped_ptr)) {
+      notify = PublishOverlapped(overlapped_ptr, X_ERROR_CANCELLED,
+                                 X_HRESULT_FROM_WIN32(X_ERROR_CANCELLED), 0, *thread);
+    } else {
+      return overlapped_requests_.RunningId(overlapped_ptr);
+    }
+  }
+  if (notify) notify();
+  return std::nullopt;
+}
+
+bool KernelState::IsOverlappedRunning(uint32_t overlapped_ptr, OverlappedRequests::Id id) {
+  auto lock = global_critical_region_.Acquire();
+  return overlapped_requests_.RunningId(overlapped_ptr) == id;
 }
 
 void KernelState::CompleteOverlappedImmediate(uint32_t overlapped_ptr, X_RESULT result) {
@@ -1255,8 +1289,17 @@ void KernelState::CompleteOverlappedImmediate(uint32_t overlapped_ptr, X_RESULT 
 
 void KernelState::CompleteOverlappedImmediateEx(uint32_t overlapped_ptr, X_RESULT result,
                                                 uint32_t extended_error, uint32_t length) {
-  CompleteOverlappedEx(overlapped_ptr, result, extended_error, length,
-                       XThread::GetCurrentThreadHandle());
+  std::function<void()> notify;
+  {
+    auto lock = global_critical_region_.Acquire();
+    if (overlapped_requests_.IsRunning(overlapped_ptr)) {
+      return;
+    }
+    overlapped_requests_.Cancel(overlapped_ptr);
+    notify = PublishOverlapped(overlapped_ptr, result, extended_error, length,
+                               XThread::IsInThread() ? XThread::GetCurrentThreadHandle() : 0);
+  }
+  if (notify) notify();
 }
 
 void KernelState::CompleteOverlappedDeferred(std::function<void()> completion_callback,
@@ -1301,35 +1344,57 @@ void KernelState::CompleteOverlappedDeferredEx(
     std::function<X_RESULT(uint32_t&, uint32_t&)> completion_callback, uint32_t overlapped_ptr,
     std::function<void()> pre_callback, std::function<void()> post_callback) {
   REXSYS_DEBUG("CompleteOverlappedDeferredEx: queuing for overlapped {:08X}", overlapped_ptr);
+  const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
+  auto lock = global_critical_region_.Acquire();
+  auto id = overlapped_requests_.Add(overlapped_ptr, thread_handle);
+  if (!id) {
+    REXSYS_WARN("Overlapped {:08X} reused during completion", overlapped_ptr);
+    return;
+  }
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
-  const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
   // Counted from here, so requests queued together don't wait in turn.
   const auto not_before = std::chrono::steady_clock::now() + kDeferredOverlappedLatency;
-  if (!PostDeferred([this, completion_callback, overlapped_ptr, thread_handle, pre_callback,
+  if (!PostDeferred([this, completion_callback, overlapped_ptr, thread_handle, id = *id, pre_callback,
                      post_callback, not_before]() {
-        REXSYS_DEBUG("Deferred overlapped {:08X}: running pre_callback", overlapped_ptr);
-        if (pre_callback) {
-          pre_callback();
-        }
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             not_before - std::chrono::steady_clock::now());
         if (left > std::chrono::milliseconds::zero()) {
           REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr, left.count());
           rex::thread::Sleep(left);
         }
+        {
+          auto lock = global_critical_region_.Acquire();
+          if (!overlapped_requests_.Claim(overlapped_ptr, id)) {
+            return;  // Cancelled or superseded before the callback could touch guest memory.
+          }
+        }
+        if (pre_callback) {
+          pre_callback();
+        }
         uint32_t extended_error, length;
         REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped_ptr);
         auto result = completion_callback(extended_error, length);
         REXSYS_DEBUG("Deferred overlapped {:08X}: completing with result {:08X}", overlapped_ptr,
                      result);
-        CompleteOverlappedEx(overlapped_ptr, result, extended_error, length, thread_handle);
+        std::function<void()> notify;
+        {
+          auto lock = global_critical_region_.Acquire();
+          if (overlapped_requests_.Finish(overlapped_ptr, id)) {
+            notify = PublishOverlapped(overlapped_ptr, result, extended_error, length, thread_handle);
+          }
+        }
+        if (notify) notify();
         if (post_callback) {
           REXSYS_DEBUG("Deferred overlapped {:08X}: running post_callback", overlapped_ptr);
           post_callback();
         }
       })) {
-    CompleteOverlappedEx(overlapped_ptr, X_ERROR_CANCELLED, X_ERROR_CANCELLED, 0, thread_handle);
+    overlapped_requests_.Cancel(overlapped_ptr);
+    auto notify = PublishOverlapped(overlapped_ptr, X_ERROR_CANCELLED,
+                                    X_HRESULT_FROM_WIN32(X_ERROR_CANCELLED), 0, thread_handle);
+    lock.unlock();
+    if (notify) notify();
   }
 }
 

@@ -85,12 +85,16 @@ u32 XMsgStartIORequest_entry(u32 app, u32 message, ppc_ptr_t<XAM_OVERLAPPED> ove
 }
 
 u32 XMsgCancelIORequest_entry(ppc_ptr_t<XAM_OVERLAPPED> overlapped_ptr, u32 wait) {
-  X_HANDLE event_handle = XOverlappedGetEvent(overlapped_ptr);
-  if (event_handle && wait) {
-    auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
-    if (ev) {
-      ev->Wait(0, 0, true, nullptr);
-    }
+  if (!overlapped_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  auto* kernel = REX_KERNEL_STATE();
+  const uint32_t address = overlapped_ptr.guest_address();
+  const auto running = kernel->CancelOverlapped(address);
+  // A completion routine leaves the event unset. Wait only for this request,
+  // even if the title immediately reuses the same overlapped address.
+  while (wait && running && kernel->IsOverlappedRunning(address, *running)) {
+    XThread::GetCurrentThread()->Delay(0, 0, uint64_t(-100000LL));
   }
 
   return 0;

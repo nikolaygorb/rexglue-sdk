@@ -182,3 +182,19 @@ TEST_CASE("A stereo device is opened as stereo, its count read before opening", 
   // A stereo attempt stays stereo.
   CHECK(OpenChannels("auto", 2, 2) == 2);
 }
+
+TEST_CASE("Live audio source widths change once and failed transitions preserve the current mix", "[audio][fallback]") {
+  uint8_t channels = 2;
+  unsigned attempts = 0;
+  auto change = [&](uint8_t requested) { ++attempts; return requested == 6; };
+  CHECK(ChangeSubmittedChannels(2, channels, change));
+  CHECK(attempts == 0);
+  CHECK(ChangeSubmittedChannels(6, channels, change));
+  CHECK(channels == 6);
+  CHECK(ChangeSubmittedChannels(6, channels, change));
+  CHECK(attempts == 1);
+  CHECK_FALSE(ChangeSubmittedChannels(2, channels, change));
+  CHECK(channels == 6);
+  CHECK(ChangeSubmittedChannels(2, channels, [](uint8_t) { return true; }));
+  CHECK(channels == 2);
+}

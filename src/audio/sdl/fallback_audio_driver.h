@@ -51,6 +51,7 @@ class FallbackAudioDriver : public SDLAudioDriver {
   bool OpenDeviceWith(const OutputAttempt& attempt, bool quiet, std::string* error);
   void StartSilentOutput(const std::string& reason, bool reopen);
   void SilentOutputMain(bool reopen);
+  void WatchActiveOutput();
 
   SDL_AudioStream* silent_stream_ = nullptr;
   std::thread silent_thread_;

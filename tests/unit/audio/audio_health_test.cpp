@@ -11,6 +11,17 @@
 
 using rex::audio::AudioHealth;
 
+TEST_CASE("Partial SDL silence contributes its actual sample duration", "[audio]") {
+  AudioHealth health;
+  health.AddSilentSamples(17, 17);
+  health.AddSilentSamples(31, 48);
+  auto window = health.Take();
+  CHECK(window.gaps == 1);
+  CHECK(window.silent_samples == 48);
+  CHECK(window.longest_gap_samples == 48);
+  CHECK(window.silent_frames == 1);
+}
+
 TEST_CASE("A run of silence is one gap of its length", "[audio][health]") {
   AudioHealth health;
   health.AddQueuedFrame(3);

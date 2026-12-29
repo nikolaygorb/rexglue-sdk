@@ -364,6 +364,19 @@ default = true
 enable_if = { key = "mnk_mode", value = true }
 help = "Mouse movement drives the right stick where the game has no mouse look of its own (menus, vehicles)."
 
+# Needs the title's button_icons.toml, so disabled here; a title that has it lists
+# button_icons in [common] enable.
+[[row]]
+page = "Controls"
+key = "button_icons"
+file = "mapping"
+kind = "choice"
+label = "Button icons"
+choices = [["original", "Xbox"], ["playstation", "PlayStation"], ["keyboard", "Keyboard"], ["auto", "Auto"]]
+default = "auto"
+disabled = true
+help = "The buttons shown in the game's prompts. Keyboard shows your key bindings. Auto follows the gamepad or keyboard you used last."
+
 [[row]]
 page = "Controls"
 kind = "button"

@@ -36,6 +36,7 @@
 #include <rex/audio/audio_system.h>
 #include <rex/audio/downmix.h>
 #include <rex/audio/sdl/sdl_audio_system.h>
+#include <rex/input/button_icons.h>
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
 #include <rex/string/numeric.h>
@@ -50,6 +51,7 @@
 #include <rex/system/xex_module.h>
 #include <rex/system/xthread.h>
 #include <rex/ui/gpu_trace_replay.h>
+#include <rex/ui/exit_watch.h>
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/overlay/shader_compile_screen.h>
@@ -64,6 +66,11 @@
 #include <filesystem>
 #include <span>
 #include <string_view>
+#include <optional>
+
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#endif
 
 REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                       "GPU emulation plugin to load at startup (e.g. 'xenos'); empty disables "
@@ -269,6 +276,7 @@ bool ReXApp::SetupEnvironment() {
   metadata_root_ = path_config.metadata_root;
   config_path_ = path_config.config_path;
   resolved_defaults_ = std::move(path_config);
+  rex::input::SetButtonIconFolder(config_path_.parent_path());
 
   // A config path moved by OnConfigurePaths is loaded here, still before the
   // log cvars are read.
@@ -796,8 +804,26 @@ void ReXApp::OnKeyDown(ui::KeyEvent& e) {
 
 void ReXApp::OnClosing(ui::UIEvent& e) {
   (void)e;
-  REXLOG_INFO("Window closing, shutting down...");
   shutting_down_.store(true, std::memory_order_release);
+  // Existing cooperative shutdown and profile/cache flushing get their usual
+  // opportunity. A driver or guest lock stuck during final exit must not keep
+  // the process alive forever. The watchdog itself takes no runtime locks.
+  const auto end_process = [] {
+#if REX_PLATFORM_WIN32
+    TerminateProcess(GetCurrentProcess(), 0);
+#endif
+    std::_Exit(0);
+  };
+  std::optional<ui::ExitWatch> exit_watch;
+  try {
+    exit_watch.emplace(std::chrono::seconds(10), end_process);
+  } catch (const std::system_error&) {
+    REXLOG_WARN("Could not start the final exit watchdog");
+  }
+  REXLOG_INFO("Window closing, shutting down...");
+  if (runtime_ && runtime_->input_system()) {
+    static_cast<rex::input::InputSystem*>(runtime_->input_system())->StopVibrationForExit();
+  }
   OnPreTerminateTitle();
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
@@ -813,7 +839,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   WriteRecompProfile();
   rex::pgo::WriteProfiles();
   rex::FlushLogging();
-  std::_Exit(0);
+  end_process();
 }
 
 bool ReXApp::OnCloseRequested(ui::UIEvent& e) {

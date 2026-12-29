@@ -446,3 +446,20 @@ TEST_CASE("Stacked textures wrap their layers only when asked and repeating",
   fetch.size_3d.depth = 16 - 1;
   CHECK_FALSE(texture_util::IsStackedLayerWrapped(fetch, 8));
 }
+
+TEST_CASE("Console layer clamp mode is opt-in and keeps the existing repeat threshold", "[graphics][texture]") {
+  xenos::xe_gpu_texture_fetch_t fetch{};
+  fetch.dimension = xenos::DataDimension::k2DOrStacked;
+  fetch.stacked = 1;
+  fetch.size_2d.stack_depth = 3;
+  for (uint32_t mode = 0; mode < 8; ++mode) {
+    fetch.clamp_z = xenos::ClampMode(mode);
+    CHECK_FALSE(texture_util::IsStackedLayerClampEnabled(fetch, 0));
+    CHECK_FALSE(texture_util::IsStackedLayerClampEnabled(fetch, 8));
+    CHECK(texture_util::IsStackedLayerClampEnabled(fetch, -1) == (mode == 0 || (mode & 1)));
+  }
+  fetch.clamp_z = xenos::ClampMode::kRepeat;
+  CHECK(texture_util::IsStackedLayerClampEnabled(fetch, 4));
+  fetch.dimension = xenos::DataDimension::k3D;
+  CHECK_FALSE(texture_util::IsStackedLayerClampEnabled(fetch, -1));
+}

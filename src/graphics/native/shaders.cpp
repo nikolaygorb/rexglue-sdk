@@ -40,8 +40,13 @@ bool Shaders::Initialize(const ui::vulkan::VulkanDevice* vulkan_device, uint32_t
   vulkan_device_ = vulkan_device;
   scale4_ = scale4;
   translator_ = CreateTranslator();
-  worker_exit_ = false;
-  worker_ = std::thread([this]() { WorkerMain(); });
+  // The game and the pipeline workers need the processor more.
+  const uint32_t worker_count =
+      std::clamp(rex::thread::logical_processor_count() / 4, uint32_t(1), uint32_t(4));
+  workers_exit_ = false;
+  for (uint32_t i = 0; i < worker_count; ++i) {
+    workers_.emplace_back([this]() { WorkerMain(); });
+  }
   return true;
 }
 
@@ -76,59 +81,86 @@ void Shaders::WorkerMain() {
     TranslationJob job;
     {
       std::unique_lock<std::mutex> lock(jobs_mutex_);
-      jobs_cv_.wait(lock, [this]() {
-        return worker_exit_ || !jobs_.empty() || !texture_format_jobs_.empty() ||
-               !ahead_jobs_.empty();
-      });
-      if (worker_exit_) {
+      jobs_cv_.wait(lock, [&]() { return workers_exit_ || TakeJobForWorker(job); });
+      if (workers_exit_) {
         return;
       }
-      auto& queue = !jobs_.empty()         ? jobs_
-                    : !ahead_jobs_.empty() ? ahead_jobs_
-                                           : texture_format_jobs_;
-      job = queue.front();
-      queue.pop_front();
-      worker_busy_ = true;
     }
     job.state->succeeded = TranslateNow(*translator, *job.translation);
     {
       std::lock_guard<std::mutex> lock(jobs_mutex_);
       job.state->done.store(true, std::memory_order_release);
-      worker_busy_ = false;
+      std::erase(busy_shaders_, &job.translation->shader());
+      ahead_jobs_running_ -= uint32_t(job.ahead);
     }
     done_cv_.notify_all();
+    // A job may have waited for this shader.
+    jobs_cv_.notify_one();
   }
 }
 
-void Shaders::StopWorker() {
-  if (!worker_.joinable()) {
-    return;
+bool Shaders::TakeJobForWorker(TranslationJob& job_out) {
+  for (std::deque<TranslationJob>* queue : {&jobs_, &ahead_jobs_, &texture_format_jobs_}) {
+    const bool ahead = queue == &ahead_jobs_;
+    if (ahead && !ahead_boost_ && ahead_jobs_running_ >= std::max(workers_.size() / 2, size_t(1))) {
+      continue;
+    }
+    const auto job = std::find_if(queue->begin(), queue->end(), [&](const TranslationJob& queued) {
+      return std::find(busy_shaders_.begin(), busy_shaders_.end(), &queued.translation->shader()) ==
+             busy_shaders_.end();
+    });
+    if (job == queue->end()) {
+      continue;
+    }
+    job_out = *job;
+    job_out.ahead = ahead;
+    queue->erase(job);
+    busy_shaders_.push_back(&job_out.translation->shader());
+    ahead_jobs_running_ += uint32_t(ahead);
+    return true;
   }
+  return false;
+}
+
+void Shaders::SetAheadBoost(bool boost) {
   {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
-    worker_exit_ = true;
+    if (ahead_boost_ == boost) {
+      return;
+    }
+    ahead_boost_ = boost;
   }
   jobs_cv_.notify_all();
-  worker_.join();
+}
+
+void Shaders::StopWorkers() {
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    workers_exit_ = true;
+  }
+  jobs_cv_.notify_all();
+  for (std::thread& worker : workers_) {
+    worker.join();
+  }
+  workers_.clear();
   // Not started: their translations stay not made (the shaders go next).
   jobs_.clear();
   texture_format_jobs_.clear();
   ahead_jobs_.clear();
-  worker_busy_ = false;
+  ahead_boost_ = false;
 }
 
 void Shaders::AwaitIdle() {
   std::unique_lock<std::mutex> lock(jobs_mutex_);
   done_cv_.wait(lock, [this]() {
-    return !worker_.joinable() ||
-           (jobs_.empty() && texture_format_jobs_.empty() && ahead_jobs_.empty() &&
-            !worker_busy_);
+    return workers_.empty() || (jobs_.empty() && texture_format_jobs_.empty() &&
+                                ahead_jobs_.empty() && busy_shaders_.empty());
   });
 }
 
 void Shaders::TranslateBatch(
     const std::vector<std::pair<vulkan::VulkanShader*, uint64_t>>& translations) {
-  // Nothing of the background thread's in flight: its translations would
+  // Nothing of the background threads' in flight: their translations would
   // share shaders with these.
   AwaitIdle();
   // By shader: one thread translates all of a shader's (its first one sets
@@ -194,7 +226,7 @@ VkShaderModule Shaders::GetDepthOnlyFloat24Shader(bool round) {
 
 void Shaders::Shutdown() {
   // Before the translations it writes are destroyed.
-  StopWorker();
+  StopWorkers();
   if (vulkan_device_) {
     for (uint32_t i = 0; i < 2; ++i) {
       ui::vulkan::util::DestroyAndNullHandle(vulkan_device_->functions().vkDestroyShaderModule,
@@ -398,7 +430,7 @@ VkShaderModule Shaders::GetTextureFormatVariant(
     vulkan::VulkanShader& shader, uint64_t modification,
     SpirvShader::TextureFormatSpecialization formats, bool geometry, uint64_t frame,
     bool detailed_geometry, bool depth_only) {
-  if (formats.empty() || !worker_.joinable()) {
+  if (formats.empty() || workers_.empty()) {
     return VK_NULL_HANDLE;
   }
   const uint32_t family =
@@ -559,13 +591,13 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(
     return nullptr;
   }
   Shader& shader = translation->shader();
-  // The background thread may be translating this shader for a later draw, and
+  // A background thread may be translating this shader for a later draw, and
   // two threads can't have one shader: it makes this one too, waited for.
   const bool must_wait = !allow_async && ahead_shaders_.contains(&shader);
-  // Queued to the background thread (now or before): only read once done.
+  // Queued to the background threads (now or before): only read once done.
   auto async_it = async_translations_.find(translation);
   if (async_it == async_translations_.end() && !translation->is_translated() &&
-      (allow_async || must_wait) && worker_.joinable()) {
+      (allow_async || must_wait) && !workers_.empty()) {
     if (!shader.is_ucode_analyzed()) {
       shader.AnalyzeUcode(ucode_disasm_buffer_);
     }
@@ -593,6 +625,8 @@ vulkan::VulkanShader::VulkanTranslation* Shaders::Translate(
           const TranslationJob wanted = *job;
           ahead_jobs_.erase(job);
           jobs_.push_back(wanted);
+          // The threads may all be waiting for a job ahead to be allowed.
+          jobs_cv_.notify_one();
         }
       }
       bool done = false;

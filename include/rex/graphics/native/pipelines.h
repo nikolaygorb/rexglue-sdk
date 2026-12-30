@@ -18,10 +18,12 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <rex/graphics/native/draw_state.h>
@@ -39,6 +41,12 @@ class Submitter;
 // still being created waits up to a given time, then is skipped. Everything
 // else is on the command processor thread. (A pipeline storage is milestone
 // N7.)
+//
+// With VK_EXT_graphics_pipeline_library (native_pipeline_libraries) the
+// translated shaders are also compiled on their own, before the pipelines they
+// will be in are known. A draw whose pipeline isn't there gets one linked from
+// them, in microseconds, and draws with it until the background threads have
+// created the ordinary one.
 class Pipelines {
  public:
   Pipelines() = default;
@@ -82,6 +90,10 @@ class Pipelines {
     VkDescriptorSetLayout textures_pixel = VK_NULL_HANDLE;
     // textures_pixel is a push descriptor layout (PixelTexturesPushed).
     bool textures_pixel_pushed = false;
+    // With libraries_enabled: what the shader libraries are created with, the
+    // textures of the other stage left out.
+    VkPipelineLayout vertex_library_layout = VK_NULL_HANDLE;
+    VkPipelineLayout pixel_library_layout = VK_NULL_HANDLE;
   };
   // nullptr on failure.
   const Layout* GetLayout(uint32_t vertex_textures, uint32_t vertex_samplers,
@@ -119,6 +131,25 @@ class Pipelines {
                          const PipelineState& state, bool allow_async, uint32_t wait_ms,
                          bool& pending_out, bool* requested_first_out = nullptr,
                          uint32_t* variant_budget = nullptr, bool warmup = false);
+
+  // Whether shaders are compiled into libraries.
+  bool libraries_enabled() const { return libraries_enabled_; }
+  // The shaders into libraries in the background, after everything else, for
+  // draws whose pipelines aren't known yet. Either may be VK_NULL_HANDLE; the
+  // layout is of the ones given, the state only used for the vertex shader's.
+  // Those of a lower rank are compiled first. Nothing without
+  // libraries_enabled.
+  void PrepareLibraries(VkShaderModule vertex_shader, VkShaderModule pixel_shader,
+                        const RenderPassKey& render_pass_key, const Layout& layout,
+                        const PipelineState& state, uint32_t rank = 0);
+  // Libraries asked for with PrepareLibraries and not created yet. Any thread.
+  uint32_t libraries_left() const { return libraries_left_.load(std::memory_order_relaxed); }
+  // All the background threads may work, on libraries too (the title waits for
+  // them behind a loading screen), or only as many as leave the game its
+  // processor time, half of those on libraries. Any thread.
+  void SetBoost(bool boost);
+  // Pipelines linked for draws so far, each replaced by an ordinary one later.
+  uint32_t linked_pipeline_count() const { return linked_pipeline_count_; }
 
   // The caller has stopped using this variant module and all of its draws
   // have completed on the GPU. Returns false if a worker still needs it.
@@ -178,9 +209,13 @@ class Pipelines {
     VkShaderModule tessellation_control_shader;
     VkRenderPass render_pass;
     VkPipelineLayout pipeline_layout;
+    // GetStaticPipelineState.
     PipelineState state;
+    // VkGraphicsPipelineLibraryFlagBitsEXT: a library with this part of a
+    // pipeline (GetLibraryKey); 0: a complete one.
+    uint8_t library_part;
     // Explicit, so the key has no implicit padding to compare or hash.
-    uint8_t padding[8 - sizeof(PipelineState) % 8];
+    uint8_t padding[8 - (sizeof(PipelineState) + 1) % 8];
   };
   struct KeyHasher {
     size_t operator()(const PipelineKey& key) const;
@@ -198,22 +233,55 @@ class Pipelines {
     std::atomic<bool> done{false};
     // Command processor-owned budget, restored on runtime variant retirement.
     uint32_t* variant_budget = nullptr;
-    // Waiting in warmup_jobs_ (under jobs_mutex_).
-    bool warmup_queued = false;
+    // Waiting in warmup_jobs_ or library_jobs_ (under jobs_mutex_).
+    bool made_ahead_queued = false;
+    // Drawn with until `pipeline` is there. Command processor thread only.
+    VkPipeline linked = VK_NULL_HANDLE;
+    bool link_failed = false;
   };
   struct Job {
     PipelineKey key;
     RenderPassKey render_pass_key;
     Entry* entry;
+    // In warmup_left_, libraries_left_.
     bool warmup = false;
+    bool library_ahead = false;
+    // Of those in library_jobs_.
+    uint32_t rank = 0;
   };
+  using EntryMap = std::unordered_map<PipelineKey, std::unique_ptr<Entry>, KeyHasher, KeyEqual>;
   void WorkerMain();
+  // Under jobs_mutex_: the queue to take the next job from, or nullptr.
+  std::deque<Job>* GetQueueForWorker();
   void RunJob(const Job& job);
   bool ClaimQueuedJob(Entry* entry);
   void StopWorkers();
-  // A draw needs a pipeline still waiting in the warm-up queue: ahead of the
-  // others needed now, or of the variants for a variant.
-  void PromoteWarmup(Entry* entry, bool variant);
+  // A draw needs something still waiting among what is made ahead: ahead of
+  // the others needed now, or of the variants for a variant.
+  void PromoteMadeAhead(Entry* entry, bool variant);
+  // Until the entry is done, for up to wait_ms; the job is taken over from its
+  // queue instead when it must be waited for anyway.
+  bool AwaitEntry(Entry* entry, uint32_t wait_ms);
+
+  VkPipelineLayout GetPipelineLayout(VkDescriptorSetLayout textures_vertex,
+                                     VkDescriptorSetLayout textures_pixel);
+  // The key of the library with this part of a complete pipeline: only what
+  // the part is made of.
+  static PipelineKey GetLibraryKey(const PipelineKey& key, const Layout& layout,
+                                   VkGraphicsPipelineLibraryFlagBitsEXT part);
+  // The library, queued if it isn't there: with the pipelines draws need now,
+  // or after everything else, by rank.
+  Entry* RequestLibrary(const PipelineKey& library_key, const RenderPassKey& render_pass_key,
+                        bool ahead, uint32_t rank = 0);
+  // Created here if it isn't there: those without shaders.
+  VkPipeline GetSmallLibrary(const PipelineKey& library_key, const RenderPassKey& render_pass_key);
+  // Whether the pipeline can be linked now, or after compiling only its vertex
+  // shader where the draw may wait for that.
+  bool CanLink(const PipelineKey& key, const Layout& layout, bool allow_async) const;
+  // VK_NULL_HANDLE with pending_out set while its vertex shader is compiled,
+  // otherwise if it failed.
+  VkPipeline LinkPipeline(const PipelineKey& key, const RenderPassKey& render_pass_key,
+                          const Layout& layout, uint32_t wait_ms, bool& pending_out);
 
   Submitter* submitter_ = nullptr;
   uint32_t shared_memory_binding_count_ = 1;
@@ -222,6 +290,7 @@ class Pipelines {
   // The stages the guest's vertex shader runs in (also as the tessellation
   // evaluation shader where the device can), and every guest-facing stage.
   bool tessellation_supported_ = false;
+  bool libraries_enabled_ = false;
   // PixelTexturesPushed.
   bool push_descriptors_ = false;
   uint32_t max_push_descriptors_ = 0;
@@ -239,26 +308,39 @@ class Pipelines {
   std::unordered_map<uint64_t, VkDescriptorSetLayout> texture_set_layouts_;
   // By the four counts, 16 bits each.
   std::unordered_map<uint64_t, std::unique_ptr<Layout>> layouts_;
+  // By the texture set layouts, VK_NULL_HANDLE for a stage left out.
+  std::map<std::pair<VkDescriptorSetLayout, VkDescriptorSetLayout>, VkPipelineLayout>
+      pipeline_layouts_;
   // By a hash of the key, collisions checked on the key.
   std::unordered_multimap<uint64_t, std::pair<RenderPassKey, VkRenderPass>> render_passes_;
   VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   // The map on the command processor thread only; the entries are written by
   // whoever creates them.
-  std::unordered_map<PipelineKey, std::unique_ptr<Entry>, KeyHasher, KeyEqual> pipelines_;
+  EntryMap pipelines_;
+  // The same for the parts of pipelines (PipelineKey::library_part).
+  EntryMap libraries_;
+  uint32_t linked_pipeline_count_ = 0;
   // The keys in pipelines_ (stable while there) made with a variant budget, by
   // pixel shader module, so retiring one doesn't look through every pipeline.
   std::unordered_map<VkShaderModule, std::vector<const PipelineKey*>> variant_pipelines_;
   uint64_t pipeline_request_count_ = 0;
 
+  static constexpr uint32_t kMaxWorkers = 24;
+  static constexpr uint32_t kMaxWorkersInPlay = 8;
   std::vector<std::thread> workers_;
   std::mutex jobs_mutex_;
   std::condition_variable jobs_cv_;
-  // Taken in this order: what draws need, the variants, then the stored
-  // pipelines made ahead at the start (which a cold driver cache can keep busy
-  // for minutes).
+  // Taken in this order: what draws need, the variants and what replaces linked
+  // pipelines, then the stored pipelines made ahead at the start (which a cold
+  // driver cache can keep busy for minutes), then the libraries, by a limited
+  // number of threads.
   std::deque<Job> jobs_;
   std::deque<Job> variant_jobs_;
   std::deque<Job> warmup_jobs_;
+  std::deque<Job> library_jobs_;
+  uint32_t library_jobs_running_ = 0;
+  bool boost_ = false;
+  std::atomic<uint32_t> libraries_left_{0};
   std::atomic<uint32_t> warmup_left_{0};
   std::atomic<std::chrono::steady_clock::time_point> warmup_end_{};
   // Jobs taken by a worker and not done yet; idle_cv_ notified when a worker

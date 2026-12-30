@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -72,7 +73,8 @@ class NativeCommandProcessor : public NullCommandProcessor {
     pipeline_storage_.GetProgress(done, total);
     return true;
   }
-  void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) override;
+  void PrepareShader(const CreatedShader& shader) override;
+  uint32_t AwaitedShaderWork() override;
 
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                  uint32_t frontbuffer_height) override;
@@ -310,6 +312,10 @@ class NativeCommandProcessor : public NullCommandProcessor {
   Shaders shaders_;
   Pipelines pipelines_;
   PipelineStorage pipeline_storage_;
+  // PrepareShader calls not on the command processor thread yet.
+  std::atomic<uint32_t> created_shaders_queued_{0};
+  // The last AwaitedShaderWork.
+  std::atomic<std::chrono::steady_clock::time_point> shader_work_awaited_{};
   Bindings bindings_;
   RenderTargets render_targets_;
   DepthBounds depth_bounds_;
@@ -643,6 +649,8 @@ class NativeCommandProcessor : public NullCommandProcessor {
   bool logged_deferred_aliased_depth_ = false;
   bool bound_dynamic_state_valid_ = false;
   DynamicState bound_dynamic_state_ = {};
+  // With caps().extended_dynamic_state.
+  vulkan::ExtendedDynamicState bound_extended_dynamic_state_ = {};
   // The last draw's render targets from the surface registers and the colour
   // mask: the same registers give the same targets (they live until
   // shutdown), so a draw with them skips the lookups.

@@ -21,6 +21,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
+#include <rex/graphics/vulkan/extended_dynamic_state.h>
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/api.h>
 
@@ -35,6 +36,9 @@ struct DrawStateCaps {
   // Metal can't disable primitive restart for strips (MoltenVK): a strip that
   // doesn't restart has no all-ones index, so keeping it on changes nothing.
   bool strip_restart_always = false;
+  // Topology within its class, face culling, depth and stencil tests are set
+  // with commands (GetExtendedDynamicState) rather than in pipelines.
+  bool extended_dynamic_state = false;
 };
 
 // The fixed-function part of a draw's pipeline (the shaders and the render
@@ -105,6 +109,13 @@ struct PipelineStateInput {
 // drawn yet).
 bool GetPipelineState(const RegisterFile& regs, const PipelineStateInput& input,
                       const DrawStateCaps& caps, PipelineState& state_out);
+
+// What of a draw's state a pipeline is created with: the rest, set with
+// commands, is the same in all of them, so draws differing only in it share a
+// pipeline. The same again for a state it returned.
+PipelineState GetStaticPipelineState(const PipelineState& state, const DrawStateCaps& caps);
+// What GetStaticPipelineState leaves out with caps.extended_dynamic_state.
+vulkan::ExtendedDynamicState GetExtendedDynamicState(const PipelineState& state);
 
 // The state set with vkCmdSet* before a draw.
 struct DynamicState {

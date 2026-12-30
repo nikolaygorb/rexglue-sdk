@@ -51,6 +51,10 @@ namespace {
 constexpr uint32_t kPipelineStorageAPIMagicNative = 0x504B564E;
 // The shortest time between two saves of the driver's cache during play.
 constexpr auto kCacheSaveInterval = std::chrono::seconds(30);
+// For analyzing created shaders at the end of a frame, and of a frame of a
+// loading screen that waits for them.
+constexpr auto kPrepareTime = std::chrono::milliseconds(1);
+constexpr auto kPrepareTimeBoosted = std::chrono::milliseconds(8);
 }  // namespace
 
 PipelineStorage::~PipelineStorage() {
@@ -75,6 +79,13 @@ void PipelineStorage::Shutdown() {
   prepared_.clear();
   prepared_shader_count_ = 0;
   prepared_pipeline_count_ = 0;
+  pixel_variants_.Clear();
+  created_.clear();
+  created_hashes_.clear();
+  likely_variants_.clear();
+  stored_pixel_shaders_.clear();
+  likely_variant_count_ = 0;
+  UpdatePreparingCount();
 }
 
 size_t PipelineStorage::PassPipelineCount() const {
@@ -245,6 +256,9 @@ void PipelineStorage::OnFrameEnd() {
     return;
   }
   QueuePreparedPipelines();
+  PrepareVariants();
+  PrepareStoredPixelShaders();
+  UpdatePreparingCount();
   auto now = std::chrono::steady_clock::now();
   if (warmup_count_ && !pipelines_->warmup_left()) {
     // Until here a cold driver cache costs the frames processor time, and the
@@ -257,6 +271,11 @@ void PipelineStorage::OnFrameEnd() {
   }
   if (now - last_description_flush_ >= kCacheSaveInterval) {
     last_description_flush_ = now;
+    if (const uint32_t linked = pipelines_->linked_pipeline_count();
+        linked != logged_linked_count_) {
+      REXGPU_INFO("Native renderer: {} new pipelines linked from compiled shaders so far", linked);
+      logged_linked_count_ = linked;
+    }
     writer_.RequestFlush(true, true);
   }
   if (now - last_save_ < kCacheSaveInterval) {
@@ -440,7 +459,9 @@ void PipelineStorage::Load(const std::filesystem::path& cache_root, uint32_t tit
     shaders_->TranslateBatch(translations);
   }
 
-  // Every stored pipeline, queued for the workers.
+  // Every stored pipeline, queued for the workers: all the threads, the title
+  // doesn't run yet.
+  SetBoost(true);
   size_t queued = 0, failed = 0;
   std::vector<NativePipelineDescription> awaiting;
   for (const NativePipelineStoredDescription& stored_description : stored) {
@@ -450,6 +471,10 @@ void PipelineStorage::Load(const std::filesystem::path& cache_root, uint32_t tit
       ~ProgressStep() { ahead.fetch_sub(1, std::memory_order_release); }
     } progress_step{progress_ahead_};
     const NativePipelineDescription& description = stored_description.description;
+    if (description.pixel_shader_hash) {
+      pixel_variants_.Add(description.pixel_shader_hash, description.pixel_shader_modification,
+                          description.render_pass);
+    }
     switch (QueueStoredPipeline(description, false)) {
       case Queued::kYes:
         ++queued;
@@ -548,6 +573,15 @@ PipelineStorage::Queued PipelineStorage::QueueStoredPipeline(
                           tessellation_vertex_shader, tessellation_control_shader,
                           description.render_pass, *layout, description.state, true, 0, pending,
                           nullptr, nullptr, true);
+  if (tessellation_vertex_shader == VK_NULL_HANDLE && !description.state.rasterizer_discard) {
+    // For their combinations that aren't stored. The pixel shader's own
+    // pipelines are, so its library is the least urgent.
+    pipelines_->PrepareLibraries(vertex_translation->shader_module(), VK_NULL_HANDLE,
+                                 description.render_pass, *layout, description.state);
+    if (pixel_shader_module != VK_NULL_HANDLE && pipelines_->libraries_enabled()) {
+      stored_pixel_shaders_.push_back({pixel_shader_module, layout, description.render_pass});
+    }
+  }
   return Queued::kYes;
 }
 
@@ -578,14 +612,102 @@ void PipelineStorage::AwaitShaders(std::vector<NativePipelineDescription> pipeli
       }
     }
   }
-  awaits_shaders_.store(!awaiting_.empty(), std::memory_order_relaxed);
+  prepares_shaders_.store(!awaiting_.empty() || pipelines_->libraries_enabled(),
+                          std::memory_order_relaxed);
 }
 
-void PipelineStorage::PrepareShader(bool pixel, std::span<const uint32_t> ucode) {
-  if (awaiting_.empty()) {
-    awaits_shaders_.store(false, std::memory_order_relaxed);
+void PipelineStorage::SetBoost(bool boost) {
+  boost_ = boost;
+  shaders_->SetAheadBoost(boost);
+  pipelines_->SetBoost(boost);
+}
+
+void PipelineStorage::PrepareShader(const CreatedShader& shader) {
+  if (pipeline_cache_path_.empty()) {
+    return;  // Not loaded.
+  }
+  if (!awaiting_.empty()) {
+    PrepareAwaitedShader(shader);
+  }
+  if (!pipelines_->libraries_enabled()) {
+    prepares_shaders_.store(!awaiting_.empty(), std::memory_order_relaxed);
+  } else if (shader.pixel_registers) {
+    const uint64_t hash = XXH3_64bits(shader.ucode.data(), shader.ucode.size_bytes());
+    // One drawn with before has its variants already.
+    if (!pixel_variants_.IsKnown(hash) && created_hashes_.insert(hash).second) {
+      created_.push_back({{shader.ucode.begin(), shader.ucode.end()}, *shader.pixel_registers});
+    }
+  }
+  UpdatePreparingCount();
+}
+
+void PipelineStorage::PrepareVariants() {
+  const auto end = std::chrono::steady_clock::now() + (boost_ ? kPrepareTimeBoosted : kPrepareTime);
+  while (!created_.empty() && std::chrono::steady_clock::now() < end) {
+    const CreatedPixelShader& created = created_.front();
+    if (vulkan::VulkanShader* shader = shaders_->Load(
+            xenos::ShaderType::kPixel, created.ucode.data(), uint32_t(created.ucode.size()))) {
+      uint32_t rank = 0;
+      for (const PixelVariants::Surroundings& surroundings : pixel_variants_.Get(
+               shader->writes_color_targets(), shader->implicit_early_z_write_allowed())) {
+        likely_variants_.push_back(
+            {shader, PixelVariants::GetModification(surroundings, *shader, created.registers),
+             surroundings.render_pass, rank++});
+      }
+    }
+    created_.pop_front();
+  }
+  if (likely_variants_.empty()) {
     return;
   }
+  std::erase_if(likely_variants_, [this, end](const LikelyVariant& variant) {
+    if (std::chrono::steady_clock::now() >= end) {
+      return false;
+    }
+    bool pending = false;
+    vulkan::VulkanShader::VulkanTranslation* translation =
+        shaders_->TranslateAhead(*variant.shader, variant.modification, pending);
+    if (pending) {
+      return false;
+    }
+    const Pipelines::Layout* layout =
+        translation
+            ? pipelines_->GetLayout(
+                  0, 0, uint32_t(variant.shader->GetTextureBindingsAfterTranslation().size()),
+                  uint32_t(variant.shader->GetSamplerBindingsAfterTranslation().size()))
+            : nullptr;
+    if (layout) {
+      pipelines_->PrepareLibraries(VK_NULL_HANDLE, translation->shader_module(),
+                                   variant.render_pass, *layout, PipelineState{}, variant.rank);
+      ++likely_variant_count_;
+    }
+    return true;
+  });
+  if (likely_variants_.empty() && created_.empty()) {
+    REXGPU_INFO("Native renderer: {} variants of new pixel shaders queued ahead of their draws",
+                likely_variant_count_);
+    likely_variant_count_ = 0;
+  }
+}
+
+void PipelineStorage::PrepareStoredPixelShaders() {
+  // A few at a time, so what a new level creates doesn't queue behind them, and
+  // never while a loading screen is held.
+  if (boost_ || !created_.empty() || !likely_variants_.empty() || pipelines_->warmup_left()) {
+    return;
+  }
+  while (!stored_pixel_shaders_.empty() &&
+         pipelines_->libraries_left() < kStoredPixelShadersAtOnce) {
+    const StoredPixelShader& shader = stored_pixel_shaders_.front();
+    pipelines_->PrepareLibraries(VK_NULL_HANDLE, shader.module, shader.render_pass, *shader.layout,
+                                 PipelineState{}, PixelVariants::kMaxPerShader);
+    stored_pixel_shaders_.pop_front();
+  }
+}
+
+void PipelineStorage::PrepareAwaitedShader(const CreatedShader& created) {
+  const bool pixel = created.pixel;
+  const std::span<const uint32_t> ucode = created.ucode;
   bool prepared = false;
   auto prepare = [&](std::span<const uint32_t> words, uint64_t hash) {
     if (!awaited_shaders_.erase(hash)) {
@@ -649,6 +771,10 @@ void PipelineStorage::StoreShader(const Shader& shader) {
 }
 
 void PipelineStorage::StorePipeline(const NativePipelineDescription& description) {
+  if (description.pixel_shader_hash) {
+    pixel_variants_.Add(description.pixel_shader_hash, description.pixel_shader_modification,
+                        description.render_pass);
+  }
   if (!writer_.is_active()) {
     return;
   }

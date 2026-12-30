@@ -271,6 +271,7 @@ if(REXGLUE_USE_VULKAN)
         native/memexport.cpp
         native/pipeline_storage.cpp
         native/pipelines.cpp
+        native/pixel_variants.cpp
         native/present.cpp
         native/primitive_processor.cpp
         native/render_targets.cpp

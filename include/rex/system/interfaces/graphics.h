@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 
+#include <rex/graphics/created_shader.h>
 #include <rex/system/xtypes.h>
 
 // Forward declarations
@@ -134,14 +135,14 @@ class IGraphicsSystem {
   }
 
   // The title has created a shader (rex/graphics/title_shader.h): what is
-  // stored for it can be made before its first draw. ucode: big-endian, before
-  // Direct3D writes a vertex declaration into it; only read during the call.
-  // Any thread.
-  virtual void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) {
-    (void)pixel;
-    (void)ucode;
-    (void)dword_count;
-  }
+  // stored for it, or foreseen, can be made before its first draw. Its words
+  // are only read during the call. Any thread.
+  virtual void PrepareShader(const graphics::CreatedShader& shader) { (void)shader; }
+
+  // How much of what PrepareShader started isn't made yet, for a title that
+  // waits for it now (behind a loading screen): it is made faster for as long
+  // as this is called. Any thread.
+  virtual uint32_t AwaitedShaderWork() { return 0; }
 };
 
 }  // namespace rex::system

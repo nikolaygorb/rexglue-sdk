@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <span>
@@ -24,15 +25,20 @@
 #include <unordered_set>
 #include <vector>
 
+#include <rex/graphics/created_shader.h>
 #include <rex/graphics/native/draw_state.h>
 #include <rex/graphics/native/pass_pipelines.h>
 #include <rex/graphics/native/pipelines.h>
+#include <rex/graphics/native/pixel_variants.h>
 #include <rex/graphics/pipeline/shader/recipes.h>
 #include <rex/graphics/pipeline/shader/storage.h>
 #include <rex/graphics/vulkan/pipeline_cache_file.h>
 
 namespace rex::graphics {
 class Shader;
+namespace vulkan {
+class VulkanShader;
+}  // namespace vulkan
 }  // namespace rex::graphics
 
 namespace rex::graphics::native {
@@ -145,14 +151,25 @@ class PipelineStorage {
   // A pipeline a draw has just requested for the first time.
   void StorePipeline(const NativePipelineDescription& description);
 
-  // Whether some stored pipelines wait for a shader that isn't stored. Any
+  // Whether PrepareShader does anything: some stored pipelines wait for a
+  // shader that isn't stored, or shaders are compiled into libraries. Any
   // thread.
-  bool awaits_shaders() const { return awaits_shaders_.load(std::memory_order_relaxed); }
-  // The title has created a shader (ucode: big-endian, before Direct3D writes
-  // a vertex declaration into it): what draws will use of it is stored, and
-  // the stored pipelines that waited for it are made in the background,
-  // before their first draws.
-  void PrepareShader(bool pixel, std::span<const uint32_t> ucode);
+  bool prepares_shaders() const { return prepares_shaders_.load(std::memory_order_relaxed); }
+  // The title has created a shader. What draws will use of it is stored, and
+  // the stored pipelines that waited for it are made in the background, before
+  // their first draws. A pixel shader without any is compiled alone, in the
+  // variants draws are likely to ask for.
+  void PrepareShader(const CreatedShader& shader);
+  // Of all this, what isn't made yet, the stored pipelines included. Any
+  // thread.
+  uint32_t GetPendingCount() const {
+    return pipelines_ ? preparing_count_.load(std::memory_order_acquire) +
+                            pipelines_->warmup_left() + pipelines_->libraries_left()
+                      : 0;
+  }
+  // The title waits for it now: made faster. So does Load, until the title's
+  // first frame.
+  void SetBoost(bool boost);
 
   // Flush shader and pipeline descriptions periodically. After new pipelines,
   // while the pipeline workers are idle, save a bounded driver cache in the
@@ -191,7 +208,13 @@ class PipelineStorage {
   // title creates them.
   void AwaitShaders(std::vector<NativePipelineDescription> pipelines,
                     const std::filesystem::path& recipes_path);
+  void PrepareAwaitedShader(const CreatedShader& shader);
   void QueuePreparedPipelines();
+  // Chooses the variants of created pixel shaders, for a limited time, and
+  // queues those translated.
+  void PrepareVariants();
+  // The libraries of stored_pixel_shaders_, when nothing else is left.
+  void PrepareStoredPixelShaders();
   void FinishSave();
   // The passes' pipelines used in earlier runs, made on this thread.
   void ReadPassPipelines();
@@ -240,11 +263,47 @@ class PipelineStorage {
   // Of awaited vertex shaders, by ShaderRecipe::key.
   std::unordered_multimap<uint64_t, ShaderRecipe> awaited_recipes_;
   // True until the first Load says otherwise: the title may be faster.
-  std::atomic<bool> awaits_shaders_{true};
+  std::atomic<bool> prepares_shaders_{true};
   // Their shaders have come: being translated.
   std::vector<NativePipelineDescription> prepared_;
   uint32_t prepared_shader_count_ = 0;
   uint32_t prepared_pipeline_count_ = 0;
+
+  // The variants drawn with, and those made ahead of the draws.
+  PixelVariants pixel_variants_;
+  struct CreatedPixelShader {
+    std::vector<uint32_t> ucode;
+    CreatedPixelShaderRegisters registers;
+  };
+  std::deque<CreatedPixelShader> created_;
+  // Of all in created_, once each: titles create them again in every level.
+  std::unordered_set<uint64_t> created_hashes_;
+  struct LikelyVariant {
+    vulkan::VulkanShader* shader;
+    uint64_t modification;
+    Pipelines::RenderPassKey render_pass;
+    // Among those of the shader, the likeliest first.
+    uint32_t rank;
+  };
+  // Being translated.
+  std::vector<LikelyVariant> likely_variants_;
+  uint32_t likely_variant_count_ = 0;
+  // Of the stored pipelines, their libraries not asked for yet.
+  static constexpr uint32_t kStoredPixelShadersAtOnce = 8;
+  struct StoredPixelShader {
+    VkShaderModule module;
+    const Pipelines::Layout* layout;
+    Pipelines::RenderPassKey render_pass;
+  };
+  std::deque<StoredPixelShader> stored_pixel_shaders_;
+  // Of prepared_, created_ and likely_variants_.
+  std::atomic<uint32_t> preparing_count_{0};
+  void UpdatePreparingCount() {
+    preparing_count_.store(uint32_t(prepared_.size() + created_.size() + likely_variants_.size()),
+                           std::memory_order_release);
+  }
+  bool boost_ = false;
+  uint32_t logged_linked_count_ = 0;
 };
 
 }  // namespace rex::graphics::native

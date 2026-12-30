@@ -43,11 +43,10 @@ class Pipelines;
 // Initialize. Shaders are the SDK's VulkanShader: the translated bindings
 // are the translator's (set 0 shared memory, set 1 the constant buffers, sets
 // 2 and 3 the vertex and pixel textures with their samplers after them).
-// Translation happens on the first draw of each modification: on a
-// background thread with its own translator when the caller allows it (the
-// draw is skipped until it is done, as pipelines), else on the command
-// processor thread. Stored translations are made in parallel at start
-// (TranslateBatch).
+// Translation happens on the first draw of each modification: on background
+// threads with their own translators when the caller allows it (the draw is
+// skipped until it is done, as pipelines), else on the command processor
+// thread. Stored translations are made in parallel at start (TranslateBatch).
 class Shaders {
  public:
   Shaders() = default;
@@ -102,7 +101,7 @@ class Shaders {
                                                     bool allow_async = false,
                                                     uint32_t wait_ms = 0,
                                                     bool* pending_out = nullptr);
-  // For a draw expected later: on the background thread, after what draws wait
+  // For a draw expected later: on the background threads, after what draws wait
   // for, until a draw asks for it. nullptr with pending set until done.
   vulkan::VulkanShader::VulkanTranslation* TranslateAhead(vulkan::VulkanShader& shader,
                                                          uint64_t modification, bool& pending);
@@ -130,8 +129,11 @@ class Shaders {
   // Translations made in parallel now, one thread per shader at a time (each
   // with its own translator), as the SDK's backends do with stored ones.
   void TranslateBatch(const std::vector<std::pair<vulkan::VulkanShader*, uint64_t>>& translations);
-  // Until the background thread has nothing to translate.
+  // Until the background threads have nothing to translate.
   void AwaitIdle();
+  // All the background threads may make translations ahead (the title waits for
+  // them behind a loading screen), or only a half of them.
+  void SetAheadBoost(bool boost);
 
  private:
   // The shader with this microcode, by its hash (words: a stable copy).
@@ -145,7 +147,7 @@ class Shaders {
       vulkan::VulkanShader::VulkanTranslation* translation, bool allow_async, uint32_t wait_ms,
       bool* pending_out, bool ahead = false);
   void WorkerMain();
-  void StopWorker();
+  void StopWorkers();
 
   const ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   bool depth_only_float24_attempted_[2] = {};
@@ -156,8 +158,8 @@ class Shaders {
 
   // Background translation. The command processor thread creates the
   // translation objects (the shader's map) and reads one only once its done
-  // flag is set; the worker writes only the translations queued, one at a
-  // time (a shader's first translation sets its bindings).
+  // flag is set; the workers write only the translations queued, those of one
+  // shader one at a time (its first translation sets its bindings).
   struct AsyncTranslation {
     std::atomic<bool> done{false};
     bool succeeded = false;
@@ -167,18 +169,26 @@ class Shaders {
   struct TranslationJob {
     vulkan::VulkanShader::VulkanTranslation* translation;
     AsyncTranslation* state;
+    // From ahead_jobs_.
+    bool ahead = false;
   };
   std::unordered_map<const void*, std::unique_ptr<AsyncTranslation>> async_translations_;
   // Of which TranslateAhead was asked for translations.
   std::unordered_set<const Shader*> ahead_shaders_;
-  std::thread worker_;
+  // Under jobs_mutex_: takes the next job whose shader no worker has; false if
+  // there is none for now.
+  bool TakeJobForWorker(TranslationJob& job_out);
+  std::vector<std::thread> workers_;
   std::mutex jobs_mutex_;
   std::condition_variable jobs_cv_;
   std::deque<TranslationJob> jobs_;
   std::deque<TranslationJob> texture_format_jobs_;
   std::deque<TranslationJob> ahead_jobs_;
-  bool worker_busy_ = false;
-  bool worker_exit_ = false;
+  // Being translated now, and how many of them ahead.
+  std::vector<const Shader*> busy_shaders_;
+  uint32_t ahead_jobs_running_ = 0;
+  bool ahead_boost_ = false;
+  bool workers_exit_ = false;
   std::condition_variable done_cv_;
   // Per xenos::ShaderType (vertex, pixel), by the XXH3 of the microcode.
   std::unordered_map<uint64_t, std::unique_ptr<vulkan::VulkanShader>> shaders_[2];

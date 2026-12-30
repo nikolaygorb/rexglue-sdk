@@ -762,17 +762,26 @@ void NativeCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   }
 }
 
-void NativeCommandProcessor::PrepareShader(bool pixel, const uint32_t* ucode,
-                                           uint32_t dword_count) {
-  if (!pipeline_storage_.awaits_shaders()) {
+void NativeCommandProcessor::PrepareShader(const CreatedShader& shader) {
+  if (!pipeline_storage_.prepares_shaders()) {
     return;
   }
+  created_shaders_queued_.fetch_add(1, std::memory_order_relaxed);
   // The title may write a vertex declaration into it before it is looked at.
-  CallInThread([this, pixel, words = std::vector<uint32_t>(ucode, ucode + dword_count)] {
+  CallInThread([this, pixel = shader.pixel, registers = shader.pixel_registers,
+                words = std::vector<uint32_t>(shader.ucode.begin(), shader.ucode.end())] {
     if (context_ready_) {
-      pipeline_storage_.PrepareShader(pixel, words);
+      pipeline_storage_.PrepareShader({pixel, words, registers});
     }
+    created_shaders_queued_.fetch_sub(1, std::memory_order_release);
   });
+}
+
+uint32_t NativeCommandProcessor::AwaitedShaderWork() {
+  shader_work_awaited_.store(std::chrono::steady_clock::now(), std::memory_order_relaxed);
+  // First what isn't handed over yet: counted twice then, not missed.
+  const uint32_t queued = created_shaders_queued_.load(std::memory_order_acquire);
+  return queued + pipeline_storage_.GetPendingCount();
 }
 
 Shader* NativeCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
@@ -1310,6 +1319,11 @@ void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   primitive_processor_->EndFrame();
   bindings_.EndFrame(frame_end_submission);
   composites_.EndFrame(frame_ + 1);
+  // Titles ask every frame, or more often, while they wait.
+  constexpr auto kAwaitedFor = std::chrono::milliseconds(250);
+  pipeline_storage_.SetBoost(std::chrono::steady_clock::now() -
+                                 shader_work_awaited_.load(std::memory_order_relaxed) <
+                             kAwaitedFor);
   pipeline_storage_.OnFrameEnd();
   memexport_readback_.EndFrame(frame_ + 1);
   readback_.EndFrame(frame_ + 1);
@@ -4532,6 +4546,8 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     LogDrawOnce(kDrawLogTopology, "a draw of an unexpected host primitive type is skipped");
     return true;
   }
+  const PipelineState static_pipeline_state =
+      GetStaticPipelineState(pipeline_state, pipelines_.caps());
   const uint32_t layout_counts[4] = {
       uint32_t(vertex_shader->GetTextureBindingsAfterTranslation().size()),
       uint32_t(vertex_shader->GetSamplerBindingsAfterTranslation().size()),
@@ -4581,7 +4597,7 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     if (memo.pipeline != VK_NULL_HANDLE && memo.render_pass == render_pass &&
         memo.pipeline_layout == layout->pipeline_layout &&
         !std::memcmp(memo.modules, modules, sizeof(modules)) &&
-        !std::memcmp(&memo.state, &pipeline_state, sizeof(pipeline_state))) {
+        !std::memcmp(&memo.state, &static_pipeline_state, sizeof(static_pipeline_state))) {
       if (exact_memo) {
         ++stats_exact_pipeline_memo_hits_;
       }
@@ -4591,15 +4607,14 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
       return memo.pipeline;
     }
-    VkPipeline result = pipelines_.GetPipeline(modules[0], modules[1], modules[2], modules[3],
-                                               render_pass_key, *layout, pipeline_state,
-                                               allow_async, wait_ms, pending, requested_first,
-                                               variant_budget);
+    VkPipeline result = pipelines_.GetPipeline(
+        modules[0], modules[1], modules[2], modules[3], render_pass_key, *layout,
+        static_pipeline_state, allow_async, wait_ms, pending, requested_first, variant_budget);
     if (result != VK_NULL_HANDLE) {
       std::memcpy(memo.modules, modules, sizeof(modules));
       memo.render_pass = render_pass;
       memo.pipeline_layout = layout->pipeline_layout;
-      memo.state = pipeline_state;
+      memo.state = static_pipeline_state;
       memo.pipeline = result;
     }
     return result;
@@ -5631,6 +5646,16 @@ bool NativeCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
               dynamic_state.stencil_write_mask);
   set_stencil(&CommandRecorder::CmdVkSetStencilReference, bound_state.stencil_reference,
               dynamic_state.stencil_reference);
+  if (pipelines_.caps().extended_dynamic_state) {
+    const vulkan::ExtendedDynamicState extended_state = GetExtendedDynamicState(pipeline_state);
+    const uint32_t changed_parts =
+        dynamic_state_all ? uint32_t(vulkan::ExtendedDynamicState::kAllParts)
+                          : extended_state.GetChangedParts(bound_extended_dynamic_state_);
+    if (changed_parts) {
+      command_buffer->CmdVkSetExtendedDynamicState(extended_state, changed_parts);
+      bound_extended_dynamic_state_ = extended_state;
+    }
+  }
   bound_dynamic_state_ = dynamic_state;
   bound_dynamic_state_valid_ = true;
   // The fetch constants sampled from a scaled composite: the shaders scale

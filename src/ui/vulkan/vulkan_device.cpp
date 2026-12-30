@@ -497,6 +497,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   bool ext_NV_compute_shader_derivatives = false;
   bool ext_KHR_shader_maximal_reconvergence = false;
   bool ext_KHR_shader_quad_control = false;
+  bool ext_KHR_pipeline_library = false;
+  bool ext_EXT_graphics_pipeline_library = false;
   if (with_gpu_emulation) {
     // #15.
     XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_sampler_mirror_clamp_to_edge, 1, 2)
@@ -521,6 +523,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       // #81. Descriptor sets written into the command buffer (the native
       // renderer's pixel shader textures).
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_push_descriptor)
+      // #291, #321. Shaders compiled before the pipelines using them are known
+      // (the native renderer). The second requires the first.
+      XE_UI_VULKAN_LOCAL_EXTENSION(KHR_pipeline_library)
+      XE_UI_VULKAN_LOCAL_EXTENSION(EXT_graphics_pipeline_library)
       // #252.
       XE_UI_VULKAN_LOCAL_EXTENSION(EXT_fragment_shader_interlock)
       // #55.
@@ -592,6 +598,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
   }
 
+  if (ext_EXT_graphics_pipeline_library && !ext_KHR_pipeline_library) {
+    std::erase_if(enabled_extensions, [](const char* name) {
+      return std::strcmp(name, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) == 0;
+    });
+    ext_EXT_graphics_pipeline_library = false;
+  }
   if (ext_KHR_shader_quad_control && !ext_KHR_shader_maximal_reconvergence) {
     std::erase_if(enabled_extensions, [](const char* name) {
       return std::strcmp(name, VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME) == 0;
@@ -675,6 +687,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
   VkPhysicalDevicePushDescriptorPropertiesKHR properties_KHR_push_descriptor = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+  VulkanFeatures<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT>
+      features_EXT_graphics_pipeline_library;
+  VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT properties_EXT_graphics_pipeline_library = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
   VulkanFeatures<VkPhysicalDeviceRobustness2FeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT>
       features_EXT_robustness2;
@@ -751,6 +768,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (device->extensions_.ext_KHR_push_descriptor) {
       properties_KHR_push_descriptor.pNext = properties_2.pNext;
       properties_2.pNext = &properties_KHR_push_descriptor;
+    }
+    if (ext_EXT_graphics_pipeline_library) {
+      features_EXT_graphics_pipeline_library.Link(supported_features_2, device_create_info);
+      properties_EXT_graphics_pipeline_library.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_EXT_graphics_pipeline_library;
     }
     if (device->extensions_.ext_EXT_conditional_rendering) {
       features_EXT_conditional_rendering.Link(supported_features_2, device_create_info);
@@ -1098,6 +1120,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
       XE_UI_VULKAN_FEATURE_2(features_1_3, dynamicRendering);
+      XE_UI_VULKAN_FEATURE_IMPLIED(extendedDynamicState);
     }
   } else {
     if (ext_1_3_KHR_dynamic_rendering) {
@@ -1201,6 +1224,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   if (device->extensions_.ext_KHR_push_descriptor) {
     XE_UI_VULKAN_PROPERTY_2(properties_KHR_push_descriptor, maxPushDescriptors)
+  }
+
+  // Without fast linking a draw would wait for the link as for a compilation.
+  if (properties_EXT_graphics_pipeline_library.graphicsPipelineLibraryFastLinking) {
+    XE_UI_VULKAN_FEATURE_2(features_EXT_graphics_pipeline_library, graphicsPipelineLibrary)
   }
 
   if (device->extensions_.ext_EXT_robustness2) {
@@ -1384,6 +1412,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #include <rex/ui/vulkan/functions/device_1_2_ext_host_query_reset.inc>
   }
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
+#include <rex/ui/vulkan/functions/device_1_3_ext_extended_dynamic_state.inc>
 #include <rex/ui/vulkan/functions/device_1_3_khr_dynamic_rendering.inc>
 #include <rex/ui/vulkan/functions/device_1_3_khr_maintenance4.inc>
   }

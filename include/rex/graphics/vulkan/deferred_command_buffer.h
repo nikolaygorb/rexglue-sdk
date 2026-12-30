@@ -18,6 +18,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/util/default_init_allocator.h>
+#include <rex/graphics/vulkan/extended_dynamic_state.h>
 #include <rex/math.h>
 #include <rex/ui/gpu_breadcrumbs.h>
 #include <rex/ui/vulkan/api.h>
@@ -578,6 +579,15 @@ class DeferredCommandBuffer {
     args.depth_bias_exact = depth_bias_exact ? VK_TRUE : VK_FALSE;
   }
 
+  // The given parts (ExtendedDynamicState::Part) of the state, where the device
+  // has extendedDynamicState.
+  void CmdVkSetExtendedDynamicState(const ExtendedDynamicState& state, uint32_t parts) {
+    auto& args = *reinterpret_cast<ArgsVkSetExtendedDynamicState*>(
+        WriteCommand(Command::kVkSetExtendedDynamicState, sizeof(ArgsVkSetExtendedDynamicState)));
+    args.state = state;
+    args.parts = parts;
+  }
+
   void CmdVkSetScissor(uint32_t first_scissor, uint32_t scissor_count, const VkRect2D* scissors) {
     const size_t header_size = rex::align(sizeof(ArgsVkSetScissor), alignof(VkRect2D));
     uint8_t* args_ptr = reinterpret_cast<uint8_t*>(
@@ -653,6 +663,7 @@ class DeferredCommandBuffer {
     kVkSetBlendConstants,
     kVkSetDepthBias,
     kVkSetDepthBias2EXT,
+    kVkSetExtendedDynamicState,
     kVkSetScissor,
     kVkSetStencilCompareMask,
     kVkSetStencilReference,
@@ -910,6 +921,11 @@ class DeferredCommandBuffer {
     float depth_bias_slope_factor;
     VkDepthBiasRepresentationEXT depth_bias_representation;
     VkBool32 depth_bias_exact;
+  };
+
+  struct ArgsVkSetExtendedDynamicState {
+    ExtendedDynamicState state;
+    uint32_t parts;
   };
 
   struct ArgsVkSetScissor {

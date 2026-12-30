@@ -30,6 +30,24 @@ TEST_CASE("A mandatory draw claims one queued pipeline without draining unrelate
   CHECK_FALSE(rex::graphics::TakeQueuedPipelineJob(queue, &wanted));
 }
 
+TEST_CASE("The first guess for every shader is compiled before the second for any", "[graphics][pipeline_wait]") {
+  struct Job {
+    int shader;
+    uint32_t rank;
+  };
+  std::deque<Job> queue;
+  for (int shader = 0; shader < 3; ++shader) {
+    for (uint32_t rank = 0; rank < 2; ++rank) {
+      rex::graphics::QueuePipelineJobByRank(queue, Job{shader, rank});
+    }
+  }
+  REQUIRE(queue.size() == 6);
+  for (int i = 0; i < 6; ++i) {
+    CHECK(queue[i].shader == i % 3);
+    CHECK(queue[i].rank == uint32_t(i / 3));
+  }
+}
+
 using rex::graphics::WaitForPipelineCreation;
 
 TEST_CASE("A ready pipeline is taken without waiting", "[graphics][pipeline_wait]") {

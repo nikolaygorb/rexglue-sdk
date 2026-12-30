@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/graphics/created_shader.h>
 #include <rex/graphics/frame_stats.h>
 #include <rex/graphics/readback_slot.h>
 #include <rex/graphics/register_draw.h>
@@ -210,12 +211,9 @@ class CommandProcessor {
     (void)total;
     return false;
   }
-  // IGraphicsSystem::PrepareShader. Any thread.
-  virtual void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) {
-    (void)pixel;
-    (void)ucode;
-    (void)dword_count;
-  }
+  // IGraphicsSystem::PrepareShader, AwaitedShaderWork. Any thread.
+  virtual void PrepareShader(const CreatedShader& shader) { (void)shader; }
+  virtual uint32_t AwaitedShaderWork() { return 0; }
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);

@@ -40,6 +40,19 @@ REXCVAR_DEFINE_BOOL(native_push_descriptors, true, "GPU",
                     "descriptor set for each new combination; off: descriptor sets. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(native_extended_dynamic_state, true, "GPU",
+                    "Native renderer: face culling, depth and stencil tests are set with commands "
+                    "instead of being a part of each pipeline, so fewer pipelines are compiled. "
+                    "Needs Vulkan 1.3. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(native_pipeline_libraries, true, "GPU",
+                    "Native renderer: shaders are compiled on their own when the game loads them, "
+                    "and a new combination of them is linked at its first draw instead of being "
+                    "compiled. Needs VK_EXT_graphics_pipeline_library and "
+                    "native_extended_dynamic_state. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex::graphics::native {
 
 namespace util = ui::vulkan::util;
@@ -94,6 +107,14 @@ bool Pipelines::Initialize(Submitter& submitter) {
 #if REX_PLATFORM_MAC
   caps_.strip_restart_always = true;
 #endif
+  caps_.extended_dynamic_state =
+      properties.extendedDynamicState && REXCVAR_GET(native_extended_dynamic_state);
+  // Without the dynamic state a library would be of one state, and rarely the
+  // one drawn with.
+  libraries_enabled_ = properties.graphicsPipelineLibrary && caps_.extended_dynamic_state &&
+                       REXCVAR_GET(native_pipeline_libraries);
+  REXGPU_INFO("Native renderer: extended dynamic state {}, pipeline libraries {}",
+              caps_.extended_dynamic_state ? "on" : "off", libraries_enabled_ ? "on" : "off");
   push_descriptors_ = REXCVAR_GET(native_push_descriptors) &&
                       vulkan_device->extensions().ext_KHR_push_descriptor &&
                       dfn.vkCmdPushDescriptorSetKHR != nullptr;
@@ -171,9 +192,9 @@ bool Pipelines::Initialize(Submitter& submitter) {
   }
 
   // Background creation: 3/4 of the logical processors (as the SDK's D3D11
-  // backend), at least 1, at most 8.
+  // backend), at least 1. At most kMaxWorkersInPlay at once unless boosted.
   uint32_t hardware_threads = std::max(std::thread::hardware_concurrency(), 1u);
-  uint32_t worker_count = std::clamp(hardware_threads * 3 / 4, 1u, 8u);
+  uint32_t worker_count = std::clamp(hardware_threads * 3 / 4, 1u, kMaxWorkers);
   workers_exit_ = false;
   for (uint32_t i = 0; i < worker_count; ++i) {
     workers_.emplace_back([this]() { WorkerMain(); });
@@ -186,23 +207,50 @@ void Pipelines::WorkerMain() {
     Job job;
     {
       std::unique_lock<std::mutex> lock(jobs_mutex_);
-      jobs_cv_.wait(lock, [this]() {
-        return workers_exit_ || !jobs_.empty() || !variant_jobs_.empty() ||
-               !warmup_jobs_.empty();
+      std::deque<Job>* queue = nullptr;
+      jobs_cv_.wait(lock, [&]() {
+        queue = GetQueueForWorker();
+        return workers_exit_ || queue;
       });
       if (workers_exit_) {
         return;
       }
-      auto& queue = !jobs_.empty()           ? jobs_
-                    : !variant_jobs_.empty() ? variant_jobs_
-                                             : warmup_jobs_;
-      job = queue.front();
-      queue.pop_front();
-      job.entry->warmup_queued = false;
+      job = queue->front();
+      queue->pop_front();
+      job.entry->made_ahead_queued = false;
       ++jobs_running_;
+      library_jobs_running_ += uint32_t(job.library_ahead);
     }
     RunJob(job);
   }
+}
+
+std::deque<Pipelines::Job>* Pipelines::GetQueueForWorker() {
+  // Outside of loading, the game needs the processor.
+  const uint32_t threads =
+      boost_ ? uint32_t(workers_.size()) : std::min(uint32_t(workers_.size()), kMaxWorkersInPlay);
+  if (jobs_running_ >= threads) {
+    return nullptr;
+  }
+  for (std::deque<Job>* queue : {&jobs_, &variant_jobs_, &warmup_jobs_}) {
+    if (!queue->empty()) {
+      return queue;
+    }
+  }
+  const uint32_t library_threads = boost_ ? threads : std::max(threads / 2, uint32_t(1));
+  return !library_jobs_.empty() && library_jobs_running_ < library_threads ? &library_jobs_
+                                                                           : nullptr;
+}
+
+void Pipelines::SetBoost(bool boost) {
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    if (boost_ == boost) {
+      return;
+    }
+    boost_ = boost;
+  }
+  jobs_cv_.notify_all();
 }
 
 void Pipelines::RunJob(const Job& job) {
@@ -217,9 +265,13 @@ void Pipelines::RunJob(const Job& job) {
     warmup_end_.store(std::chrono::steady_clock::now(), std::memory_order_relaxed);
     warmup_left_.fetch_sub(1, std::memory_order_release);
   }
+  if (job.library_ahead) {
+    libraries_left_.fetch_sub(1, std::memory_order_release);
+  }
   {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
     --jobs_running_;
+    library_jobs_running_ -= uint32_t(job.library_ahead);
   }
   idle_cv_.notify_all();
 }
@@ -231,11 +283,15 @@ bool Pipelines::ClaimQueuedJob(Entry* entry) {
     job = TakeQueuedPipelineJob(jobs_, entry);
     if (!job) job = TakeQueuedPipelineJob(warmup_jobs_, entry);
     if (!job) job = TakeQueuedPipelineJob(variant_jobs_, entry);
+    if (!job) job = TakeQueuedPipelineJob(library_jobs_, entry);
     if (!job) return false;  // Already being compiled, or finished.
-    entry->warmup_queued = false;
+    entry->made_ahead_queued = false;
     ++jobs_running_;
+    library_jobs_running_ += uint32_t(job->library_ahead);
   }
   RunJob(*job);
+  // No worker finished it, one may be waiting for its place.
+  jobs_cv_.notify_one();
   return true;
 }
 
@@ -252,40 +308,62 @@ bool Pipelines::IsIdle() {
   return jobs_.empty() && variant_jobs_.empty() && warmup_jobs_.empty() && !jobs_running_;
 }
 
-void Pipelines::PromoteWarmup(Entry* entry, bool variant) {
-  std::lock_guard<std::mutex> lock(jobs_mutex_);
-  if (!entry->warmup_queued) {
-    return;
+void Pipelines::PromoteMadeAhead(Entry* entry, bool variant) {
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    if (!entry->made_ahead_queued) {
+      return;
+    }
+    entry->made_ahead_queued = false;
+    std::optional<Job> job = TakeQueuedPipelineJob(warmup_jobs_, entry);
+    if (!job) job = TakeQueuedPipelineJob(library_jobs_, entry);
+    if (!job) {
+      return;
+    }
+    if (variant) {
+      variant_jobs_.push_back(*job);
+    } else {
+      jobs_.push_front(*job);
+    }
   }
-  entry->warmup_queued = false;
-  auto it = std::find_if(warmup_jobs_.begin(), warmup_jobs_.end(),
-                         [entry](const Job& job) { return job.entry == entry; });
-  if (it == warmup_jobs_.end()) {
-    return;
+  // The threads may all be waiting for a library to be allowed.
+  jobs_cv_.notify_one();
+}
+
+bool Pipelines::AwaitEntry(Entry* entry, uint32_t wait_ms) {
+  auto done = [entry]() { return entry->done.load(std::memory_order_acquire); };
+  if (done()) {
+    return true;
   }
-  Job job = *it;
-  warmup_jobs_.erase(it);
-  if (variant) {
-    variant_jobs_.push_back(job);
-  } else {
-    jobs_.push_front(job);
+  const bool until_done = wait_ms == uint32_t(kPipelineWaitUntilCreated);
+  if (until_done && ClaimQueuedJob(entry)) {
+    return true;
   }
+  PromoteMadeAhead(entry, false);
+  std::unique_lock<std::mutex> lock(done_mutex_);
+  if (until_done) {
+    done_cv_.wait(lock, done);
+    return true;
+  }
+  return wait_ms ? done_cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), done) : done();
 }
 
 void Pipelines::DropWarmup() {
-  std::deque<Job> dropped;
+  std::deque<Job> dropped, dropped_libraries;
   {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
     dropped.swap(warmup_jobs_);
+    dropped_libraries.swap(library_jobs_);
   }
-  if (dropped.empty()) {
-    return;
-  }
-  warmup_left_.fetch_sub(uint32_t(dropped.size()), std::memory_order_relaxed);
   // Not started, so no worker holds their entries, and only this thread looks
-  // the map up: forgotten, a draw that needs one later creates it again.
+  // the maps up: forgotten, a draw that needs one later creates it again.
+  warmup_left_.fetch_sub(uint32_t(dropped.size()), std::memory_order_relaxed);
   for (const Job& job : dropped) {
     pipelines_.erase(job.key);
+  }
+  libraries_left_.fetch_sub(uint32_t(dropped_libraries.size()), std::memory_order_relaxed);
+  for (const Job& job : dropped_libraries) {
+    libraries_.erase(job.key);
   }
   idle_cv_.notify_all();
 }
@@ -356,16 +434,13 @@ void Pipelines::StopWorkers() {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
     workers_exit_ = true;
     // Not started: their entries stay without a pipeline.
-    uint32_t warmup_dropped = uint32_t(warmup_jobs_.size());
-    for (const std::deque<Job>* queue : {&jobs_, &variant_jobs_}) {
+    for (std::deque<Job>* queue : {&jobs_, &variant_jobs_, &warmup_jobs_, &library_jobs_}) {
       for (const Job& job : *queue) {
-        warmup_dropped += uint32_t(job.warmup);  // Promoted from the warm-up.
+        warmup_left_.fetch_sub(uint32_t(job.warmup), std::memory_order_relaxed);
+        libraries_left_.fetch_sub(uint32_t(job.library_ahead), std::memory_order_relaxed);
       }
+      queue->clear();
     }
-    warmup_left_.fetch_sub(warmup_dropped, std::memory_order_relaxed);
-    jobs_.clear();
-    variant_jobs_.clear();
-    warmup_jobs_.clear();
   }
   jobs_cv_.notify_all();
   for (std::thread& worker : workers_) {
@@ -381,14 +456,16 @@ void Pipelines::Shutdown() {
   // Before anything they use is destroyed.
   StopWorkers();
   jobs_running_ = 0;
+  library_jobs_running_ = 0;
+  boost_ = false;
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
   if (vulkan_device) {
     const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
     const VkDevice device = vulkan_device->device();
-    for (auto& [key, entry] : pipelines_) {
-      VkPipeline pipeline = entry->pipeline.load(std::memory_order_acquire);
-      if (pipeline != VK_NULL_HANDLE) {
-        dfn.vkDestroyPipeline(device, pipeline, nullptr);
+    for (EntryMap* entries : {&pipelines_, &libraries_}) {
+      for (auto& [key, entry] : *entries) {
+        dfn.vkDestroyPipeline(device, entry->linked, nullptr);
+        dfn.vkDestroyPipeline(device, entry->pipeline.load(std::memory_order_acquire), nullptr);
       }
     }
     util::DestroyAndNullHandle(dfn.vkDestroyPipelineCache, device, pipeline_cache_);
@@ -403,8 +480,8 @@ void Pipelines::Shutdown() {
     for (auto& [hash, render_pass] : render_passes_) {
       dfn.vkDestroyRenderPass(device, render_pass.second, nullptr);
     }
-    for (auto& [key, layout] : layouts_) {
-      dfn.vkDestroyPipelineLayout(device, layout->pipeline_layout, nullptr);
+    for (auto& [key, pipeline_layout] : pipeline_layouts_) {
+      dfn.vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
     }
     for (auto& [key, set_layout] : texture_set_layouts_) {
       dfn.vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
@@ -416,12 +493,15 @@ void Pipelines::Shutdown() {
   }
   variant_pipelines_.clear();
   pipelines_.clear();
+  libraries_.clear();
+  linked_pipeline_count_ = 0;
   pipeline_request_count_ = 0;
   tessellation_vertex_shader_attempted_[0] = false;
   tessellation_vertex_shader_attempted_[1] = false;
   tessellation_control_shaders_.clear();
   render_passes_.clear();
   layouts_.clear();
+  pipeline_layouts_.clear();
   texture_set_layouts_.clear();
   submitter_ = nullptr;
 }
@@ -468,6 +548,38 @@ VkDescriptorSetLayout Pipelines::GetTextureSetLayout(bool vertex, uint32_t textu
   return set_layout;
 }
 
+VkPipelineLayout Pipelines::GetPipelineLayout(VkDescriptorSetLayout textures_vertex,
+                                              VkDescriptorSetLayout textures_pixel) {
+  const auto [it, inserted] =
+      pipeline_layouts_.try_emplace({textures_vertex, textures_pixel}, VK_NULL_HANDLE);
+  if (!inserted) {
+    return it->second;
+  }
+  VkDescriptorSetLayout set_layouts[SpirvShaderTranslator::kDescriptorSetCount];
+  set_layouts[SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] =
+      shared_memory_set_layout_;
+  set_layouts[SpirvShaderTranslator::kDescriptorSetConstants] = constants_set_layout_;
+  set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesVertex] = textures_vertex;
+  set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesPixel] = textures_pixel;
+  VkPipelineLayoutCreateInfo pipeline_layout_info = {};
+  pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  if (libraries_enabled_) {
+    // In all of them: only layouts equal in this are compatible, with the
+    // libraries' and for the descriptor sets bound across draws.
+    pipeline_layout_info.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+  }
+  pipeline_layout_info.setLayoutCount = SpirvShaderTranslator::kDescriptorSetCount;
+  pipeline_layout_info.pSetLayouts = set_layouts;
+  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  if (vulkan_device->functions().vkCreatePipelineLayout(
+          vulkan_device->device(), &pipeline_layout_info, nullptr, &it->second) != VK_SUCCESS) {
+    REXGPU_ERROR("Native renderer: failed to create a pipeline layout");
+    pipeline_layouts_.erase(it);
+    return VK_NULL_HANDLE;
+  }
+  return it->second;
+}
+
 const Pipelines::Layout* Pipelines::GetLayout(uint32_t vertex_textures, uint32_t vertex_samplers,
                                               uint32_t pixel_textures,
                                               uint32_t pixel_samplers) {
@@ -485,21 +597,17 @@ const Pipelines::Layout* Pipelines::GetLayout(uint32_t vertex_textures, uint32_t
   if (layout->textures_vertex == VK_NULL_HANDLE || layout->textures_pixel == VK_NULL_HANDLE) {
     return nullptr;
   }
-  VkDescriptorSetLayout set_layouts[SpirvShaderTranslator::kDescriptorSetCount];
-  set_layouts[SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = shared_memory_set_layout_;
-  set_layouts[SpirvShaderTranslator::kDescriptorSetConstants] = constants_set_layout_;
-  set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesVertex] = layout->textures_vertex;
-  set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesPixel] = layout->textures_pixel;
-  VkPipelineLayoutCreateInfo pipeline_layout_info = {};
-  pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-  pipeline_layout_info.setLayoutCount = SpirvShaderTranslator::kDescriptorSetCount;
-  pipeline_layout_info.pSetLayouts = set_layouts;
-  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
-  if (vulkan_device->functions().vkCreatePipelineLayout(vulkan_device->device(),
-                                                        &pipeline_layout_info, nullptr,
-                                                        &layout->pipeline_layout) != VK_SUCCESS) {
-    REXGPU_ERROR("Native renderer: failed to create a pipeline layout");
+  layout->pipeline_layout = GetPipelineLayout(layout->textures_vertex, layout->textures_pixel);
+  if (layout->pipeline_layout == VK_NULL_HANDLE) {
     return nullptr;
+  }
+  if (libraries_enabled_) {
+    layout->vertex_library_layout = GetPipelineLayout(layout->textures_vertex, VK_NULL_HANDLE);
+    layout->pixel_library_layout = GetPipelineLayout(VK_NULL_HANDLE, layout->textures_pixel);
+    if (layout->vertex_library_layout == VK_NULL_HANDLE ||
+        layout->pixel_library_layout == VK_NULL_HANDLE) {
+      return nullptr;
+    }
   }
   const Layout* result = layout.get();
   layouts_.emplace(key, std::move(layout));
@@ -608,6 +716,163 @@ VkRenderPass Pipelines::GetRenderPass(const RenderPassKey& key) {
   return render_pass;
 }
 
+Pipelines::PipelineKey Pipelines::GetLibraryKey(const PipelineKey& key, const Layout& layout,
+                                                VkGraphicsPipelineLibraryFlagBitsEXT part) {
+  PipelineKey library;
+  std::memset(&library, 0, sizeof(library));
+  library.library_part = uint8_t(part);
+  switch (part) {
+    case VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT:
+      library.state.topology = key.state.topology;
+      break;
+    case VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT:
+      library.vertex_shader = key.vertex_shader;
+      library.render_pass = key.render_pass;
+      library.pipeline_layout = layout.vertex_library_layout;
+      library.state.polygon_mode = key.state.polygon_mode;
+      library.state.depth_clamp = key.state.depth_clamp;
+      break;
+    case VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT:
+      library.pixel_shader = key.pixel_shader;
+      library.render_pass = key.render_pass;
+      library.pipeline_layout = layout.pixel_library_layout;
+      break;
+    default:
+      library.render_pass = key.render_pass;
+      std::memcpy(library.state.color, key.state.color, sizeof(library.state.color));
+      break;
+  }
+  return library;
+}
+
+Pipelines::Entry* Pipelines::RequestLibrary(const PipelineKey& library_key,
+                                            const RenderPassKey& render_pass_key, bool ahead,
+                                            uint32_t rank) {
+  auto [it, inserted] = libraries_.try_emplace(library_key);
+  if (inserted) {
+    it->second = std::make_unique<Entry>();
+    {
+      std::lock_guard<std::mutex> lock(jobs_mutex_);
+      it->second->made_ahead_queued = ahead;
+      if (ahead) {
+        libraries_left_.fetch_add(1, std::memory_order_relaxed);
+        QueuePipelineJobByRank(
+            library_jobs_, Job{library_key, render_pass_key, it->second.get(), false, true, rank});
+      } else {
+        jobs_.push_back(Job{library_key, render_pass_key, it->second.get()});
+      }
+    }
+    jobs_cv_.notify_one();
+  }
+  return it->second.get();
+}
+
+VkPipeline Pipelines::GetSmallLibrary(const PipelineKey& library_key,
+                                      const RenderPassKey& render_pass_key) {
+  auto [it, inserted] = libraries_.try_emplace(library_key);
+  if (inserted) {
+    it->second = std::make_unique<Entry>();
+    it->second->pipeline.store(CreatePipeline(library_key, render_pass_key),
+                               std::memory_order_relaxed);
+    it->second->done.store(true, std::memory_order_release);
+  }
+  return it->second->pipeline.load(std::memory_order_relaxed);
+}
+
+void Pipelines::PrepareLibraries(VkShaderModule vertex_shader, VkShaderModule pixel_shader,
+                                 const RenderPassKey& render_pass_key, const Layout& layout,
+                                 const PipelineState& state, uint32_t rank) {
+  if (!libraries_enabled_ || workers_.empty()) {
+    return;
+  }
+  PipelineKey key;
+  std::memset(&key, 0, sizeof(key));
+  key.render_pass = GetRenderPass(render_pass_key);
+  if (key.render_pass == VK_NULL_HANDLE) {
+    return;
+  }
+  key.vertex_shader = vertex_shader;
+  key.pixel_shader = pixel_shader;
+  key.state = state;
+  if (vertex_shader != VK_NULL_HANDLE) {
+    RequestLibrary(
+        GetLibraryKey(key, layout, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT),
+        render_pass_key, true, rank);
+  }
+  if (pixel_shader != VK_NULL_HANDLE) {
+    RequestLibrary(GetLibraryKey(key, layout, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT),
+                   render_pass_key, true, rank);
+  }
+}
+
+bool Pipelines::CanLink(const PipelineKey& key, const Layout& layout, bool allow_async) const {
+  if (!libraries_enabled_ || workers_.empty() || key.tessellation_vertex_shader != VK_NULL_HANDLE ||
+      key.state.rasterizer_discard) {
+    return false;
+  }
+  auto is_ready = [&](VkGraphicsPipelineLibraryFlagBitsEXT part) {
+    const auto it = libraries_.find(GetLibraryKey(key, layout, part));
+    return it != libraries_.end() && it->second->done.load(std::memory_order_acquire) &&
+           it->second->pipeline.load(std::memory_order_relaxed) != VK_NULL_HANDLE;
+  };
+  if (key.pixel_shader != VK_NULL_HANDLE &&
+      !is_ready(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
+    return false;
+  }
+  // Compiling a vertex shader alone, here, gains nothing without a pixel
+  // shader's done.
+  return (allow_async && key.pixel_shader != VK_NULL_HANDLE) ||
+         is_ready(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT);
+}
+
+VkPipeline Pipelines::LinkPipeline(const PipelineKey& key, const RenderPassKey& render_pass_key,
+                                   const Layout& layout, uint32_t wait_ms, bool& pending_out) {
+  auto library_key = [&](VkGraphicsPipelineLibraryFlagBitsEXT part) {
+    return GetLibraryKey(key, layout, part);
+  };
+  Entry* vertex_shader =
+      RequestLibrary(library_key(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT),
+                     render_pass_key, false);
+  if (!AwaitEntry(vertex_shader, wait_ms)) {
+    pending_out = true;
+    return VK_NULL_HANDLE;
+  }
+  const VkPipeline libraries[] = {
+      GetSmallLibrary(library_key(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT),
+                      render_pass_key),
+      vertex_shader->pipeline.load(std::memory_order_relaxed),
+      // Without a shader small too, with one there already (CanLink).
+      GetSmallLibrary(library_key(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT),
+                      render_pass_key),
+      GetSmallLibrary(library_key(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT),
+                      render_pass_key),
+  };
+  if (std::find(std::begin(libraries), std::end(libraries), VkPipeline(VK_NULL_HANDLE)) !=
+      std::end(libraries)) {
+    return VK_NULL_HANDLE;
+  }
+  VkPipelineLibraryCreateInfoKHR library_info = {};
+  library_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
+  library_info.libraryCount = uint32_t(std::size(libraries));
+  library_info.pLibraries = libraries;
+  VkGraphicsPipelineCreateInfo pipeline_info = {};
+  pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+  pipeline_info.pNext = &library_info;
+  pipeline_info.layout = key.pipeline_layout;
+  pipeline_info.renderPass = key.render_pass;
+  pipeline_info.basePipelineIndex = -1;
+  const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  const VkResult result = vulkan_device->functions().vkCreateGraphicsPipelines(
+      vulkan_device->device(), VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline);
+  if (result != VK_SUCCESS) {
+    REXGPU_ERROR("Native renderer: failed to link a graphics pipeline ({})", int32_t(result));
+    return VK_NULL_HANDLE;
+  }
+  ++linked_pipeline_count_;
+  return pipeline;
+}
+
 VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule pixel_shader,
                                   VkShaderModule tessellation_vertex_shader,
                                   VkShaderModule tessellation_control_shader,
@@ -631,7 +896,16 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
   key.tessellation_control_shader = tessellation_control_shader;
   key.render_pass = render_pass;
   key.pipeline_layout = layout.pipeline_layout;
-  key.state = state;
+  key.state = GetStaticPipelineState(state, caps_);
+  if (pixel_shader == VK_NULL_HANDLE) {
+    // Nothing to write.
+    for (PipelineState::ColorTarget& target : key.state.color) {
+      target.write_mask = 0;
+    }
+  }
+  // For a draw, now.
+  const bool for_draw = !warmup && !variant_budget;
+  bool link = false;
   Entry* entry;
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
@@ -655,15 +929,16 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
       variant_pipelines_[pixel_shader].push_back(&inserted->first);
     }
     ++pipeline_request_count_;
-    if ((allow_async || variant_budget) && !workers_.empty()) {
+    link = for_draw && CanLink(key, layout, allow_async);
+    if ((allow_async || variant_budget || link) && !workers_.empty()) {
       {
         std::lock_guard<std::mutex> lock(jobs_mutex_);
         if (warmup) {
-          entry->warmup_queued = true;
+          entry->made_ahead_queued = true;
           warmup_left_.fetch_add(1, std::memory_order_relaxed);
           warmup_jobs_.push_back(Job{key, render_pass_key, entry, true});
         } else {
-          auto& queue = variant_budget ? variant_jobs_ : jobs_;
+          auto& queue = variant_budget || link ? variant_jobs_ : jobs_;
           queue.push_back(Job{key, render_pass_key, entry});
         }
       }
@@ -674,12 +949,25 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
     }
   }
   if (!entry->done.load(std::memory_order_acquire)) {
+    if (for_draw && !entry->link_failed) {
+      if (entry->linked != VK_NULL_HANDLE) {
+        return entry->linked;
+      }
+      // Also one asked for before, its shaders compiled since.
+      if (link || CanLink(key, layout, allow_async)) {
+        entry->linked = LinkPipeline(key, render_pass_key, layout, wait_ms, pending_out);
+        if (entry->linked != VK_NULL_HANDLE || pending_out) {
+          return entry->linked;
+        }
+        entry->link_failed = true;
+      }
+    }
     if (!variant_budget && (!allow_async || wait_ms == uint32_t(kPipelineWaitUntilCreated)) &&
         ClaimQueuedJob(entry)) {
       return entry->pipeline.load(std::memory_order_relaxed);
     }
     if (!warmup) {
-      PromoteWarmup(entry, variant_budget != nullptr);
+      PromoteMadeAhead(entry, variant_budget != nullptr);
     }
     if (variant_budget) {
       pending_out = true;
@@ -695,7 +983,8 @@ VkPipeline Pipelines::GetPipeline(VkShaderModule vertex_shader, VkShaderModule p
       return VK_NULL_HANDLE;
     }
   }
-  return entry->pipeline.load(std::memory_order_relaxed);
+  const VkPipeline pipeline = entry->pipeline.load(std::memory_order_relaxed);
+  return pipeline != VK_NULL_HANDLE ? pipeline : entry->linked;
 }
 
 bool Pipelines::RetireTextureVariant(VkShaderModule module, uint32_t& retired_pipelines) {
@@ -805,7 +1094,7 @@ VkPipeline Pipelines::CreatePipeline(const PipelineKey& key,
     add_stage(VK_SHADER_STAGE_VERTEX_BIT, key.tessellation_vertex_shader);
     add_stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, key.tessellation_control_shader);
     add_stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, key.vertex_shader);
-  } else {
+  } else if (key.vertex_shader != VK_NULL_HANDLE) {
     add_stage(VK_SHADER_STAGE_VERTEX_BIT, key.vertex_shader);
   }
   // Depth-only draws have no fragment shader: the write masks are 0.
@@ -877,7 +1166,7 @@ VkPipeline Pipelines::CreatePipeline(const PipelineKey& key,
     blend.srcAlphaBlendFactor = VkBlendFactor(target.src_alpha);
     blend.dstAlphaBlendFactor = VkBlendFactor(target.dst_alpha);
     blend.alphaBlendOp = VkBlendOp(target.alpha_op);
-    blend.colorWriteMask = key.pixel_shader != VK_NULL_HANDLE ? target.write_mask : 0;
+    blend.colorWriteMask = target.write_mask;
     blend_attachment_count = i + 1;
   }
   VkPipelineColorBlendStateCreateInfo color_blend = {};
@@ -888,6 +1177,18 @@ VkPipeline Pipelines::CreatePipeline(const PipelineKey& key,
   // All of it dynamic, even where a pipeline doesn't use it: binding a
   // pipeline without a state dynamic would invalidate what was set.
   static const VkDynamicState kDynamicStates[] = {
+      // With caps_.extended_dynamic_state.
+      VK_DYNAMIC_STATE_CULL_MODE,
+      VK_DYNAMIC_STATE_FRONT_FACE,
+      VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+      VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
+      VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+      VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+      VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+      VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+      VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+      VK_DYNAMIC_STATE_STENCIL_OP,
+      // Always.
       VK_DYNAMIC_STATE_VIEWPORT,
       VK_DYNAMIC_STATE_SCISSOR,
       VK_DYNAMIC_STATE_DEPTH_BIAS,
@@ -898,8 +1199,11 @@ VkPipeline Pipelines::CreatePipeline(const PipelineKey& key,
   };
   VkPipelineDynamicStateCreateInfo dynamic = {};
   dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-  dynamic.dynamicStateCount = uint32_t(std::size(kDynamicStates));
-  dynamic.pDynamicStates = kDynamicStates;
+  constexpr uint32_t kExtendedDynamicStateCount = 10;
+  const uint32_t first_dynamic_state =
+      caps_.extended_dynamic_state ? 0 : kExtendedDynamicStateCount;
+  dynamic.dynamicStateCount = uint32_t(std::size(kDynamicStates)) - first_dynamic_state;
+  dynamic.pDynamicStates = kDynamicStates + first_dynamic_state;
 
   VkGraphicsPipelineCreateInfo pipeline_info = {};
   pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -919,13 +1223,25 @@ VkPipeline Pipelines::CreatePipeline(const PipelineKey& key,
   pipeline_info.subpass = 0;
   pipeline_info.basePipelineIndex = -1;
 
+  // A library: what the other parts are made of is ignored. Not in the
+  // pipeline cache, which would hold every shader once more; the driver keeps
+  // its own.
+  VkGraphicsPipelineLibraryCreateInfoEXT library_info = {};
+  library_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+  library_info.flags = key.library_part;
+  if (key.library_part) {
+    pipeline_info.pNext = &library_info;
+    pipeline_info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+  }
+
   const ui::vulkan::VulkanDevice* vulkan_device = submitter_->vulkan_device();
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkResult result = vulkan_device->functions().vkCreateGraphicsPipelines(
-      vulkan_device->device(), pipeline_cache_, 1, &pipeline_info, nullptr, &pipeline);
+      vulkan_device->device(), key.library_part ? VK_NULL_HANDLE : pipeline_cache_, 1,
+      &pipeline_info, nullptr, &pipeline);
   if (result != VK_SUCCESS) {
-    REXGPU_ERROR("Native renderer: failed to create a graphics pipeline ({}, topology {})",
-                 int32_t(result), uint32_t(state.topology));
+    REXGPU_ERROR("Native renderer: failed to create a graphics pipeline ({}, topology {}, part {})",
+                 int32_t(result), uint32_t(state.topology), uint32_t(key.library_part));
     return VK_NULL_HANDLE;
   }
   return pipeline;

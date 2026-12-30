@@ -90,7 +90,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
                                bool blocking,
                                std::function<void()> completion_callback = nullptr) override;
   bool GetShaderStorageProgress(uint32_t& done, uint32_t& total) const override;
-  void PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) override;
+  void PrepareShader(const CreatedShader& shader) override;
+  uint32_t AwaitedShaderWork() override;
 
   bool is_paused() const { return paused_; }
   void RequestFrameTrace() override;

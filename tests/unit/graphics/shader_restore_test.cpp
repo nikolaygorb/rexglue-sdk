@@ -357,10 +357,42 @@ TEST_CASE("Shaders in a title's container", "[graphics][shader_restore]") {
   CHECK_FALSE(title::FindContainedShaders(Guest(header))[0]);
   CHECK_FALSE(title::FindContainedShaders({})[0]);
 
+  // The registers set with a pixel shader, where its part of the header has
+  // them all.
+  const Words pixel = {0x102A1100, 0x40, 0x30, 0,       0,     0, 0x24, 0,
+                       0,          0,    0x30, 0x40003, 0x200, 0, 0,    0x7};
+  auto with_registers = title::FindContainedShaders(Guest(pixel));
+  REQUIRE(with_registers[0]);
+  REQUIRE(with_registers[0]->pixel_registers);
+  CHECK(with_registers[0]->pixel_registers->sq_program_cntl == 0x40003);
+  CHECK(with_registers[0]->pixel_registers->sq_context_misc == 0x200);
+  CHECK(with_registers[0]->pixel_registers->sq_interpolator_cntl == 0x7);
+  Words vertex = pixel;
+  vertex[0] = 0x102A1101;
+  with_registers = title::FindContainedShaders(Guest(vertex));
+  REQUIRE(with_registers[0]);
+  CHECK_FALSE(with_registers[0]->pixel_registers);
+  with_registers = title::FindContainedShaders(Guest(Words(pixel.begin(), pixel.end() - 1)));
+  REQUIRE(with_registers[0]);
+  CHECK_FALSE(with_registers[0]->pixel_registers);
+
   // The older container is the shader alone.
   const auto old = title::FindContainedShaders(Guest({0x102A0E00, 0x24, 0x30, 0, 0, 0, 0, 0, 0}));
   REQUIRE(old[0]);
   CHECK(old[0]->pixel);
   CHECK(old[0]->offset == 0);
   CHECK(old[0]->size == 0x30);
+  // Its part is at the sum of two words, with fewer fields.
+  const auto old_registers = title::FindContainedShaders(
+      Guest({0x102A0E00, 0x44, 0x30, 0, 0x20, 0x8, 0, 0, 0, 0, 0x3, 0x500, 0, 0, 0, 0, 0x1F}));
+  REQUIRE(old_registers[0]);
+  REQUIRE(old_registers[0]->pixel_registers);
+  CHECK(old_registers[0]->pixel_registers->sq_program_cntl == 0x3);
+  CHECK(old_registers[0]->pixel_registers->sq_context_misc == 0x500);
+  CHECK(old_registers[0]->pixel_registers->sq_interpolator_cntl == 0x1F);
+  // Out of the header.
+  const auto damaged = title::FindContainedShaders(
+      Guest({0x102A0E00, 0x24, 0x30, 0, 0xFFFFFFFC, 0xFFFFFFFC, 0, 0, 0}));
+  REQUIRE(damaged[0]);
+  CHECK_FALSE(damaged[0]->pixel_registers);
 }

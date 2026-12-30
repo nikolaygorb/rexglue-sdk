@@ -207,6 +207,15 @@ class VulkanDevice {
 
     bool dynamicRendering = false;
 
+    // VK_EXT_extended_dynamic_state (#268) and VK_EXT_extended_dynamic_state2
+    // (#378), only as a part of Vulkan 1.3.
+
+    bool extendedDynamicState = false;
+
+    // VK_EXT_graphics_pipeline_library (#321), only with fast linking.
+
+    bool graphicsPipelineLibrary = false;
+
     // VK_EXT_non_seamless_cube_map (#423)
 
     bool nonSeamlessCubeMap = false;
@@ -310,6 +319,8 @@ class VulkanDevice {
 #include <rex/ui/vulkan/functions/device_1_3_khr_maintenance4.inc>
     // VK_KHR_dynamic_rendering (#55, promoted to 1.3)
 #include <rex/ui/vulkan/functions/device_1_3_khr_dynamic_rendering.inc>
+    // VK_EXT_extended_dynamic_state (#268) and 2 (#378), promoted to 1.3
+#include <rex/ui/vulkan/functions/device_1_3_ext_extended_dynamic_state.inc>
     // VK_EXT_conditional_rendering (#82)
 #include <rex/ui/vulkan/functions/device_ext_conditional_rendering.inc>
     // VK_EXT_depth_bias_control (#284)

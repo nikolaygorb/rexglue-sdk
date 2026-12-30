@@ -58,6 +58,55 @@ DeferredCommandBuffer::DeferredCommandBuffer(const ui::vulkan::VulkanDevice* vul
   count_breadcrumb_work_ = vulkan_device && vulkan_device->HasBreadcrumbs();
 }
 
+namespace {
+
+void SetExtendedDynamicState(const ui::vulkan::VulkanDevice::Functions& dfn,
+                             VkCommandBuffer command_buffer, const ExtendedDynamicState& state,
+                             uint32_t parts) {
+  using State = ExtendedDynamicState;
+  if (parts & State::kTopology) {
+    dfn.vkCmdSetPrimitiveTopology(command_buffer, VkPrimitiveTopology(state.topology));
+  }
+  if (parts & State::kPrimitiveRestart) {
+    dfn.vkCmdSetPrimitiveRestartEnable(command_buffer, VkBool32(state.primitive_restart));
+  }
+  if (parts & State::kCullMode) {
+    dfn.vkCmdSetCullMode(command_buffer, VkCullModeFlags(state.cull_mode));
+  }
+  if (parts & State::kFrontFace) {
+    dfn.vkCmdSetFrontFace(command_buffer, VkFrontFace(state.front_face));
+  }
+  if (parts & State::kDepthBias) {
+    dfn.vkCmdSetDepthBiasEnable(command_buffer, VkBool32(state.depth_bias));
+  }
+  if (parts & State::kDepthTest) {
+    dfn.vkCmdSetDepthTestEnable(command_buffer, VkBool32(state.depth_test));
+  }
+  if (parts & State::kDepthWrite) {
+    dfn.vkCmdSetDepthWriteEnable(command_buffer, VkBool32(state.depth_write));
+  }
+  if (parts & State::kDepthCompare) {
+    dfn.vkCmdSetDepthCompareOp(command_buffer, VkCompareOp(state.depth_compare));
+  }
+  if (parts & State::kStencilTest) {
+    dfn.vkCmdSetStencilTestEnable(command_buffer, VkBool32(state.stencil_test));
+  }
+  if (parts & State::kStencilOps) {
+    auto set_ops = [&](VkStencilFaceFlags faces, const uint8_t (&ops)[4]) {
+      dfn.vkCmdSetStencilOp(command_buffer, faces, VkStencilOp(ops[0]), VkStencilOp(ops[1]),
+                            VkStencilOp(ops[2]), VkCompareOp(ops[3]));
+    };
+    if (!std::memcmp(state.stencil_front, state.stencil_back, sizeof(state.stencil_front))) {
+      set_ops(VK_STENCIL_FACE_FRONT_AND_BACK, state.stencil_front);
+    } else {
+      set_ops(VK_STENCIL_FACE_FRONT_BIT, state.stencil_front);
+      set_ops(VK_STENCIL_FACE_BACK_BIT, state.stencil_back);
+    }
+  }
+}
+
+}  // namespace
+
 const ui::vulkan::VulkanDevice::Functions& DeferredCommandBuffer::functions() const {
   return vulkan_device_ ? vulkan_device_->functions()
                         : command_processor_->GetVulkanDevice()->functions();
@@ -120,6 +169,7 @@ bool DeferredCommandBuffer::IsStateCommand(Command command) {
     case Command::kVkSetBlendConstants:
     case Command::kVkSetDepthBias:
     case Command::kVkSetDepthBias2EXT:
+    case Command::kVkSetExtendedDynamicState:
     case Command::kVkSetScissor:
     case Command::kVkSetStencilCompareMask:
     case Command::kVkSetStencilReference:
@@ -689,6 +739,11 @@ void DeferredCommandBuffer::ExecuteStream(VkCommandBuffer command_buffer, const 
         depth_bias_info.depthBiasClamp = args.depth_bias_clamp;
         depth_bias_info.depthBiasSlopeFactor = args.depth_bias_slope_factor;
         dfn.vkCmdSetDepthBias2EXT(command_buffer, &depth_bias_info);
+      } break;
+
+      case Command::kVkSetExtendedDynamicState: {
+        auto& args = *reinterpret_cast<const ArgsVkSetExtendedDynamicState*>(stream);
+        SetExtendedDynamicState(dfn, command_buffer, args.state, args.parts);
       } break;
 
       case Command::kVkSetScissor: {

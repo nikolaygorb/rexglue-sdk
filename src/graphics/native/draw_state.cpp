@@ -258,6 +258,51 @@ bool GetPipelineState(const RegisterFile& regs, const PipelineStateInput& input,
   return true;
 }
 
+PipelineState GetStaticPipelineState(const PipelineState& state, const DrawStateCaps& caps) {
+  PipelineState result = state;
+  if (!caps.extended_dynamic_state) {
+    return result;
+  }
+  // Any of the class: dynamic only within it.
+  switch (VkPrimitiveTopology(state.topology)) {
+    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      result.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+      break;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      result.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      break;
+    default:
+      break;
+  }
+  result.primitive_restart = 0;
+  result.cull_mode = 0;
+  result.front_face = 0;
+  result.depth_bias = 0;
+  result.depth_test = 0;
+  result.depth_write = 0;
+  result.depth_compare = 0;
+  result.stencil_test = 0;
+  std::memset(result.stencil_front, 0, sizeof(result.stencil_front));
+  std::memset(result.stencil_back, 0, sizeof(result.stencil_back));
+  return result;
+}
+
+vulkan::ExtendedDynamicState GetExtendedDynamicState(const PipelineState& state) {
+  vulkan::ExtendedDynamicState result;
+  result.topology = state.topology;
+  result.primitive_restart = state.primitive_restart;
+  result.cull_mode = state.cull_mode;
+  result.front_face = state.front_face;
+  result.depth_bias = state.depth_bias;
+  result.depth_test = state.depth_test;
+  result.depth_write = state.depth_write;
+  result.depth_compare = state.depth_compare;
+  result.stencil_test = state.stencil_test;
+  std::memcpy(result.stencil_front, state.stencil_front, sizeof(result.stencil_front));
+  std::memcpy(result.stencil_back, state.stencil_back, sizeof(result.stencil_back));
+  return result;
+}
+
 void GetDynamicState(const RegisterFile& regs, const draw_util::ViewportInfo& viewport_info,
                      bool primitive_polygonal, reg::RB_DEPTHCONTROL normalized_depth_control,
                      VkExtent2D render_area, const DrawStateCaps& caps,

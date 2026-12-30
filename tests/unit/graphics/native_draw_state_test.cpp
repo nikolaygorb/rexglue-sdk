@@ -274,6 +274,84 @@ TEST_CASE("Native draw state: depth and stencil", "[graphics][native][draw]") {
   CHECK(state.stencil_test == 0);
 }
 
+TEST_CASE("Native draw state: what is set with commands is not in pipelines",
+          "[graphics][native][draw]") {
+  auto regs = std::make_unique<RegisterFile>();
+  DrawStateCaps caps;
+  caps.extended_dynamic_state = true;
+  PipelineStateInput input = TriangleListInput();
+  input.depth_attachment = true;
+  input.color_attachments = 0b1;
+  input.color_mask = 0b1111;
+  PipelineState list;
+  REQUIRE(GetPipelineState(*regs, input, caps, list));
+
+  // Another draw with everything the commands set different.
+  input.host_primitive_type = xenos::PrimitiveType::kTriangleStrip;
+  input.host_primitive_reset = true;
+  reg::PA_SU_SC_MODE_CNTL mode = {};
+  mode.cull_back = 1;
+  mode.face = 1;
+  regs->values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = mode.value;
+  auto& depth = input.normalized_depth_control;
+  depth.z_enable = 1;
+  depth.z_write_enable = 1;
+  depth.zfunc = xenos::CompareFunction::kGreaterEqual;
+  depth.stencil_enable = 1;
+  depth.stencilfunc = xenos::CompareFunction::kEqual;
+  depth.stencilzpass = xenos::StencilOp::kReplace;
+  PipelineState strip;
+  REQUIRE(GetPipelineState(*regs, input, caps, strip));
+  REQUIRE(std::memcmp(&list, &strip, sizeof(list)));
+
+  const PipelineState list_static = GetStaticPipelineState(list, caps);
+  const PipelineState strip_static = GetStaticPipelineState(strip, caps);
+  CHECK_FALSE(std::memcmp(&list_static, &strip_static, sizeof(list_static)));
+  const PipelineState again = GetStaticPipelineState(strip_static, caps);
+  CHECK_FALSE(std::memcmp(&again, &strip_static, sizeof(again)));
+  // The rest stays: topologies of another class, blending, clamping.
+  CHECK(strip_static.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+  CHECK(strip_static.color[0].write_mask == 0b1111);
+  PipelineState other = strip;
+  other.depth_clamp ^= 1;
+  other = GetStaticPipelineState(other, caps);
+  CHECK(std::memcmp(&other, &strip_static, sizeof(other)));
+  other = strip;
+  other.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+  CHECK(GetStaticPipelineState(other, caps).topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST);
+  other.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+  other.patch_control_points = 3;
+  CHECK(GetStaticPipelineState(other, caps).topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
+  CHECK(GetStaticPipelineState(other, caps).patch_control_points == 3);
+
+  // Not without the commands.
+  caps.extended_dynamic_state = false;
+  const PipelineState whole = GetStaticPipelineState(strip, caps);
+  CHECK_FALSE(std::memcmp(&whole, &strip, sizeof(whole)));
+
+  using Extended = vulkan::ExtendedDynamicState;
+  const Extended list_extended = GetExtendedDynamicState(list);
+  const Extended strip_extended = GetExtendedDynamicState(strip);
+  CHECK(strip_extended.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+  CHECK(strip_extended.primitive_restart == 1);
+  CHECK(strip_extended.cull_mode == VK_CULL_MODE_BACK_BIT);
+  CHECK(strip_extended.front_face == VK_FRONT_FACE_CLOCKWISE);
+  CHECK(strip_extended.depth_bias == 1);
+  CHECK(strip_extended.depth_test == 1);
+  CHECK(strip_extended.depth_write == 1);
+  CHECK(strip_extended.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL);
+  CHECK(strip_extended.stencil_test == 1);
+  CHECK(strip_extended.stencil_front[1] == VK_STENCIL_OP_REPLACE);
+  CHECK(strip_extended.stencil_back[3] == VK_COMPARE_OP_EQUAL);
+  CHECK(strip_extended.GetChangedParts(strip_extended) == 0);
+  // Both have a depth attachment, so only its bias is the same.
+  CHECK(strip_extended.GetChangedParts(list_extended) ==
+        (Extended::kAllParts & ~uint32_t(Extended::kDepthBias)));
+  Extended back = strip_extended;
+  back.stencil_back[0] ^= 1;
+  CHECK(back.GetChangedParts(strip_extended) == Extended::kStencilOps);
+}
+
 TEST_CASE("Native draw state: blending and write masks", "[graphics][native][draw]") {
   auto regs = std::make_unique<RegisterFile>();
   DrawStateCaps caps;

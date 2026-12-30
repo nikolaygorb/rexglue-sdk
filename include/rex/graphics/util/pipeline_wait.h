@@ -20,6 +20,7 @@
 #include <limits>
 #include <optional>
 #include <thread>
+#include <utility>
 
 namespace rex::graphics {
 
@@ -44,6 +45,16 @@ std::optional<typename Queue::value_type> TakeQueuedPipelineJob(Queue& queue, En
   auto job = std::move(*it);
   queue.erase(it);
   return job;
+}
+
+// The caller holds the queue lock. After the jobs of the same rank or a lower
+// one, before the rest: the first guess for every shader comes before the
+// second for any.
+template <typename Queue>
+void QueuePipelineJobByRank(Queue& queue, typename Queue::value_type job) {
+  auto it = std::upper_bound(queue.begin(), queue.end(), job.rank,
+                             [](const auto rank, const auto& other) { return rank < other.rank; });
+  queue.insert(it, std::move(job));
 }
 
 // Polls is_ready (a pipeline appeared, or its creation ended) every 100

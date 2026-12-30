@@ -490,10 +490,14 @@ bool GraphicsSystem::GetShaderStorageProgress(uint32_t& done, uint32_t& total) c
          command_processor_->GetShaderStorageProgress(done, total);
 }
 
-void GraphicsSystem::PrepareShader(bool pixel, const uint32_t* ucode, uint32_t dword_count) {
+void GraphicsSystem::PrepareShader(const CreatedShader& shader) {
   if (REXCVAR_GET(store_shaders) && command_processor_) {
-    command_processor_->PrepareShader(pixel, ucode, dword_count);
+    command_processor_->PrepareShader(shader);
   }
+}
+
+uint32_t GraphicsSystem::AwaitedShaderWork() {
+  return command_processor_ ? command_processor_->AwaitedShaderWork() : 0;
 }
 
 void GraphicsSystem::RequestFrameTrace() {

@@ -193,6 +193,7 @@ add_executable(unit_tests
     graphics/frame_stats_test.cpp
     graphics/storage_seed_test.cpp
     graphics/shader_restore_test.cpp
+    graphics/shader_hold_test.cpp
     graphics/native_scale_test.cpp
     graphics/native_edram_tiles_test.cpp
     graphics/native_edram_ownership_test.cpp
@@ -261,9 +262,11 @@ if(REXGLUE_USE_VULKAN)
     # The native renderer's draw state (Vulkan state values, no device).
     target_sources(unit_tests PRIVATE
         graphics/native_draw_state_test.cpp
+        graphics/native_pixel_variants_test.cpp
         graphics/fsr_spirv_test.cpp
         graphics/render_area_test.cpp
         ${PROJECT_SOURCE_DIR}/src/graphics/native/draw_state.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/native/pixel_variants.cpp
         # The driver cache file (header check, stamp, atomic write; no device).
         graphics/pipeline_cache_file_test.cpp
         graphics/native_pipeline_storage_policy_test.cpp

@@ -77,7 +77,7 @@ key = "vsync"
 kind = "toggle"
 label = "VSync"
 default = true
-help = "Waits for the monitor's refresh, so the picture never tears. Off answers a little sooner but can tear."
+help = "Paces the game to its frame rate; on Linux it also keeps the picture from tearing. Off answers a little sooner, but the picture can tear and some games run too fast."
 
 # The frame queue: one row per API that has the setting (the native renderer
 # uses the Vulkan one). Frame generation always queues two frames.

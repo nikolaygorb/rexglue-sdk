@@ -33,6 +33,7 @@
 #include <rex/ui/vulkan/frame_generation.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
+#include <rex/ui/vulkan_present_mode.h>
 
 #include "nis_upscaler.h"
 
@@ -59,13 +60,16 @@ REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
                     "Clear render pass during presentation");
 
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_immediate, true, "UI/Vulkan",
-                    "Allow immediate present mode (no vsync)");
+                    "Allow immediate present mode (no vsync). On Linux, also through Wine or "
+                    "Proton, it tears, so there it is used with vsync on only if this is set to "
+                    "true explicitly");
 
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
                     "Allow mailbox present mode (triple buffering)");
 
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
-                    "Allow FIFO relaxed present mode");
+                    "Allow FIFO relaxed present mode. On Linux with vsync on: as "
+                    "vulkan_allow_present_mode_immediate");
 
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_latest_ready, false, "UI/Vulkan",
                     "Use FIFO latest ready (VK_EXT_present_mode_fifo_latest_ready) instead of "
@@ -215,6 +219,52 @@ std::array<VkSubpassDependency, 2> PaintRenderPassDependencies() {
       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   dependencies[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
   return dependencies;
+}
+
+static_assert(VkPresentModeKHR(VulkanPresentMode::kImmediate) == VK_PRESENT_MODE_IMMEDIATE_KHR);
+static_assert(VkPresentModeKHR(VulkanPresentMode::kMailbox) == VK_PRESENT_MODE_MAILBOX_KHR);
+static_assert(VkPresentModeKHR(VulkanPresentMode::kFifo) == VK_PRESENT_MODE_FIFO_KHR);
+static_assert(VkPresentModeKHR(VulkanPresentMode::kFifoRelaxed) ==
+              VK_PRESENT_MODE_FIFO_RELAXED_KHR);
+static_assert(VkPresentModeKHR(VulkanPresentMode::kFifoLatestReady) ==
+              VK_PRESENT_MODE_FIFO_LATEST_READY_KHR);
+
+// Whether the window system may show an immediate present with tearing though
+// the window isn't exclusive: Linux compositors do for a fullscreen window, so
+// also a Windows build run through Wine or Proton. On Windows the compositor
+// shows whole frames, and immediate must stay the first choice: some integrated
+// GPUs offer only FIFO besides it, which the UI thread presents, and frames
+// were lost there (a visible stutter).
+bool MayWindowSystemTear() {
+#if REX_PLATFORM_GNU_LINUX
+  return true;
+#elif REX_PLATFORM_WIN32
+  static const bool is_wine = [] {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll && GetProcAddress(ntdll, "wine_get_version");
+  }();
+  return is_wine;
+#else
+  return false;
+#endif
+}
+
+VulkanPresentModeSettings GetPresentModeSettings(const VulkanDevice& vulkan_device) {
+  const auto is_set = [](const char* name) {
+    return rex::cvar::GetFlagSource(name) != rex::cvar::Source::kDefault;
+  };
+  VulkanPresentModeSettings settings;
+  settings.present_vsync = REXCVAR_GET(present_vsync);
+  // vsync belongs to the GPU plugin: by name. Without one (the launcher), off.
+  settings.avoid_tearing = MayWindowSystemTear() && rex::cvar::Query<bool>("vsync");
+  settings.immediate = REXCVAR_GET(vulkan_allow_present_mode_immediate);
+  settings.immediate_set = is_set("vulkan_allow_present_mode_immediate");
+  settings.mailbox = REXCVAR_GET(vulkan_allow_present_mode_mailbox);
+  settings.fifo_relaxed = REXCVAR_GET(vulkan_allow_present_mode_fifo_relaxed);
+  settings.fifo_relaxed_set = is_set("vulkan_allow_present_mode_fifo_relaxed");
+  settings.fifo_latest_ready = REXCVAR_GET(vulkan_allow_present_mode_fifo_latest_ready) &&
+                               vulkan_device.properties().presentModeFifoLatestReady;
+  return settings;
 }
 
 // vkAcquireNextImageKHR waits without a timeout, and vkQueuePresentKHR runs
@@ -1701,46 +1751,24 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     swapchain_create_info.compositeAlpha =
         VkCompositeAlphaFlagBitsKHR(uint32_t(1) << composite_alpha_shift);
   }
-  // As presentation is usually controlled by the GPU command processor, it's
-  // better to use modes that allow as quick acquisition as possible to avoid
-  // interfering with GPU command processing, and also to allow tearing so
-  // variable refresh rate may be used where it's available.
-  // Note: If the priorities here are changes, update the cvar descriptions.
-  // present_vsync rules out the modes that tear: immediate, and FIFO relaxed
-  // for a late frame.
-  const bool present_vsync = REXCVAR_GET(present_vsync);
-  if (!present_vsync && REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
-      std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) !=
-          present_modes.cend()) {
-    // Allowing tearing to reduce latency, and possibly variable refresh rate
-    // (though on Windows with borderless fullscreen, GDI copying is used
-    // instead of independent flip, so it's not supported there).
-    swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-  } else if (REXCVAR_GET(vulkan_allow_present_mode_mailbox) &&
-             std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) !=
-                 present_modes.cend()) {
-    // Allowing dropping frames to reduce latency, but no tearing.
-    swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-  } else if (!present_vsync && REXCVAR_GET(vulkan_allow_present_mode_fifo_relaxed) &&
-             std::find(present_modes.cbegin(), present_modes.cend(),
-                       VK_PRESENT_MODE_FIFO_RELAXED_KHR) != present_modes.cend()) {
-    // Limiting the frame rate, but lets too long frames cause tearing not to
-    // make the latency even worse.
-    swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
-  } else if (REXCVAR_GET(vulkan_allow_present_mode_fifo_latest_ready) &&
-             vulkan_device->properties().presentModeFifoLatestReady &&
-             std::find(present_modes.cbegin(), present_modes.cend(),
-                       VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) != present_modes.cend()) {
-    // Still limited to the refresh rate and without tearing, but when frames
-    // come faster than the display shows them, the vblank takes the newest
-    // finished one instead of the oldest queued: plain FIFO shows every frame,
-    // so a game drawing at a rate that is not a divisor of the refresh rate
-    // gets a queue that delays and drops frames irregularly.
-    swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
-  } else {
-    // Highest latency (but always guaranteed to be available).
-    swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+  // Note: If the priorities in GetVulkanPresentMode are changed, update the cvar
+  // descriptions.
+  std::vector<VulkanPresentMode> offered_present_modes;
+  std::string offered_present_mode_names;
+  for (VkPresentModeKHR present_mode : present_modes) {
+    offered_present_modes.push_back(VulkanPresentMode(present_mode));
+    if (!offered_present_mode_names.empty()) {
+      offered_present_mode_names += ", ";
+    }
+    offered_present_mode_names += GetVulkanPresentModeName(offered_present_modes.back());
   }
+  const VulkanPresentModeSettings present_mode_settings = GetPresentModeSettings(*vulkan_device);
+  const VulkanPresentMode chosen_present_mode =
+      GetVulkanPresentMode(offered_present_modes, present_mode_settings);
+  swapchain_create_info.presentMode = VkPresentModeKHR(chosen_present_mode);
+  const bool avoided_tearing = present_mode_settings.avoid_tearing &&
+                               chosen_present_mode != VulkanPresentMode::kImmediate &&
+                               chosen_present_mode != VulkanPresentMode::kFifoRelaxed;
   swapchain_create_info.clipped = VK_TRUE;
   swapchain_create_info.oldSwapchain = old_swapchain;
   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -1769,10 +1797,12 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   }
   REXLOG_INFO(
       "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
-      "{}, presentation mode {}",
+      "{}, presentation mode {} ({}{}; offered: {})",
       swapchain_create_info.imageExtent.width, swapchain_create_info.imageExtent.height,
       uint32_t(swapchain_create_info.imageFormat), uint32_t(swapchain_create_info.imageColorSpace),
-      uint32_t(swapchain_create_info.presentMode));
+      uint32_t(swapchain_create_info.presentMode), GetVulkanPresentModeName(chosen_present_mode),
+      avoided_tearing ? ", avoiding tearing for vsync" : "",
+      offered_present_mode_names.empty() ? "unknown" : offered_present_mode_names);
 
   present_queue_family_out = queue_family_index_present;
   if (surface_min_image_count_out) {
@@ -1783,9 +1813,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   }
   image_format_out = swapchain_create_info.imageFormat;
   image_extent_out = swapchain_create_info.imageExtent;
-  is_fifo_out = swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
-                swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
-                swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+  is_fifo_out = IsVulkanPresentModeFifo(chosen_present_mode);
   return swapchain;
 }
 

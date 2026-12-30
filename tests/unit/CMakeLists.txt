@@ -29,6 +29,7 @@ add_executable(unit_tests
     ui/window_dispatch_test.cpp
     ui/presenter_focus_recovery_test.cpp
     ui/dxgi_present_mode_test.cpp
+    ui/vulkan_present_mode_test.cpp
     ui/focus_log_test.cpp
     ui/sdl_fullscreen_mode_test.cpp
     core/async_sink_test.cpp

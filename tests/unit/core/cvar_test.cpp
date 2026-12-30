@@ -254,6 +254,30 @@ void SetTestEnv(const char* name, const char* value) {
 
 }  // namespace
 
+TEST_CASE("cvar set to its default by the config file counts as set", "[cvar]") {
+  // The Vulkan presenter tells vulkan_allow_present_mode_immediate = true
+  // written by the player from the same value as the default.
+  rex::cvar::testing::ResetAllForTesting();
+  CHECK(rex::cvar::GetFlagSource("test_int32_flag") == rex::cvar::Source::kDefault);
+  const auto* info = rex::cvar::GetFlagInfo("test_int32_flag");
+  REQUIRE(info);
+  const std::string default_value = info->default_value;
+
+  const auto config_path = std::filesystem::temp_directory_path() / "test_set_to_default.toml";
+  {
+    std::ofstream file(config_path);
+    file << "test_int32_flag = " << default_value << "\n";
+  }
+  rex::cvar::LoadConfig(config_path);
+
+  CHECK(rex::cvar::GetFlagByName("test_int32_flag") == default_value);
+  CHECK_FALSE(rex::cvar::HasNonDefaultValue("test_int32_flag"));
+  CHECK(rex::cvar::GetFlagSource("test_int32_flag") == rex::cvar::Source::kConfig);
+
+  std::filesystem::remove(config_path);
+  rex::cvar::testing::ResetAllForTesting();
+}
+
 TEST_CASE("cvar source precedence", "[cvar]") {
   rex::cvar::testing::ResetAllForTesting();
 
